@@ -1,55 +1,966 @@
-"""Personal-mode storage skeleton: single-process SQLite + sqlite-vec + FTS5."""
+"""Personal-mode persistent storage: WAL SQLite + sqlite-vec + jieba FTS5 + 4-tier ACL."""
 
-from datetime import datetime
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import threading
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
-from memohub.models import MemoryItem, MemorySource, MemoryStatus, RequestContext, UserProfile
+import sqlite_vec
+
+from memohub.exceptions import EmbeddingDimensionError
+from memohub.models import (
+    AclEntry,
+    AclPermission,
+    ExtractStatus,
+    FactType,
+    MemoryItem,
+    MemoryLayer,
+    MemoryRevision,
+    MemorySource,
+    MemoryStatus,
+    RequestContext,
+    SpaceKind,
+    SpaceRecord,
+    UserProfile,
+    Visibility,
+    utc_now,
+)
 from memohub.storage.base import StorageRepository
+from memohub.storage.tokenizer import build_fts5_query, tokenize_for_fts
+
+_MIGRATION_PATH = Path(__file__).resolve().parent / "migrations" / "sqlite" / "001_init.sql"
+_RRF_K = 60
+_MAX_VEC_K = 4096
+
+
+def _iso(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+
+
+def _parse_dt(val: str | None) -> datetime | None:
+    if val is None:
+        return None
+    parsed = datetime.fromisoformat(val)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def _acl_clause(ctx: RequestContext) -> tuple[str, list[Any]]:
+    is_admin = 1 if "admin" in ctx.roles else 0
+    sql = """(
+        (m.visibility = 'private' AND m.user_id = ?)
+        OR (m.visibility = 'agent' AND m.agent_id = ?)
+        OR (
+            m.visibility = 'team' AND (
+                ? = 1
+                OR EXISTS (
+                    SELECT 1 FROM spaces sp
+                    WHERE sp.tenant_id = m.tenant_id AND sp.id = m.space_id AND sp.owner_id = ?
+                )
+                OR EXISTS (
+                    SELECT 1 FROM memory_acl a
+                    WHERE a.tenant_id = m.tenant_id AND a.space_id = m.space_id
+                      AND a.principal_id = ? AND a.permission IN ('read', 'write', 'admin')
+                )
+            )
+        )
+        OR (
+            m.visibility = 'restricted' AND (
+                ? = 1
+                OR EXISTS (
+                    SELECT 1 FROM memory_acl a
+                    WHERE a.tenant_id = m.tenant_id AND a.space_id = m.space_id
+                      AND a.principal_id = ? AND a.permission IN ('read', 'write', 'admin')
+                      AND substr(
+                          m.uri_path, 1, length(a.resource_uri_prefix)
+                      ) = a.resource_uri_prefix
+                )
+            )
+        )
+    )"""
+    params: list[Any] = [
+        ctx.user_id,
+        ctx.agent_id,
+        is_admin,
+        ctx.user_id,
+        ctx.user_id,
+        is_admin,
+        ctx.user_id,
+    ]
+    return sql, params
+
+
+def _temporal_clause(as_of: datetime | None) -> tuple[str, list[Any]]:
+    if as_of is None:
+        return "m.status = 'active' AND m.valid_to IS NULL", []
+    as_of_iso = _iso(as_of)
+    return (
+        "m.status != 'deleted' AND m.valid_from <= ? AND (m.valid_to IS NULL OR m.valid_to > ?)",
+        [as_of_iso, as_of_iso],
+    )
+
+
+def _row_to_space(row: sqlite3.Row) -> SpaceRecord:
+    return SpaceRecord(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        kind=SpaceKind(row["kind"]),
+        owner_id=row["owner_id"],
+        default_visibility=Visibility(row["default_visibility"]),
+        config=json.loads(row["config_json"]),
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
+    )
+
+
+def _row_to_acl(row: sqlite3.Row) -> AclEntry:
+    return AclEntry(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        space_id=row["space_id"],
+        resource_uri_prefix=row["resource_uri_prefix"],
+        principal_id=row["principal_id"],
+        role=row["role"],
+        permission=AclPermission(row["permission"]),
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
+    )
+
+
+def _row_to_source(row: sqlite3.Row) -> MemorySource:
+    return MemorySource(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        space_id=row["space_id"],
+        subject_id=row["subject_id"],
+        agent_id=row["agent_id"],
+        kind=row["kind"],
+        external_ref=row["external_ref"],
+        content=row["content"],
+        content_hash=row["content_hash"],
+        pii_redacted=bool(row["pii_redacted"]),
+        matched_guard_rules=json.loads(row["matched_guard_rules_json"]),
+        trust_level=row["trust_level"],
+        visibility=Visibility(row["visibility"]),
+        uri_hint=row["uri_hint"],
+        occurred_at=_parse_dt(row["occurred_at"]) or utc_now(),
+        operation_id=row["operation_id"],
+        extract_status=ExtractStatus(row["extract_status"]),
+        metadata=json.loads(row["metadata_json"]),
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
+        deleted_at=_parse_dt(row["deleted_at"]),
+    )
+
+
+def _row_to_item(row: sqlite3.Row, source_ids: list[str] | None = None) -> MemoryItem:
+    return MemoryItem(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        space_id=row["space_id"],
+        user_id=row["user_id"],
+        agent_id=row["agent_id"],
+        visibility=Visibility(row["visibility"]),
+        uri_path=row["uri_path"],
+        layer=MemoryLayer(row["layer"]),
+        fact_type=FactType(row["fact_type"]),
+        text=row["text"],
+        summary_l0=row["summary_l0"],
+        content_hash=row["content_hash"],
+        fts_tokens=row["fts_tokens"],
+        attrs=json.loads(row["attrs_json"]),
+        valid_from=_parse_dt(row["valid_from"]) or utc_now(),
+        valid_to=_parse_dt(row["valid_to"]),
+        recorded_at=_parse_dt(row["recorded_at"]) or utc_now(),
+        expired_at=_parse_dt(row["expired_at"]),
+        mentioned_at=_parse_dt(row["mentioned_at"]) or utc_now(),
+        confidence=float(row["confidence"]),
+        proof_count=int(row["proof_count"]),
+        status=MemoryStatus(row["status"]),
+        source_ids=list(source_ids or []),
+        extractor_model=row["extractor_model"],
+        prompt_version=row["prompt_version"],
+        version=int(row["version"]),
+    )
+
+
+def _row_to_revision(row: sqlite3.Row) -> MemoryRevision:
+    return MemoryRevision(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        memory_id=row["memory_id"],
+        action=row["action"],
+        reason=row["reason"],
+        actor_id=row["actor_id"],
+        before_json=json.loads(row["before_json"]) if row["before_json"] else None,
+        after_json=json.loads(row["after_json"]) if row["after_json"] else None,
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
+    )
+
+
+def _row_to_profile(row: sqlite3.Row) -> UserProfile:
+    return UserProfile(
+        tenant_id=row["tenant_id"],
+        space_id=row["space_id"],
+        subject_id=row["subject_id"],
+        static_facts=json.loads(row["static_facts_json"]),
+        dynamic_context=json.loads(row["dynamic_context_json"]),
+        rendered_md=row["rendered_md"],
+        updated_at=_parse_dt(row["updated_at"]) or utc_now(),
+    )
 
 
 class SqliteRepository(StorageRepository):
-    """MVP skeleton (in-memory dict placeholder until Week 1 SQLite + sqlite-vec DDL lands)."""
+    """Persistent WAL SQLite + sqlite-vec + jieba FTS5 repository for Personal mode."""
 
-    def __init__(self, db_path: str) -> None:
+    def __init__(self, db_path: str, embedding_dim: int = 1024) -> None:
+        if embedding_dim <= 0:
+            raise ValueError(f"embedding_dim must be positive, got {embedding_dim}")
+        self._raw_db_path = db_path
         self.db_path = Path(db_path)
-        self._sources: dict[str, MemorySource] = {}
-        self._items: dict[str, MemoryItem] = {}
-        self._profiles: dict[tuple[str, str], UserProfile] = {}
+        self.embedding_dim = int(embedding_dim)
+        self._conn: sqlite3.Connection | None = None
+        self._async_lock = asyncio.Lock()
+        self._thread_lock = threading.RLock()
+
+    def _require_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise RuntimeError("SqliteRepository is not initialized; call init_schema() first.")
+        return self._conn
+
+    @contextmanager
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        conn = self._require_conn()
+        with self._thread_lock:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                yield conn
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+    @contextmanager
+    def _read_conn(self) -> Iterator[sqlite3.Connection]:
+        conn = self._require_conn()
+        with self._thread_lock:
+            yield conn
+
+    def _assert_embedding_dim(self, vec: list[float]) -> None:
+        if len(vec) != self.embedding_dim:
+            raise EmbeddingDimensionError(
+                f"Expected embedding dimension {self.embedding_dim}, got {len(vec)}"
+            )
+
+    def _load_source_ids(
+        self, conn: sqlite3.Connection, tenant_id: str, memory_ids: list[str]
+    ) -> dict[str, list[str]]:
+        if not memory_ids:
+            return {}
+        placeholders = ",".join("?" for _ in memory_ids)
+        rows = conn.execute(
+            f"""
+            SELECT memory_id, source_id
+            FROM memory_provenance
+            WHERE tenant_id = ? AND memory_id IN ({placeholders})
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            [tenant_id, *memory_ids],
+        ).fetchall()
+        mapping: dict[str, list[str]] = {mid: [] for mid in memory_ids}
+        for r in rows:
+            mapping[r["memory_id"]].append(r["source_id"])
+        return mapping
+
+    def _hydrate_items(
+        self, conn: sqlite3.Connection, tenant_id: str, rows: list[sqlite3.Row]
+    ) -> list[MemoryItem]:
+        if not rows:
+            return []
+        ids = [r["id"] for r in rows]
+        prov_map = self._load_source_ids(conn, tenant_id, ids)
+        return [_row_to_item(r, prov_map.get(r["id"], [])) for r in rows]
 
     async def init_schema(self) -> None:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        # TODO(Week 1): initialize SQLite tables + sqlite-vec virtual table + jieba FTS5
+        async with self._async_lock:
+            with self._thread_lock:
+                if self._conn is not None:
+                    return
+                if self._raw_db_path != ":memory:":
+                    self.db_path.parent.mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(
+                    self._raw_db_path if self._raw_db_path == ":memory:" else str(self.db_path),
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+                conn.row_factory = sqlite3.Row
+                conn.enable_load_extension(True)
+                sqlite_vec.load(conn)
+                conn.enable_load_extension(False)
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
+                conn.execute("PRAGMA foreign_keys=ON;")
 
-    async def save_source(self, ctx: RequestContext, source: MemorySource) -> MemorySource:
-        self._sources[source.id] = source
-        return source
+                ddl = _MIGRATION_PATH.read_text(encoding="utf-8")
+                conn.executescript(ddl)
+                conn.execute(
+                    f"""
+                    CREATE VIRTUAL TABLE IF NOT EXISTS memory_vec USING vec0(
+                        memory_id TEXT PRIMARY KEY,
+                        tenant_id TEXT PARTITION KEY,
+                        space_id TEXT PARTITION KEY,
+                        embedding float[{self.embedding_dim}] distance_metric=cosine
+                    )
+                    """
+                )
+                self._conn = conn
+
+    async def close(self) -> None:
+        async with self._async_lock:
+            with self._thread_lock:
+                if self._conn is not None:
+                    self._conn.close()
+                    self._conn = None
+
+    async def ensure_space(self, ctx: RequestContext, space: SpaceRecord) -> SpaceRecord:
+        if space.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant space operation denied")
+        async with self._async_lock:
+            with self._tx() as conn:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO spaces (
+                        id, tenant_id, kind, owner_id, default_visibility, config_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        space.id,
+                        ctx.tenant_id,
+                        space.kind.value,
+                        space.owner_id,
+                        space.default_visibility.value,
+                        json.dumps(space.config, ensure_ascii=False),
+                        _iso(space.created_at),
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM spaces WHERE tenant_id = ? AND id = ?",
+                    (ctx.tenant_id, space.id),
+                ).fetchone()
+                assert row is not None
+                return _row_to_space(row)
+
+    async def grant_acl(self, ctx: RequestContext, entry: AclEntry) -> AclEntry:
+        if entry.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant ACL grant denied")
+        async with self._async_lock:
+            with self._tx() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO memory_acl (
+                        id, tenant_id, space_id, resource_uri_prefix,
+                        principal_id, role, permission, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (tenant_id, space_id, resource_uri_prefix, principal_id)
+                    DO UPDATE SET role = excluded.role, permission = excluded.permission
+                    """,
+                    (
+                        entry.id,
+                        ctx.tenant_id,
+                        entry.space_id,
+                        entry.resource_uri_prefix,
+                        entry.principal_id,
+                        entry.role,
+                        entry.permission.value,
+                        _iso(entry.created_at),
+                    ),
+                )
+                row = conn.execute(
+                    """
+                    SELECT * FROM memory_acl
+                    WHERE tenant_id = ? AND space_id = ?
+                      AND resource_uri_prefix = ? AND principal_id = ?
+                    """,
+                    (
+                        ctx.tenant_id,
+                        entry.space_id,
+                        entry.resource_uri_prefix,
+                        entry.principal_id,
+                    ),
+                ).fetchone()
+                assert row is not None
+                return _row_to_acl(row)
+
+    async def save_source(
+        self, ctx: RequestContext, source: MemorySource
+    ) -> tuple[MemorySource, bool]:
+        if source.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant source write denied")
+        async with self._async_lock:
+            with self._tx() as conn:
+                existing = conn.execute(
+                    """
+                    SELECT * FROM memory_sources
+                    WHERE tenant_id = ? AND space_id = ? AND subject_id = ?
+                      AND content_hash = ? AND deleted_at IS NULL
+                    LIMIT 1
+                    """,
+                    (ctx.tenant_id, source.space_id, source.subject_id, source.content_hash),
+                ).fetchone()
+                if existing is not None:
+                    return _row_to_source(existing), False
+
+                conn.execute(
+                    """
+                    INSERT INTO memory_sources (
+                        id, tenant_id, space_id, subject_id, agent_id, kind, external_ref,
+                        content, content_hash, pii_redacted, matched_guard_rules_json,
+                        trust_level, visibility, uri_hint, occurred_at, operation_id,
+                        extract_status, metadata_json, created_at, deleted_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        source.id,
+                        ctx.tenant_id,
+                        source.space_id,
+                        source.subject_id,
+                        source.agent_id,
+                        source.kind,
+                        source.external_ref,
+                        source.content,
+                        source.content_hash,
+                        int(source.pii_redacted),
+                        json.dumps(source.matched_guard_rules, ensure_ascii=False),
+                        source.trust_level,
+                        source.visibility.value,
+                        source.uri_hint,
+                        _iso(source.occurred_at),
+                        source.operation_id,
+                        source.extract_status.value,
+                        json.dumps(source.metadata, ensure_ascii=False),
+                        _iso(source.created_at),
+                        _iso(source.deleted_at),
+                    ),
+                )
+                return source.model_copy(), True
+
+    async def claim_pending_sources(
+        self, tenant_id: str, space_id: str, subject_id: str, limit: int = 20
+    ) -> list[MemorySource]:
+        if limit <= 0:
+            return []
+        async with self._async_lock:
+            with self._tx() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM memory_sources
+                    WHERE tenant_id = ? AND space_id = ? AND subject_id = ?
+                      AND extract_status = 'pending' AND deleted_at IS NULL
+                    ORDER BY created_at ASC, occurred_at ASC, rowid ASC
+                    LIMIT ?
+                    """,
+                    (tenant_id, space_id, subject_id, limit),
+                ).fetchall()
+                if not rows:
+                    return []
+                ids = [r["id"] for r in rows]
+                placeholders = ",".join("?" for _ in ids)
+                conn.execute(
+                    f"""
+                    UPDATE memory_sources
+                    SET extract_status = 'processing'
+                    WHERE id IN ({placeholders})
+                    """,
+                    ids,
+                )
+                claimed: list[MemorySource] = []
+                for row in rows:
+                    src = _row_to_source(row)
+                    src.extract_status = ExtractStatus.PROCESSING
+                    claimed.append(src)
+                return claimed
+
+    async def mark_sources_status(
+        self, source_ids: list[str], status: ExtractStatus
+    ) -> None:
+        if not source_ids:
+            return None
+        async with self._async_lock:
+            with self._tx() as conn:
+                placeholders = ",".join("?" for _ in source_ids)
+                conn.execute(
+                    f"""
+                    UPDATE memory_sources
+                    SET extract_status = ?
+                    WHERE id IN ({placeholders})
+                    """,
+                    [status.value, *source_ids],
+                )
+
+    async def list_active_memories_for_subject(
+        self, ctx: RequestContext, space_id: str, subject_id: str, limit: int = 50
+    ) -> list[MemoryItem]:
+        if limit <= 0:
+            return []
+        acl_sql, acl_params = _acl_clause(ctx)
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT m.*
+                FROM memory_items m
+                WHERE m.tenant_id = ? AND m.space_id = ? AND m.user_id = ?
+                  AND m.status = 'active' AND m.valid_to IS NULL
+                  AND {acl_sql}
+                ORDER BY m.recorded_at ASC, m.valid_from ASC, m.id ASC
+                LIMIT ?
+                """,
+                [ctx.tenant_id, space_id, subject_id, *acl_params, limit],
+            ).fetchall()
+            return self._hydrate_items(conn, ctx.tenant_id, rows)
+
+    async def find_active_by_hash(
+        self, ctx: RequestContext, space_id: str, subject_id: str, content_hash: str
+    ) -> MemoryItem | None:
+        if not content_hash:
+            return None
+        acl_sql, acl_params = _acl_clause(ctx)
+        with self._read_conn() as conn:
+            row = conn.execute(
+                f"""
+                SELECT m.*
+                FROM memory_items m
+                WHERE m.tenant_id = ? AND m.space_id = ? AND m.user_id = ?
+                  AND m.content_hash = ?
+                  AND m.status = 'active' AND m.valid_to IS NULL
+                  AND {acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, space_id, subject_id, content_hash, *acl_params],
+            ).fetchone()
+            if row is None:
+                return None
+            return self._hydrate_items(conn, ctx.tenant_id, [row])[0]
+
+    async def reinforce_memory(
+        self, ctx: RequestContext, memory_id: str, source_ids: list[str]
+    ) -> MemoryItem | None:
+        acl_sql, acl_params = _acl_clause(ctx)
+        now_iso = _iso(utc_now())
+        async with self._async_lock:
+            with self._tx() as conn:
+                row = conn.execute(
+                    f"""
+                    SELECT m.*
+                    FROM memory_items m
+                    WHERE m.id = ? AND m.tenant_id = ?
+                      AND m.status = 'active' AND m.valid_to IS NULL
+                      AND {acl_sql}
+                    LIMIT 1
+                    """,
+                    [memory_id, ctx.tenant_id, *acl_params],
+                ).fetchone()
+                if row is None:
+                    return None
+
+                new_proof = int(row["proof_count"]) + 1
+                new_ver = int(row["version"]) + 1
+                conn.execute(
+                    """
+                    UPDATE memory_items
+                    SET proof_count = ?, version = ?
+                    WHERE id = ? AND tenant_id = ?
+                    """,
+                    (new_proof, new_ver, memory_id, ctx.tenant_id),
+                )
+                for sid in source_ids:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO memory_provenance (
+                            tenant_id, memory_id, source_id, parent_memory_id, created_at
+                        ) VALUES (?, ?, ?, NULL, ?)
+                        """,
+                        (ctx.tenant_id, memory_id, sid, now_iso),
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO memory_revisions (
+                        id, tenant_id, memory_id, action, reason, actor_id,
+                        before_json, after_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"rev_{uuid.uuid4().hex[:12]}",
+                        ctx.tenant_id,
+                        memory_id,
+                        "reinforced",
+                        "duplicate_fact_reinforced",
+                        ctx.user_id,
+                        json.dumps(
+                            {"proof_count": int(row["proof_count"]), "version": int(row["version"])}
+                        ),
+                        json.dumps({"proof_count": new_proof, "version": new_ver}),
+                        now_iso,
+                    ),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM memory_items WHERE id = ? AND tenant_id = ?",
+                    (memory_id, ctx.tenant_id),
+                ).fetchone()
+                assert updated is not None
+                return self._hydrate_items(conn, ctx.tenant_id, [updated])[0]
 
     async def upsert_memory(
         self, ctx: RequestContext, item: MemoryItem, embedding: list[float]
     ) -> MemoryItem:
-        self._items[item.id] = item
-        return item
+        if item.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant memory write denied")
+        self._assert_embedding_dim(embedding)
+        fts_tokens = item.fts_tokens or tokenize_for_fts(item.text)
+        now_iso = _iso(utc_now())
+        serialized_vec = sqlite_vec.serialize_float32(embedding)
+
+        async with self._async_lock:
+            with self._tx() as conn:
+                existing = conn.execute(
+                    "SELECT * FROM memory_items WHERE id = ?",
+                    (item.id,),
+                ).fetchone()
+                if existing is not None and existing["tenant_id"] != ctx.tenant_id:
+                    raise PermissionError("Cross-tenant memory overwrite denied")
+
+                is_update = existing is not None
+                next_version = (
+                    max(item.version, int(existing["version"]) + 1) if existing else item.version
+                )
+                before_json = (
+                    json.dumps(
+                        {
+                            "text": existing["text"],
+                            "status": existing["status"],
+                            "version": int(existing["version"]),
+                        },
+                        ensure_ascii=False,
+                    )
+                    if existing is not None
+                    else None
+                )
+
+                conn.execute(
+                    """
+                    INSERT INTO memory_items (
+                        id, tenant_id, space_id, user_id, agent_id, visibility, uri_path,
+                        layer, fact_type, text, summary_l0, content_hash, fts_tokens, attrs_json,
+                        valid_from, valid_to, recorded_at, expired_at, mentioned_at,
+                        confidence, proof_count, status, extractor_model, prompt_version, version
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    )
+                    ON CONFLICT(id) DO UPDATE SET
+                        space_id = excluded.space_id,
+                        user_id = excluded.user_id,
+                        agent_id = excluded.agent_id,
+                        visibility = excluded.visibility,
+                        uri_path = excluded.uri_path,
+                        layer = excluded.layer,
+                        fact_type = excluded.fact_type,
+                        text = excluded.text,
+                        summary_l0 = excluded.summary_l0,
+                        content_hash = excluded.content_hash,
+                        fts_tokens = excluded.fts_tokens,
+                        attrs_json = excluded.attrs_json,
+                        valid_from = excluded.valid_from,
+                        valid_to = excluded.valid_to,
+                        recorded_at = excluded.recorded_at,
+                        expired_at = excluded.expired_at,
+                        mentioned_at = excluded.mentioned_at,
+                        confidence = excluded.confidence,
+                        proof_count = excluded.proof_count,
+                        status = excluded.status,
+                        extractor_model = excluded.extractor_model,
+                        prompt_version = excluded.prompt_version,
+                        version = excluded.version
+                    """,
+                    (
+                        item.id,
+                        ctx.tenant_id,
+                        item.space_id,
+                        item.user_id,
+                        item.agent_id,
+                        item.visibility.value,
+                        item.uri_path,
+                        item.layer.value,
+                        item.fact_type.value,
+                        item.text,
+                        item.summary_l0,
+                        item.content_hash,
+                        fts_tokens,
+                        json.dumps(item.attrs, ensure_ascii=False),
+                        _iso(item.valid_from),
+                        _iso(item.valid_to),
+                        _iso(item.recorded_at),
+                        _iso(item.expired_at),
+                        _iso(item.mentioned_at),
+                        float(item.confidence),
+                        int(item.proof_count),
+                        item.status.value,
+                        item.extractor_model,
+                        item.prompt_version,
+                        int(next_version),
+                    ),
+                )
+
+                # vec0 rejects INSERT OR REPLACE on primary key, so delete before inserting
+                conn.execute("DELETE FROM memory_vec WHERE memory_id = ?", (item.id,))
+                conn.execute(
+                    """
+                    INSERT INTO memory_vec (memory_id, tenant_id, space_id, embedding)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (item.id, ctx.tenant_id, item.space_id, serialized_vec),
+                )
+
+                conn.execute("DELETE FROM memory_fts WHERE memory_id = ?", (item.id,))
+                conn.execute(
+                    """
+                    INSERT INTO memory_fts (memory_id, tenant_id, space_id, fts_tokens)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (item.id, ctx.tenant_id, item.space_id, fts_tokens),
+                )
+
+                for sid in item.source_ids:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO memory_provenance (
+                            tenant_id, memory_id, source_id, parent_memory_id, created_at
+                        ) VALUES (?, ?, ?, NULL, ?)
+                        """,
+                        (ctx.tenant_id, item.id, sid, now_iso),
+                    )
+
+                after_json = json.dumps(
+                    {
+                        "text": item.text,
+                        "status": item.status.value,
+                        "version": int(next_version),
+                    },
+                    ensure_ascii=False,
+                )
+                conn.execute(
+                    """
+                    INSERT INTO memory_revisions (
+                        id, tenant_id, memory_id, action, reason, actor_id,
+                        before_json, after_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"rev_{uuid.uuid4().hex[:12]}",
+                        ctx.tenant_id,
+                        item.id,
+                        "updated" if is_update else "created",
+                        "",
+                        ctx.user_id,
+                        before_json,
+                        after_json,
+                        now_iso,
+                    ),
+                )
+
+                stored = conn.execute(
+                    "SELECT * FROM memory_items WHERE id = ? AND tenant_id = ?",
+                    (item.id, ctx.tenant_id),
+                ).fetchone()
+                assert stored is not None
+                return self._hydrate_items(conn, ctx.tenant_id, [stored])[0]
 
     async def invalidate_memory(
         self, ctx: RequestContext, memory_id: str, valid_to: datetime, reason: str = ""
     ) -> bool:
-        item = self._items.get(memory_id)
-        if not item or item.tenant_id != ctx.tenant_id:
-            return False
-        item.valid_to = valid_to
-        item.expired_at = valid_to
-        item.status = MemoryStatus.INVALIDATED
-        item.version += 1
-        return True
+        acl_sql, acl_params = _acl_clause(ctx)
+        valid_to_iso = _iso(valid_to)
+        expired_iso = _iso(utc_now())
+        async with self._async_lock:
+            with self._tx() as conn:
+                row = conn.execute(
+                    f"""
+                    SELECT m.*
+                    FROM memory_items m
+                    WHERE m.id = ? AND m.tenant_id = ? AND m.status = 'active'
+                      AND {acl_sql}
+                    LIMIT 1
+                    """,
+                    [memory_id, ctx.tenant_id, *acl_params],
+                ).fetchone()
+                if row is None:
+                    return False
+
+                new_ver = int(row["version"]) + 1
+                conn.execute(
+                    """
+                    UPDATE memory_items
+                    SET valid_to = ?, expired_at = ?, status = 'invalidated', version = ?
+                    WHERE id = ? AND tenant_id = ?
+                    """,
+                    (valid_to_iso, expired_iso, new_ver, memory_id, ctx.tenant_id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO memory_revisions (
+                        id, tenant_id, memory_id, action, reason, actor_id,
+                        before_json, after_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"rev_{uuid.uuid4().hex[:12]}",
+                        ctx.tenant_id,
+                        memory_id,
+                        "invalidated",
+                        reason,
+                        ctx.user_id,
+                        json.dumps(
+                            {
+                                "status": row["status"],
+                                "valid_to": row["valid_to"],
+                                "version": int(row["version"]),
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "status": MemoryStatus.INVALIDATED.value,
+                                "valid_to": valid_to_iso,
+                                "expired_at": expired_iso,
+                                "version": new_ver,
+                            }
+                        ),
+                        expired_iso,
+                    ),
+                )
+                return True
+
+    async def get_provenance(
+        self, ctx: RequestContext, memory_id: str
+    ) -> list[MemorySource]:
+        acl_sql, acl_params = _acl_clause(ctx)
+        with self._read_conn() as conn:
+            authorized = conn.execute(
+                f"""
+                SELECT 1
+                FROM memory_items m
+                WHERE m.id = ? AND m.tenant_id = ? AND m.status != 'deleted'
+                  AND {acl_sql}
+                LIMIT 1
+                """,
+                [memory_id, ctx.tenant_id, *acl_params],
+            ).fetchone()
+            if authorized is None:
+                return []
+
+            rows = conn.execute(
+                """
+                SELECT s.*
+                FROM memory_sources s
+                JOIN memory_provenance p
+                  ON p.source_id = s.id AND p.tenant_id = s.tenant_id
+                WHERE p.tenant_id = ? AND p.memory_id = ? AND s.deleted_at IS NULL
+                ORDER BY s.occurred_at ASC, s.created_at ASC, s.rowid ASC
+                """,
+                (ctx.tenant_id, memory_id),
+            ).fetchall()
+            return [_row_to_source(r) for r in rows]
+
+    async def get_revisions(
+        self, ctx: RequestContext, memory_id: str
+    ) -> list[MemoryRevision]:
+        acl_sql, acl_params = _acl_clause(ctx)
+        with self._read_conn() as conn:
+            authorized = conn.execute(
+                f"""
+                SELECT 1
+                FROM memory_items m
+                WHERE m.id = ? AND m.tenant_id = ? AND m.status != 'deleted'
+                  AND {acl_sql}
+                LIMIT 1
+                """,
+                [memory_id, ctx.tenant_id, *acl_params],
+            ).fetchone()
+            if authorized is None:
+                return []
+
+            rows = conn.execute(
+                """
+                SELECT * FROM memory_revisions
+                WHERE tenant_id = ? AND memory_id = ?
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (ctx.tenant_id, memory_id),
+            ).fetchall()
+            return [_row_to_revision(r) for r in rows]
 
     async def get_profile(
         self, ctx: RequestContext, space_id: str, subject_id: str
     ) -> UserProfile | None:
-        return self._profiles.get((space_id, subject_id))
+        with self._read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM user_profiles
+                WHERE tenant_id = ? AND space_id = ? AND subject_id = ?
+                LIMIT 1
+                """,
+                (ctx.tenant_id, space_id, subject_id),
+            ).fetchone()
+            return _row_to_profile(row) if row is not None else None
 
     async def save_profile(self, ctx: RequestContext, profile: UserProfile) -> UserProfile:
-        self._profiles[(profile.space_id, profile.subject_id)] = profile
-        return profile
+        if profile.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant profile write denied")
+        updated_iso = _iso(profile.updated_at)
+        async with self._async_lock:
+            with self._tx() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO user_profiles (
+                        id, tenant_id, space_id, subject_id,
+                        static_facts_json, dynamic_context_json, rendered_md, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (tenant_id, space_id, subject_id)
+                    DO UPDATE SET
+                        static_facts_json = excluded.static_facts_json,
+                        dynamic_context_json = excluded.dynamic_context_json,
+                        rendered_md = excluded.rendered_md,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        f"prof_{uuid.uuid4().hex[:12]}",
+                        ctx.tenant_id,
+                        profile.space_id,
+                        profile.subject_id,
+                        json.dumps(profile.static_facts, ensure_ascii=False),
+                        json.dumps(profile.dynamic_context, ensure_ascii=False),
+                        profile.rendered_md,
+                        updated_iso,
+                    ),
+                )
+                row = conn.execute(
+                    """
+                    SELECT * FROM user_profiles
+                    WHERE tenant_id = ? AND space_id = ? AND subject_id = ?
+                    LIMIT 1
+                    """,
+                    (ctx.tenant_id, profile.space_id, profile.subject_id),
+                ).fetchone()
+                assert row is not None
+                return _row_to_profile(row)
 
     async def hybrid_search(
         self,
@@ -61,49 +972,196 @@ class SqliteRepository(StorageRepository):
         uri_prefix: str | None = None,
         top_k: int = 10,
     ) -> list[MemoryItem]:
-        # TODO(Week 2): sqlite-vec cosine + FTS5 BM25 RRF fusion + 4-tier ACL filter
-        results: list[MemoryItem] = []
-        for item in self._items.values():
-            if item.tenant_id != ctx.tenant_id or item.space_id != space_id:
-                continue
-            if as_of is None and item.status != MemoryStatus.ACTIVE:
-                continue
-            if uri_prefix and not item.uri_path.startswith(uri_prefix):
-                continue
-            results.append(item)
-        return results[:top_k]
+        self._assert_embedding_dim(query_embedding)
+        if top_k <= 0:
+            return []
+
+        temp_sql, temp_params = _temporal_clause(as_of)
+        acl_sql, acl_params = _acl_clause(ctx)
+
+        shared_clauses = [
+            "m.tenant_id = ?",
+            "m.space_id = ?",
+            temp_sql,
+            acl_sql,
+        ]
+        shared_params: list[Any] = [ctx.tenant_id, space_id, *temp_params, *acl_params]
+        if uri_prefix:
+            shared_clauses.append("substr(m.uri_path, 1, length(?)) = ?")
+            shared_params.extend([uri_prefix, uri_prefix])
+        shared_where = " AND ".join(shared_clauses)
+
+        vec_k = min(max(top_k * 20, 500), _MAX_VEC_K)
+        candidate_limit = max(top_k * 5, 50)
+        q_blob = sqlite_vec.serialize_float32(query_embedding)
+        fts_query = build_fts5_query(query)
+
+        with self._read_conn() as conn:
+            vec_rows = conn.execute(
+                f"""
+                SELECT m.*, v.distance AS _vec_dist
+                FROM memory_vec v
+                JOIN memory_items m ON m.id = v.memory_id
+                WHERE v.embedding MATCH ?
+                  AND k = ?
+                  AND v.tenant_id = ?
+                  AND v.space_id = ?
+                  AND {shared_where}
+                ORDER BY v.distance ASC
+                """,
+                [q_blob, vec_k, ctx.tenant_id, space_id, *shared_params],
+            ).fetchall()[:candidate_limit]
+
+            fts_rows: list[sqlite3.Row] = []
+            if fts_query:
+                fts_rows = conn.execute(
+                    f"""
+                    SELECT m.*, bm25(memory_fts) AS _fts_score
+                    FROM memory_fts
+                    JOIN memory_items m ON m.id = memory_fts.memory_id
+                    WHERE memory_fts MATCH ?
+                      AND memory_fts.tenant_id = ?
+                      AND memory_fts.space_id = ?
+                      AND {shared_where}
+                    ORDER BY _fts_score ASC
+                    LIMIT ?
+                    """,
+                    [fts_query, ctx.tenant_id, space_id, *shared_params, candidate_limit],
+                ).fetchall()
+
+            rrf_scores: dict[str, float] = {}
+            rows_by_id: dict[str, sqlite3.Row] = {}
+
+            for rank, row in enumerate(vec_rows, start=1):
+                mid = row["id"]
+                rows_by_id[mid] = row
+                rrf_scores[mid] = rrf_scores.get(mid, 0.0) + 1.0 / (_RRF_K + rank)
+
+            for rank, row in enumerate(fts_rows, start=1):
+                mid = row["id"]
+                rows_by_id.setdefault(mid, row)
+                rrf_scores[mid] = rrf_scores.get(mid, 0.0) + 1.0 / (_RRF_K + rank)
+
+            if not rrf_scores:
+                return []
+
+            ranked_ids = sorted(
+                rrf_scores,
+                key=lambda mid: (-rrf_scores[mid], rows_by_id[mid]["recorded_at"], mid),
+            )[:top_k]
+            ordered_rows = [rows_by_id[mid] for mid in ranked_ids]
+            return self._hydrate_items(conn, ctx.tenant_id, ordered_rows)
 
     async def list_by_uri(
-        self, ctx: RequestContext, space_id: str, uri_prefix: str
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        uri_prefix: str,
+        as_of: datetime | None = None,
     ) -> list[MemoryItem]:
-        return [
-            item
-            for item in self._items.values()
-            if item.tenant_id == ctx.tenant_id
-            and item.space_id == space_id
-            and item.status == MemoryStatus.ACTIVE
-            and item.uri_path.startswith(uri_prefix)
-        ]
+        temp_sql, temp_params = _temporal_clause(as_of)
+        acl_sql, acl_params = _acl_clause(ctx)
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT m.*
+                FROM memory_items m
+                WHERE m.tenant_id = ? AND m.space_id = ?
+                  AND substr(m.uri_path, 1, length(?)) = ?
+                  AND {temp_sql}
+                  AND {acl_sql}
+                ORDER BY m.uri_path ASC, m.valid_from DESC, m.id ASC
+                """,
+                [ctx.tenant_id, space_id, uri_prefix, uri_prefix, *temp_params, *acl_params],
+            ).fetchall()
+            return self._hydrate_items(conn, ctx.tenant_id, rows)
 
     async def cascade_erase_subject(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
-        deleted_items = [
-            k
-            for k, v in self._items.items()
-            if v.tenant_id == ctx.tenant_id
-            and v.user_id == subject_id
-            and (space_id is None or v.space_id == space_id)
-        ]
-        for k in deleted_items:
-            del self._items[k]
+        space_filter = " AND space_id = ?" if space_id is not None else ""
+        subject_params: list[Any] = (
+            [ctx.tenant_id, subject_id, space_id]
+            if space_id is not None
+            else [ctx.tenant_id, subject_id]
+        )
 
-        deleted_profiles = [
-            k
-            for k in self._profiles
-            if k[1] == subject_id and (space_id is None or k[0] == space_id)
-        ]
-        for k in deleted_profiles:
-            del self._profiles[k]
-
-        return {"items": len(deleted_items), "profiles": len(deleted_profiles), "sources": 0}
+        async with self._async_lock:
+            with self._tx() as conn:
+                prov_cur = conn.execute(
+                    f"""
+                    DELETE FROM memory_provenance
+                    WHERE tenant_id = ?
+                      AND (
+                          memory_id IN (
+                              SELECT id FROM memory_items
+                              WHERE tenant_id = ? AND user_id = ?{space_filter}
+                          )
+                          OR source_id IN (
+                              SELECT id FROM memory_sources
+                              WHERE tenant_id = ? AND subject_id = ?{space_filter}
+                          )
+                      )
+                    """,
+                    [ctx.tenant_id, *subject_params, *subject_params],
+                )
+                rev_cur = conn.execute(
+                    f"""
+                    DELETE FROM memory_revisions
+                    WHERE tenant_id = ?
+                      AND memory_id IN (
+                          SELECT id FROM memory_items
+                          WHERE tenant_id = ? AND user_id = ?{space_filter}
+                      )
+                    """,
+                    [ctx.tenant_id, *subject_params],
+                )
+                conn.execute(
+                    f"""
+                    DELETE FROM memory_vec
+                    WHERE memory_id IN (
+                        SELECT id FROM memory_items
+                        WHERE tenant_id = ? AND user_id = ?{space_filter}
+                    )
+                    """,
+                    subject_params,
+                )
+                conn.execute(
+                    f"""
+                    DELETE FROM memory_fts
+                    WHERE tenant_id = ?
+                      AND memory_id IN (
+                          SELECT id FROM memory_items
+                          WHERE tenant_id = ? AND user_id = ?{space_filter}
+                      )
+                    """,
+                    [ctx.tenant_id, *subject_params],
+                )
+                items_cur = conn.execute(
+                    f"""
+                    DELETE FROM memory_items
+                    WHERE tenant_id = ? AND user_id = ?{space_filter}
+                    """,
+                    subject_params,
+                )
+                sources_cur = conn.execute(
+                    f"""
+                    DELETE FROM memory_sources
+                    WHERE tenant_id = ? AND subject_id = ?{space_filter}
+                    """,
+                    subject_params,
+                )
+                profiles_cur = conn.execute(
+                    f"""
+                    DELETE FROM user_profiles
+                    WHERE tenant_id = ? AND subject_id = ?{space_filter}
+                    """,
+                    subject_params,
+                )
+                return {
+                    "items": items_cur.rowcount,
+                    "sources": sources_cur.rowcount,
+                    "profiles": profiles_cur.rowcount,
+                    "provenance": prov_cur.rowcount,
+                    "revisions": rev_cur.rowcount,
+                }

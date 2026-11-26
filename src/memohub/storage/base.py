@@ -3,7 +3,16 @@
 from abc import ABC, abstractmethod
 from datetime import datetime
 
-from memohub.models import MemoryItem, MemorySource, RequestContext, UserProfile
+from memohub.models import (
+    AclEntry,
+    ExtractStatus,
+    MemoryItem,
+    MemoryRevision,
+    MemorySource,
+    RequestContext,
+    SpaceRecord,
+    UserProfile,
+)
 
 
 class StorageRepository(ABC):
@@ -11,23 +20,79 @@ class StorageRepository(ABC):
 
     @abstractmethod
     async def init_schema(self) -> None:
-        """Create core tables, vector index, and (for PG) tenant RLS policies."""
+        """Create core tables, vector index, FTS index, and (for PG) tenant RLS policies."""
 
     @abstractmethod
-    async def save_source(self, ctx: RequestContext, source: MemorySource) -> MemorySource:
-        """Persist immutable L0 conversation/event source."""
+    async def close(self) -> None:
+        """Release underlying connections/pools cleanly."""
+
+    @abstractmethod
+    async def ensure_space(self, ctx: RequestContext, space: SpaceRecord) -> SpaceRecord:
+        """Create space record if absent and return stored record."""
+
+    @abstractmethod
+    async def grant_acl(self, ctx: RequestContext, entry: AclEntry) -> AclEntry:
+        """Insert or update an explicit ACL grant for a space/URI prefix."""
+
+    @abstractmethod
+    async def save_source(
+        self, ctx: RequestContext, source: MemorySource
+    ) -> tuple[MemorySource, bool]:
+        """Persist immutable L0 source idempotently by (tenant, space, subject, content_hash)."""
+
+    @abstractmethod
+    async def claim_pending_sources(
+        self, tenant_id: str, space_id: str, subject_id: str, limit: int = 20
+    ) -> list[MemorySource]:
+        """Atomically claim pending L0 sources for Per-User Buffer batch extraction."""
+
+    @abstractmethod
+    async def mark_sources_status(
+        self, source_ids: list[str], status: ExtractStatus
+    ) -> None:
+        """Update extraction status on processed L0 sources."""
+
+    @abstractmethod
+    async def list_active_memories_for_subject(
+        self, ctx: RequestContext, space_id: str, subject_id: str, limit: int = 50
+    ) -> list[MemoryItem]:
+        """Return currently active memories for UUID->int prompt mapping."""
+
+    @abstractmethod
+    async def find_active_by_hash(
+        self, ctx: RequestContext, space_id: str, subject_id: str, content_hash: str
+    ) -> MemoryItem | None:
+        """Lookup active L1 fact by normalized content MD5 hash for dedup."""
+
+    @abstractmethod
+    async def reinforce_memory(
+        self, ctx: RequestContext, memory_id: str, source_ids: list[str]
+    ) -> MemoryItem | None:
+        """Increment proof_count, append provenance links, and bump version."""
 
     @abstractmethod
     async def upsert_memory(
         self, ctx: RequestContext, item: MemoryItem, embedding: list[float]
     ) -> MemoryItem:
-        """Insert/update L1 fact with vector & Chinese BM25 index."""
+        """Transactionally persist L1 fact, vector index, FTS index, provenance, and revision."""
 
     @abstractmethod
     async def invalidate_memory(
         self, ctx: RequestContext, memory_id: str, valid_to: datetime, reason: str = ""
     ) -> bool:
         """Bi-temporal soft invalidation (sets valid_to & expired_at without hard deletion)."""
+
+    @abstractmethod
+    async def get_provenance(
+        self, ctx: RequestContext, memory_id: str
+    ) -> list[MemorySource]:
+        """Return L0 source records supporting a memory item (enforcing ACL)."""
+
+    @abstractmethod
+    async def get_revisions(
+        self, ctx: RequestContext, memory_id: str
+    ) -> list[MemoryRevision]:
+        """Return revision audit history for a memory item."""
 
     @abstractmethod
     async def get_profile(
@@ -50,16 +115,20 @@ class StorageRepository(ABC):
         uri_prefix: str | None = None,
         top_k: int = 10,
     ) -> list[MemoryItem]:
-        """ACL-filtered & bi-temporal-filtered Vector + Chinese BM25 RRF retrieval."""
+        """SQL-pushed ACL & bi-temporal Vector + Chinese BM25 RRF retrieval."""
 
     @abstractmethod
     async def list_by_uri(
-        self, ctx: RequestContext, space_id: str, uri_prefix: str
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        uri_prefix: str,
+        as_of: datetime | None = None,
     ) -> list[MemoryItem]:
-        """List active memories under a mem:// virtual directory prefix."""
+        """List memories under a mem:// virtual directory prefix (ACL & bi-temporal filtered)."""
 
     @abstractmethod
     async def cascade_erase_subject(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
-        """Cascade delete L0 sources, L1 facts, embeddings, and profiles for a subject."""
+        """Transactionally cascade delete L0 sources, L1 facts, vectors, FTS, and profiles."""

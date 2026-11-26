@@ -32,6 +32,7 @@ from memohub.models import (
     RetainResponse,
     SpaceKind,
     SpaceRecord,
+    UriNode,
     UriTier,
     UserProfile,
     Visibility,
@@ -314,11 +315,89 @@ class MemoHubEngine:
             degraded=False,
         )
 
+    @staticmethod
+    def _resolve_profile_target(
+        space_id: str, normalized_uri: str, ctx: RequestContext
+    ) -> str | None:
+        if normalized_uri.startswith("mem://personal/"):
+            rest = normalized_uri[len("mem://personal/") :]
+            first_seg = rest.split("/", 1)[0]
+            if first_seg:
+                return first_seg
+        if space_id.startswith("personal:"):
+            subj = space_id.split(":", 1)[1]
+            return subj or ctx.user_id
+        if space_id == "personal":
+            return ctx.user_id
+        return None
+
+    async def list_uri(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        uri: str = "mem://",
+        as_of: datetime | None = None,
+    ) -> list[UriNode]:
+        normalized = self.projector.normalize_uri(uri)
+        query_prefix = (
+            normalized
+            if (normalized == "mem://" or normalized.endswith("/"))
+            else f"{normalized}/"
+        )
+        items = await self.repo.list_by_uri(ctx, space_id, query_prefix, as_of=as_of)
+        target_subject = self._resolve_profile_target(space_id, normalized, ctx)
+        profile = (
+            await self.repo.get_profile(ctx, space_id, target_subject)
+            if target_subject is not None
+            else None
+        )
+        return self.projector.list_uri_children(normalized, items, profile=profile)
+
     async def browse_uri(
-        self, ctx: RequestContext, space_id: str, uri: str, tier: UriTier = UriTier.L1
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        uri: str,
+        tier: UriTier = UriTier.L1,
+        as_of: datetime | None = None,
     ) -> str:
-        items = await self.repo.list_by_uri(ctx, space_id, uri)
-        return self.projector.render_uri_view(uri, items, tier)
+        normalized = self.projector.normalize_uri(uri)
+        if self.projector.is_profile_uri(normalized):
+            target_subject = self._resolve_profile_target(space_id, normalized, ctx) or ctx.user_id
+            profile = await self.repo.get_profile(ctx, space_id, target_subject)
+            return self.projector.render_uri_view(normalized, [], tier, profile=profile)
+
+        effective_tier = tier
+        query_prefix = normalized
+        if normalized == "mem://.abstract.md" or normalized.endswith("/.abstract.md"):
+            effective_tier = UriTier.L0
+            query_prefix = (
+                "mem://"
+                if normalized == "mem://.abstract.md"
+                else normalized[: -len(".abstract.md")]
+            )
+        elif normalized == "mem://.overview.md" or normalized.endswith("/.overview.md"):
+            effective_tier = UriTier.L1
+            query_prefix = (
+                "mem://"
+                if normalized == "mem://.overview.md"
+                else normalized[: -len(".overview.md")]
+            )
+
+        items = await self.repo.list_by_uri(ctx, space_id, query_prefix, as_of=as_of)
+        scoped_items = self.projector.filter_items_for_uri(query_prefix, items)
+        provenance_map: dict[str, list[MemorySource]] | None = None
+        if effective_tier == UriTier.L2 and scoped_items:
+            provenance_map = {}
+            for item in scoped_items:
+                provenance_map[item.id] = await self.repo.get_provenance(ctx, item.id)
+
+        return self.projector.render_uri_view(
+            normalized,
+            scoped_items,
+            effective_tier,
+            provenance_map=provenance_map,
+        )
 
     async def invalidate(
         self, ctx: RequestContext, memory_id: str, valid_to: datetime, reason: str = ""

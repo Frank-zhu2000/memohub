@@ -115,6 +115,11 @@ async def handle_permission_error(_request: Request, exc: PermissionError) -> JS
     return JSONResponse(status_code=403, content={"detail": str(exc)})
 
 
+@app.exception_handler(ValueError)
+async def handle_value_error(_request: Request, exc: ValueError) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+
 class InvalidatePayload(BaseModel):
     valid_to: datetime | None = None
     reason: str = ""
@@ -189,6 +194,18 @@ async def recall(
     return await engine.recall(ctx, space_id, req)
 
 
+@app.get("/v1/uri/ls")
+async def list_uri(
+    space_id: Annotated[str, Query()],
+    engine: EngineDep,
+    ctx: ContextDep,
+    uri: Annotated[str, Query()] = "mem://",
+    as_of: Annotated[datetime | None, Query()] = None,
+) -> dict[str, object]:
+    nodes = await engine.list_uri(ctx, space_id, uri, as_of=as_of)
+    return {"uri": uri, "nodes": [n.model_dump() for n in nodes]}
+
+
 @app.get("/v1/uri/read")
 async def read_uri(
     space_id: Annotated[str, Query()],
@@ -196,8 +213,9 @@ async def read_uri(
     ctx: ContextDep,
     uri: Annotated[str, Query()] = "mem://",
     tier: Annotated[UriTier, Query()] = UriTier.L1,
+    as_of: Annotated[datetime | None, Query()] = None,
 ) -> dict[str, str]:
-    content = await engine.browse_uri(ctx, space_id, uri, tier)
+    content = await engine.browse_uri(ctx, space_id, uri, tier, as_of=as_of)
     return {"uri": uri, "tier": tier.value, "content": content}
 
 

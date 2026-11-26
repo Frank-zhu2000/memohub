@@ -21,6 +21,7 @@ from memohub.models import (
     AclEntry,
     AclGrantRequest,
     ExtractStatus,
+    MdSyncResponse,
     MemoryItem,
     MemoryRevision,
     MemorySource,
@@ -198,20 +199,33 @@ class MemoHubEngine:
             )
         return profile
 
-    def _guard_profile_entries(self, raw_entries: list[str]) -> list[str]:
+    def _guard_bullets_with_audit(
+        self, raw_entries: list[str]
+    ) -> tuple[list[str], bool, list[str]]:
         cleaned: list[str] = []
         seen: set[str] = set()
+        any_redacted = False
+        matched_rules: list[str] = []
         for raw in raw_entries:
             text = raw.strip()
             if not text:
                 continue
             guarded = self.guard.inspect_and_redact(text)
+            if guarded.redacted:
+                any_redacted = True
+            for rule in guarded.matched_rules:
+                if rule not in matched_rules:
+                    matched_rules.append(rule)
             if guarded.trust_level == "untrusted":
                 continue
             sanitized = guarded.sanitized_text.strip()
             if sanitized and sanitized not in seen:
                 seen.add(sanitized)
                 cleaned.append(sanitized)
+        return cleaned, any_redacted, matched_rules
+
+    def _guard_profile_entries(self, raw_entries: list[str]) -> list[str]:
+        cleaned, _, _ = self._guard_bullets_with_audit(raw_entries)
         return cleaned
 
     async def update_profile(
@@ -399,19 +413,159 @@ class MemoHubEngine:
             provenance_map=provenance_map,
         )
 
+    async def _resync_personal_projection_if_exists(self, ctx: RequestContext) -> None:
+        if self.cfg.mode != "personal" or not self.projector.enable_local_md:
+            return
+        try:
+            personal_dir = self.projector._safe_personal_dir(ctx.user_id)
+        except ValueError:
+            return
+        if not personal_dir.exists():
+            return
+        personal_space_id = f"personal:{ctx.user_id}"
+        if (
+            await self.repo.get_space(ctx, personal_space_id) is None
+            and await self.repo.get_space(ctx, "personal") is not None
+        ):
+            personal_space_id = "personal"
+        active_items = await self.repo.list_active_memories_for_subject(
+            ctx, personal_space_id, ctx.user_id, limit=500
+        )
+        current_profile = await self.repo.get_profile(ctx, personal_space_id, ctx.user_id)
+        self.projector.sync_personal_workspace(
+            current_profile, active_items, ctx.user_id, personal_space_id
+        )
+
     async def invalidate(
         self, ctx: RequestContext, memory_id: str, valid_to: datetime, reason: str = ""
     ) -> bool:
-        return await self.repo.invalidate_memory(ctx, memory_id, valid_to, reason)
+        ok = await self.repo.invalidate_memory(ctx, memory_id, valid_to, reason)
+        if ok:
+            await self._resync_personal_projection_if_exists(ctx)
+        return ok
+
+    async def sync_from_personal_md(
+        self, ctx: RequestContext, space_id: str, subject_id: str
+    ) -> MdSyncResponse:
+        """Validate Personal persona.md edits, guard bullets, persist L0+profile, and re-sync."""
+        if self.cfg.mode != "personal" or not self.projector.enable_local_md:
+            raise PermissionError("Local Markdown sync is disabled in team mode")
+        self.projector._safe_personal_dir(subject_id)
+        if ctx.user_id != subject_id or not await self.repo.can_write_space(ctx, space_id):
+            raise PermissionError(
+                f"Write access denied for personal Markdown sync on space {space_id!r}"
+            )
+
+        fm, raw_static, raw_dynamic = self.projector.parse_personal_profile_md(subject_id)
+        if fm.get("subject_id") != subject_id or fm.get("space_id") != space_id:
+            raise ValueError("Frontmatter subject_id or space_id does not match request target")
+
+        existing_space = await self.repo.get_space(ctx, space_id)
+        inferred_kind, default_vis = _infer_space_defaults(space_id)
+        effective_kind = existing_space.kind if existing_space is not None else inferred_kind
+        if effective_kind != SpaceKind.PERSONAL:
+            raise ValueError("Personal Markdown sync only supports personal spaces")
+
+        sanitized_static, static_redacted, static_rules = self._guard_bullets_with_audit(
+            raw_static
+        )
+        sanitized_dynamic, dynamic_redacted, dynamic_rules = self._guard_bullets_with_audit(
+            raw_dynamic
+        )
+        any_redacted = static_redacted or dynamic_redacted
+        matched_rules = list(dict.fromkeys([*static_rules, *dynamic_rules]))
+
+        async with self.worker.subject_sync_guard(ctx.tenant_id, space_id, subject_id):
+            await self.repo.ensure_space(
+                ctx,
+                SpaceRecord(
+                    id=space_id,
+                    tenant_id=ctx.tenant_id,
+                    kind=inferred_kind,
+                    owner_id=ctx.user_id,
+                    default_visibility=default_vis,
+                ),
+            )
+            now = utc_now()
+            profile = UserProfile(
+                tenant_id=ctx.tenant_id,
+                space_id=space_id,
+                subject_id=subject_id,
+                static_facts=sanitized_static,
+                dynamic_context=sanitized_dynamic,
+                updated_at=now,
+            )
+            canonical_md = self.projector.render_profile_md(profile)
+            profile.rendered_md = canonical_md
+
+            source = MemorySource(
+                id=f"src_{uuid.uuid4().hex[:12]}",
+                tenant_id=ctx.tenant_id,
+                space_id=space_id,
+                subject_id=subject_id,
+                agent_id=ctx.agent_id,
+                kind="manual_md",
+                content=canonical_md,
+                content_hash=hashlib.md5(canonical_md.encode("utf-8")).hexdigest(),
+                pii_redacted=any_redacted,
+                matched_guard_rules=matched_rules,
+                trust_level="normal",
+                visibility=Visibility.PRIVATE,
+                occurred_at=now,
+                operation_id=f"op_{uuid.uuid4().hex[:12]}",
+                extract_status=ExtractStatus.DONE,
+                metadata={
+                    "actor_user_id": ctx.user_id,
+                    "actor_roles": list(ctx.roles),
+                    "source": "persona_md",
+                },
+            )
+            saved_src, _ = await self.repo.save_source(ctx, source)
+            saved_profile = await self.repo.save_profile(ctx, profile)
+            active_items = await self.repo.list_active_memories_for_subject(
+                ctx, space_id, subject_id, limit=500
+            )
+            synced_paths = self.projector.sync_personal_workspace(
+                saved_profile, active_items, subject_id, space_id
+            )
+            return MdSyncResponse(
+                profile=saved_profile,
+                source_id=saved_src.id,
+                pii_redacted=any_redacted,
+                matched_rules=matched_rules,
+                synced_files=[str(p) for p in synced_paths],
+            )
 
     async def erase_subject(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
         if ctx.user_id != subject_id and "admin" not in ctx.roles:
             return await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
+
+        should_erase_md = (
+            self.cfg.mode == "personal"
+            and self.projector.enable_local_md
+            and (
+                space_id is None
+                or space_id == f"personal:{subject_id}"
+                or space_id == "personal"
+            )
+        )
+        if should_erase_md:
+            self.projector._safe_personal_dir(subject_id)
+
+        async def _erase_all() -> dict[str, int]:
+            counts = await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
+            counts["md_files"] = (
+                self.projector.erase_personal_projection(subject_id)
+                if should_erase_md
+                else 0
+            )
+            return counts
+
         return await self.worker.erase_subject_guarded(
             ctx.tenant_id,
             space_id,
             subject_id,
-            lambda: self.repo.cascade_erase_subject(ctx, space_id, subject_id),
+            _erase_all,
         )

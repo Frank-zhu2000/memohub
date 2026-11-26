@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import uuid
 from collections import Counter, defaultdict
 from pathlib import Path
 from urllib.parse import unquote
 
-from memohub.models import MemoryItem, MemorySource, UriNode, UriTier, UserProfile
+from memohub.models import (
+    FactType,
+    MemoryItem,
+    MemorySource,
+    MemoryStatus,
+    UriNode,
+    UriTier,
+    UserProfile,
+)
 
 
 class UriProjector:
@@ -256,27 +267,10 @@ class UriProjector:
         scoped = self.filter_items_for_uri(target_uri, items)
 
         if effective_tier == UriTier.L0:
-            if not scoped:
-                return f"# {target_uri} (L0 Abstract)\n\n共 0 条记忆。(空)"
-            counts = Counter(m.fact_type.value for m in scoped)
-            dist = ", ".join(f"{ft}: {cnt}" for ft, cnt in sorted(counts.items()))
-            return f"# {target_uri} (L0 Abstract)\n\n共 {len(scoped)} 条记忆（{dist}）。"
+            return self._render_l0_abstract(target_uri, scoped)
 
         if effective_tier == UriTier.L1:
-            if not scoped:
-                return f"# {target_uri} (L1 Overview)\n\n(空)"
-            grouped: dict[str, list[MemoryItem]] = defaultdict(list)
-            for item in scoped:
-                grouped[item.fact_type.value].append(item)
-            sections: list[str] = []
-            for ft in sorted(grouped):
-                lines = [f"## {ft}"]
-                for m in grouped[ft]:
-                    date_str = m.valid_from.strftime("%Y-%m-%d")
-                    preview = m.summary_l0.strip() or m.text.strip()[:80]
-                    lines.append(f"- `{m.id[:8]}` (`{ft}`, {date_str}): {preview}")
-                sections.append("\n".join(lines))
-            return f"# {target_uri} (L1 Overview)\n\n" + "\n\n".join(sections)
+            return self._render_l1_overview(target_uri, scoped)
 
         if not scoped:
             return f"# {target_uri} (L2 Details)\n\n(空)"
@@ -310,6 +304,31 @@ class UriProjector:
         return f"# {target_uri} (L2 Details)\n\n" + "\n\n".join(blocks)
 
     @staticmethod
+    def _render_l0_abstract(target_uri: str, items: list[MemoryItem]) -> str:
+        if not items:
+            return f"# {target_uri} (L0 Abstract)\n\n共 0 条记忆。(空)"
+        counts = Counter(m.fact_type.value for m in items)
+        dist = ", ".join(f"{ft}: {cnt}" for ft, cnt in sorted(counts.items()))
+        return f"# {target_uri} (L0 Abstract)\n\n共 {len(items)} 条记忆（{dist}）。"
+
+    @staticmethod
+    def _render_l1_overview(target_uri: str, items: list[MemoryItem]) -> str:
+        if not items:
+            return f"# {target_uri} (L1 Overview)\n\n(空)"
+        grouped: dict[str, list[MemoryItem]] = defaultdict(list)
+        for item in items:
+            grouped[item.fact_type.value].append(item)
+        sections: list[str] = []
+        for ft in sorted(grouped):
+            lines = [f"## {ft}"]
+            for m in grouped[ft]:
+                date_str = m.valid_from.strftime("%Y-%m-%d")
+                preview = m.summary_l0.strip() or m.text.strip()[:80]
+                lines.append(f"- `{m.id[:8]}` (`{ft}`, {date_str}): {preview}")
+            sections.append("\n".join(lines))
+        return f"# {target_uri} (L1 Overview)\n\n" + "\n\n".join(sections)
+
+    @staticmethod
     def render_profile_md(profile: UserProfile) -> str:
         """Render canonical Markdown + YAML frontmatter for a UserProfile."""
         static_md = "\n".join(f"- {s}" for s in profile.static_facts) or "- (暂无)"
@@ -322,10 +341,263 @@ class UriProjector:
             f"## Dynamic Context\n{dynamic_md}\n"
         )
 
+    @staticmethod
+    def _render_profile_section_md(
+        profile: UserProfile, section_title: str, uri_leaf: str, entries: list[str]
+    ) -> str:
+        bullets = "\n".join(f"- {entry}" for entry in entries) or "- (暂无)"
+        return (
+            f"---\nsubject_id: {profile.subject_id}\nspace_id: {profile.space_id}\n"
+            f"updated_at: {profile.updated_at.isoformat()}\nsource_of_truth: memohub_db\n---\n\n"
+            f"# mem://personal/{profile.subject_id}/profile/{uri_leaf} ({section_title})\n\n"
+            f"{bullets}\n"
+        )
+
+    @staticmethod
+    def render_fact_type_md(
+        fact_type: FactType,
+        items: list[MemoryItem],
+        subject_id: str,
+        space_id: str,
+    ) -> str:
+        """Render canonical category Markdown + YAML frontmatter for active facts."""
+        lines = [
+            "---",
+            f"subject_id: {subject_id}",
+            f"space_id: {space_id}",
+            f"fact_type: {fact_type.value}",
+            "source_of_truth: memohub_db",
+            "---",
+            "",
+            f"# Memories: {fact_type.value} ({subject_id})",
+        ]
+        for m in items:
+            sources_str = ", ".join(m.source_ids) if m.source_ids else "(none)"
+            lines.extend(
+                [
+                    "",
+                    f"## {m.id}",
+                    f"- uri_path: {m.uri_path}",
+                    f"- valid_from: {m.valid_from.isoformat()}",
+                    f"- confidence: {m.confidence}",
+                    f"- proof_count: {m.proof_count}",
+                    f"- source_ids: {sources_str}",
+                    "",
+                    m.text,
+                ]
+            )
+        lines.append("")
+        return "\n".join(lines)
+
+    def _safe_personal_dir(self, subject_id: str) -> Path:
+        """Validate subject_id against path traversal and return safe personal projection dir."""
+        if not isinstance(subject_id, str) or not subject_id or not subject_id.strip():
+            raise ValueError("Invalid subject_id: must be a non-empty string")
+        if (
+            subject_id in {".", ".."}
+            or ".." in subject_id
+            or any(ch in subject_id for ch in ("/", "\\", ":", "\x00"))
+            or subject_id.endswith((".", " "))
+            or subject_id.startswith(" ")
+        ):
+            raise ValueError(f"Unsafe subject_id for local filesystem path: {subject_id!r}")
+        base_dir = (self.export_dir / "personal").resolve()
+        candidate = (base_dir / subject_id).resolve()
+        if candidate == base_dir or candidate.parent != base_dir:
+            raise ValueError(f"Resolved path escapes personal export root: {subject_id!r}")
+        return candidate
+
+    @staticmethod
+    def _atomic_write_text(path: Path, content: str) -> None:
+        """Write UTF-8 text atomically via a unique sibling temp file and os.replace."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp.write_text(content, encoding="utf-8", newline="\n")
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+
+    def _write_personal_profile_files(
+        self, personal_dir: Path, profile: UserProfile
+    ) -> list[Path]:
+        persona_path = personal_dir / "persona.md"
+        static_path = personal_dir / "profile" / "static.md"
+        dynamic_path = personal_dir / "profile" / "dynamic.md"
+        self._atomic_write_text(persona_path, self.render_profile_md(profile))
+        self._atomic_write_text(
+            static_path,
+            self._render_profile_section_md(
+                profile, "Static Profile", "static.md", profile.static_facts
+            ),
+        )
+        self._atomic_write_text(
+            dynamic_path,
+            self._render_profile_section_md(
+                profile, "Dynamic Profile", "dynamic.md", profile.dynamic_context
+            ),
+        )
+        return [persona_path, static_path, dynamic_path]
+
     def sync_personal_profile_md(self, profile: UserProfile) -> Path | None:
         if not self.enable_local_md:
             return None
-        target = self.export_dir / "personal" / profile.subject_id / "persona.md"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(self.render_profile_md(profile), encoding="utf-8")
-        return target
+        personal_dir = self._safe_personal_dir(profile.subject_id)
+        written = self._write_personal_profile_files(personal_dir, profile)
+        return written[0]
+
+    def sync_personal_workspace(
+        self,
+        profile: UserProfile | None,
+        items: list[MemoryItem],
+        subject_id: str,
+        space_id: str,
+    ) -> list[Path]:
+        """Atomically project Personal profile + active L0/L1/category memories to local .md."""
+        if not self.enable_local_md:
+            return []
+        personal_dir = self._safe_personal_dir(subject_id)
+        active_items = [
+            m for m in items if m.status == MemoryStatus.ACTIVE and m.valid_to is None
+        ]
+        written: list[Path] = []
+
+        effective_profile = profile
+        if effective_profile is None and (
+            active_items or (personal_dir / "persona.md").is_file()
+        ):
+            effective_profile = UserProfile(
+                tenant_id="local",
+                space_id=space_id,
+                subject_id=subject_id,
+            )
+        if effective_profile is not None:
+            written.extend(self._write_personal_profile_files(personal_dir, effective_profile))
+
+        memories_dir = personal_dir / "memories"
+        mem_base_uri = f"mem://personal/{subject_id}/memories/"
+        abstract_path = memories_dir / ".abstract.md"
+        overview_path = memories_dir / ".overview.md"
+        self._atomic_write_text(
+            abstract_path, self._render_l0_abstract(mem_base_uri, active_items)
+        )
+        self._atomic_write_text(
+            overview_path, self._render_l1_overview(mem_base_uri, active_items)
+        )
+        written.extend([abstract_path, overview_path])
+
+        grouped: dict[FactType, list[MemoryItem]] = defaultdict(list)
+        for item in active_items:
+            grouped[item.fact_type].append(item)
+
+        active_category_files: set[str] = set()
+        for ft in sorted(grouped, key=lambda f: f.value):
+            filename = f"{ft.value}.md"
+            active_category_files.add(filename)
+            cat_path = memories_dir / filename
+            self._atomic_write_text(
+                cat_path,
+                self.render_fact_type_md(ft, grouped[ft], subject_id, space_id),
+            )
+            written.append(cat_path)
+
+        preserved = {".abstract.md", ".overview.md"} | active_category_files
+        if memories_dir.is_dir():
+            for existing in memories_dir.glob("*.md"):
+                if existing.name not in preserved:
+                    existing.unlink(missing_ok=True)
+
+        return sorted(written)
+
+    def parse_personal_profile_md(
+        self, subject_id: str
+    ) -> tuple[dict[str, str], list[str], list[str]]:
+        """Parse and validate Personal persona.md YAML frontmatter and static/dynamic bullets."""
+        personal_dir = self._safe_personal_dir(subject_id)
+        persona_path = personal_dir / "persona.md"
+        if not persona_path.is_file():
+            raise ValueError(f"Personal profile Markdown not found for subject {subject_id!r}")
+
+        raw_text = persona_path.read_text(encoding="utf-8").lstrip("\ufeff").replace("\r\n", "\n")
+        lines = raw_text.split("\n")
+        if not lines or lines[0].strip() != "---":
+            raise ValueError("Missing YAML frontmatter opening delimiter '---' in persona.md")
+
+        close_idx: int | None = None
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() == "---":
+                close_idx = idx
+                break
+        if close_idx is None:
+            raise ValueError("Missing YAML frontmatter closing delimiter '---' in persona.md")
+
+        frontmatter: dict[str, str] = {}
+        for line in lines[1:close_idx]:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            key, sep, val = stripped.partition(":")
+            if not sep:
+                raise ValueError(f"Invalid YAML frontmatter line: {line!r}")
+            k = key.strip()
+            v = val.strip()
+            if len(v) >= 2 and ((v[0] == v[-1] == '"') or (v[0] == v[-1] == "'")):
+                v = v[1:-1]
+            frontmatter[k] = v
+
+        if frontmatter.get("source_of_truth") != "memohub_db":
+            raise ValueError("Frontmatter must declare 'source_of_truth: memohub_db'")
+        if not frontmatter.get("subject_id") or not frontmatter.get("space_id"):
+            raise ValueError("Frontmatter must declare non-empty 'subject_id' and 'space_id'")
+
+        static_facts: list[str] = []
+        dynamic_context: list[str] = []
+        seen_static = False
+        seen_dynamic = False
+        current_section: str | None = None
+
+        for line in lines[close_idx + 1 :]:
+            stripped = line.strip()
+            if stripped == "## Static Facts":
+                if seen_static:
+                    raise ValueError("Duplicate '## Static Facts' heading in persona.md")
+                seen_static = True
+                current_section = "static"
+                continue
+            if stripped == "## Dynamic Context":
+                if seen_dynamic:
+                    raise ValueError("Duplicate '## Dynamic Context' heading in persona.md")
+                seen_dynamic = True
+                current_section = "dynamic"
+                continue
+            if stripped.startswith("#"):
+                current_section = None
+                continue
+            if current_section is None or not stripped:
+                continue
+            if stripped.startswith("- "):
+                bullet = stripped[2:].strip()
+                if bullet and bullet != "(暂无)":
+                    if current_section == "static":
+                        static_facts.append(bullet)
+                    else:
+                        dynamic_context.append(bullet)
+
+        if not seen_static or not seen_dynamic:
+            raise ValueError(
+                "persona.md must contain both '## Static Facts' and '## Dynamic Context' headings"
+            )
+        return frontmatter, static_facts, dynamic_context
+
+    def erase_personal_projection(self, subject_id: str) -> int:
+        """Delete personal/{subject_id}/ projection directory tree and return removed file count."""
+        personal_dir = self._safe_personal_dir(subject_id)
+        if not personal_dir.exists():
+            return 0
+        if personal_dir.is_file():
+            personal_dir.unlink()
+            return 1
+        file_count = sum(1 for p in personal_dir.rglob("*") if p.is_file())
+        shutil.rmtree(personal_dir)
+        return file_count

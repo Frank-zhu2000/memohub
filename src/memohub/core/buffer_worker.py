@@ -7,8 +7,8 @@ import hashlib
 import logging
 import re
 import uuid
-from collections.abc import Awaitable, Callable
-from contextlib import AsyncExitStack
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
@@ -377,6 +377,15 @@ class ExtractionBufferWorker:
             self._contexts.pop(key, None)
             self._queued_keys.discard(key)
 
+    @asynccontextmanager
+    async def subject_sync_guard(
+        self, tenant_id: str, space_id: str, subject_id: str
+    ) -> AsyncIterator[None]:
+        """Serialize a manual sync against erasure barriers and per-subject buffer flushes."""
+        await self._wait_for_erasure_barrier(tenant_id, space_id, subject_id)
+        async with self._lock_for((tenant_id, space_id, subject_id)):
+            yield
+
     async def erase_subject_guarded(
         self,
         tenant_id: str,
@@ -678,7 +687,7 @@ class ExtractionBufferWorker:
                 profile.updated_at = utc_now()
                 profile.rendered_md = self.projector.render_profile_md(profile)
                 try:
-                    saved_profile = await self.repo.save_profile(actor_ctx, profile)
+                    await self.repo.save_profile(actor_ctx, profile)
                 except PermissionError:
                     logger.warning(
                         "Failed to save profile for subject=%s (write ACL denied) "
@@ -688,9 +697,20 @@ class ExtractionBufferWorker:
                         space_id,
                         actor_ctx.user_id,
                     )
-                else:
-                    if self.cfg.mode == "personal" and is_personal:
-                        self.projector.sync_personal_profile_md(saved_profile)
+
+            if (
+                self.cfg.mode == "personal"
+                and is_personal
+                and self.projector.enable_local_md
+                and actor_ctx.user_id == subject_id
+            ):
+                active_items = await self.repo.list_active_memories_for_subject(
+                    actor_ctx, space_id, subject_id, limit=500
+                )
+                current_profile = await self.repo.get_profile(actor_ctx, space_id, subject_id)
+                self.projector.sync_personal_workspace(
+                    current_profile, active_items, subject_id, space_id
+                )
 
             await self.repo.mark_sources_status(
                 trusted_ids, ExtractStatus.DONE, tenant_id=actor_ctx.tenant_id

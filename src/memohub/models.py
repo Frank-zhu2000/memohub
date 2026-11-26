@@ -237,6 +237,11 @@ class AclGrantRequest(BaseModel):
     permission: AclPermission = AclPermission.READ
 
 
+class MdSyncRequest(BaseModel):
+    space_id: str
+    subject_id: str | None = None
+
+
 class MdSyncResponse(BaseModel):
     profile: UserProfile
     source_id: str

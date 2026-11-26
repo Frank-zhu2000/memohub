@@ -20,6 +20,8 @@ from memohub.exceptions import ConfigurationError, WriteBlockedError
 from memohub.models import (
     AclEntry,
     AclGrantRequest,
+    MdSyncRequest,
+    MdSyncResponse,
     MemoryRevision,
     MemorySource,
     ProfileUpdateRequest,
@@ -163,6 +165,16 @@ async def update_profile(
     ctx: ContextDep,
 ) -> UserProfile:
     return await engine.update_profile(ctx, space_id, subject_id, req)
+
+
+@app.post("/v1/personal/md/sync", response_model=MdSyncResponse)
+async def sync_personal_md(
+    req: MdSyncRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> MdSyncResponse:
+    target_subject = req.subject_id if req.subject_id is not None else ctx.user_id
+    return await engine.sync_from_personal_md(ctx, req.space_id, target_subject)
 
 
 @app.post("/v1/spaces/{space_id}/acl", response_model=AclEntry)

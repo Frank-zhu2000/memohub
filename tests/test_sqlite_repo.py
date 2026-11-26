@@ -308,3 +308,92 @@ async def test_sqlite_queue_dedup_reinforce_and_provenance_acl(tmp_path: Path) -
         ] == ["mem_inc_trap"]
     finally:
         await repo.close()
+
+
+async def test_sqlite_vec_in_pushdown_over_4096_filtered_items(tmp_path: Path) -> None:
+    repo = SqliteRepository(str(tmp_path / "large_mixed.db"), embedding_dim=4)
+    await repo.init_schema()
+    try:
+        alice = RequestContext(
+            tenant_id="t_big", user_id="alice", agent_id="claude", roles=["member"]
+        )
+        bob = RequestContext(
+            tenant_id="t_big", user_id="bob", agent_id="claude", roles=["member"]
+        )
+        await repo.ensure_space(
+            alice,
+            SpaceRecord(id="team:big", tenant_id="t_big", kind=SpaceKind.TEAM, owner_id="alice"),
+        )
+
+        # Insert 4,150 items closer to query vector [1,0,0,0] that are unauthorized for bob
+        # (private to alice) or invalidated, exceeding sqlite-vec's k=4096 cap if unfiltered.
+        close_vec = [1.0, 0.0, 0.0, 0.0]
+        target_vec = [0.0, 1.0, 0.0, 0.0]
+        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+        assert repo._conn is not None
+        import sqlite_vec
+
+        close_blob = sqlite_vec.serialize_float32(close_vec)
+        with repo._tx() as conn:
+            for i in range(4150):
+                mid = f"noise_{i}"
+                is_inv = i % 2 == 0
+                owner = "bob" if is_inv else "alice"
+                status = "invalidated" if is_inv else "active"
+                valid_to = now_iso if is_inv else None
+                conn.execute(
+                    """
+                    INSERT INTO memory_items (
+                        id, tenant_id, space_id, user_id, agent_id, visibility, uri_path,
+                        layer, fact_type, text, summary_l0, content_hash, fts_tokens, attrs_json,
+                        valid_from, valid_to, recorded_at, expired_at, mentioned_at,
+                        confidence, proof_count, status, extractor_model, prompt_version, version
+                    ) VALUES (
+                        ?, 't_big', 'team:big', ?, 'claude', 'private', ?,
+                        'L1_fact', 'world', 'noise', 'noise', ?, 'noise', '{}',
+                        ?, ?, ?, ?, ?, 0.9, 1, ?, '', 'v1', 1
+                    )
+                    """,
+                    (
+                        mid,
+                        owner,
+                        f"mem://team/big/{mid}.md",
+                        f"h_{i}",
+                        now_iso,
+                        valid_to,
+                        now_iso,
+                        valid_to,
+                        now_iso,
+                        status,
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO memory_vec (memory_id, tenant_id, space_id, embedding) "
+                    "VALUES (?, 't_big', 'team:big', ?)",
+                    (mid, close_blob),
+                )
+
+        # Insert 1 active private memory for bob at orthogonal distance
+        target = MemoryItem(
+            id="bob_target",
+            tenant_id="t_big",
+            space_id="team:big",
+            user_id="bob",
+            agent_id="claude",
+            visibility=Visibility.PRIVATE,
+            uri_path="mem://team/big/bob/target.md",
+            text="目标唯一活跃记忆",
+            content_hash="htarget",
+        )
+        await repo.upsert_memory(bob, target, target_vec)
+
+        hits = await repo.hybrid_search(
+            bob,
+            "team:big",
+            "unmatched_fts_term",
+            close_vec,
+            top_k=5,
+        )
+        assert [m.id for m in hits] == ["bob_target"]
+    finally:
+        await repo.close()

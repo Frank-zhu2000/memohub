@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from memohub.models import (
     AclEntry,
     AclPermission,
@@ -266,10 +268,63 @@ async def assert_zero_acl_and_cross_tenant_leakage(repo: StorageRepository, dim:
     )
     assert {m.id for m in alice_other_hits} == {"sec_m_private"}
 
+    # Read-only grantee (bob on team:eng) CANNOT mutate team/restricted items
+    now = datetime.now(UTC)
+    assert await repo.invalidate_memory(bob, "m_team", now, "unauthorized") is False
+    assert await repo.invalidate_memory(bob, "m_restricted", now, "unauthorized") is False
+    assert await repo.reinforce_memory(bob, "m_team", ["src_tamper"]) is None
+    assert await repo.reinforce_memory(bob, "m_restricted", ["src_tamper"]) is None
+    with pytest.raises(PermissionError):
+        await repo.upsert_memory(
+            bob,
+            items[1].model_copy(update={"text": "tampered team"}),
+            deterministic_embed("tampered team", dim),
+        )
+    with pytest.raises(PermissionError):
+        await repo.upsert_memory(
+            bob,
+            items[2].model_copy(update={"text": "tampered restricted"}),
+            deterministic_embed("tampered restricted", dim),
+        )
+
+    # Explicit WRITE grantee (dave) CAN reinforce and invalidate writable restricted/team items
+    dave = RequestContext(
+        tenant_id="tenant_a", user_id="dave", agent_id="agent_d", roles=["member"]
+    )
+    await repo.grant_acl(
+        admin_a,
+        AclEntry(
+            id="acl_dave_write",
+            tenant_id="tenant_a",
+            space_id="team:eng",
+            resource_uri_prefix="mem://team/eng/writable/",
+            principal_id="dave",
+            permission=AclPermission.WRITE,
+        ),
+    )
+    writable_item = MemoryItem(
+        id="m_writable_restricted",
+        tenant_id="tenant_a",
+        space_id="team:eng",
+        user_id="boss",
+        agent_id="agent_admin",
+        visibility=Visibility.RESTRICTED,
+        uri_path="mem://team/eng/writable/doc.md",
+        text="机密约定：可写受限文档",
+        content_hash="cw1",
+    )
+    await repo.upsert_memory(admin_a, writable_item, deterministic_embed(writable_item.text, dim))
+    reinforced_w = await repo.reinforce_memory(dave, writable_item.id, ["src_w1"])
+    assert reinforced_w is not None and reinforced_w.proof_count == 2
+    assert await repo.invalidate_memory(dave, writable_item.id, now, "dave_cleanup") is True
+
 
 async def assert_zero_cascade_erasure_residue(repo: StorageRepository, dim: int) -> None:
     ctx = RequestContext(
         tenant_id="tenant_erase", user_id="charlie", agent_id="claude", roles=["owner"]
+    )
+    non_admin_other = RequestContext(
+        tenant_id="tenant_erase", user_id="mallory", agent_id="claude", roles=["member"]
     )
     await repo.ensure_space(
         ctx,
@@ -313,6 +368,11 @@ async def assert_zero_cascade_erasure_residue(repo: StorageRepository, dim: int)
             dynamic_context=["搭建 MemoHub"],
         ),
     )
+
+    # Non-admin caller in same tenant CANNOT erase another subject's data
+    with pytest.raises(PermissionError):
+        await repo.cascade_erase_subject(non_admin_other, "personal:charlie", "charlie")
+    assert await repo.get_profile(ctx, "personal:charlie", "charlie") is not None
 
     counts = await repo.cascade_erase_subject(ctx, "personal:charlie", "charlie")
     assert counts["items"] == 1

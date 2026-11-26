@@ -58,9 +58,10 @@ def _parse_dt(val: str | None) -> datetime | None:
     return parsed
 
 
-def _acl_clause(ctx: RequestContext) -> tuple[str, list[Any]]:
+def _acl_clause(ctx: RequestContext, write: bool = False) -> tuple[str, list[Any]]:
     is_admin = 1 if "admin" in ctx.roles else 0
-    sql = """(
+    perms_sql = "('write', 'admin')" if write else "('read', 'write', 'admin')"
+    sql = f"""(
         (m.visibility = 'private' AND m.user_id = ?)
         OR (m.visibility = 'agent' AND m.agent_id = ?)
         OR (
@@ -73,7 +74,7 @@ def _acl_clause(ctx: RequestContext) -> tuple[str, list[Any]]:
                 OR EXISTS (
                     SELECT 1 FROM memory_acl a
                     WHERE a.tenant_id = m.tenant_id AND a.space_id = m.space_id
-                      AND a.principal_id = ? AND a.permission IN ('read', 'write', 'admin')
+                      AND a.principal_id = ? AND a.permission IN {perms_sql}
                 )
             )
         )
@@ -83,7 +84,7 @@ def _acl_clause(ctx: RequestContext) -> tuple[str, list[Any]]:
                 OR EXISTS (
                     SELECT 1 FROM memory_acl a
                     WHERE a.tenant_id = m.tenant_id AND a.space_id = m.space_id
-                      AND a.principal_id = ? AND a.permission IN ('read', 'write', 'admin')
+                      AND a.principal_id = ? AND a.permission IN {perms_sql}
                       AND substr(
                           m.uri_path, 1, length(a.resource_uri_prefix)
                       ) = a.resource_uri_prefix
@@ -555,7 +556,7 @@ class SqliteRepository(StorageRepository):
     async def reinforce_memory(
         self, ctx: RequestContext, memory_id: str, source_ids: list[str]
     ) -> MemoryItem | None:
-        acl_sql, acl_params = _acl_clause(ctx)
+        acl_sql, acl_params = _acl_clause(ctx, write=True)
         now_iso = _iso(utc_now())
         async with self._async_lock:
             with self._tx() as conn:
@@ -636,8 +637,20 @@ class SqliteRepository(StorageRepository):
                     "SELECT * FROM memory_items WHERE id = ?",
                     (item.id,),
                 ).fetchone()
-                if existing is not None and existing["tenant_id"] != ctx.tenant_id:
-                    raise PermissionError("Cross-tenant memory overwrite denied")
+                if existing is not None:
+                    if existing["tenant_id"] != ctx.tenant_id:
+                        raise PermissionError("Cross-tenant memory overwrite denied")
+                    write_acl_sql, write_acl_params = _acl_clause(ctx, write=True)
+                    authorized = conn.execute(
+                        f"""
+                        SELECT 1 FROM memory_items m
+                        WHERE m.id = ? AND m.tenant_id = ? AND {write_acl_sql}
+                        LIMIT 1
+                        """,
+                        [item.id, ctx.tenant_id, *write_acl_params],
+                    ).fetchone()
+                    if authorized is None:
+                        raise PermissionError("Write ACL denied for existing memory item")
 
                 is_update = existing is not None
                 next_version = (
@@ -787,7 +800,7 @@ class SqliteRepository(StorageRepository):
     async def invalidate_memory(
         self, ctx: RequestContext, memory_id: str, valid_to: datetime, reason: str = ""
     ) -> bool:
-        acl_sql, acl_params = _acl_clause(ctx)
+        acl_sql, acl_params = _acl_clause(ctx, write=True)
         valid_to_iso = _iso(valid_to)
         expired_iso = _iso(utc_now())
         async with self._async_lock:
@@ -991,7 +1004,7 @@ class SqliteRepository(StorageRepository):
             shared_params.extend([uri_prefix, uri_prefix])
         shared_where = " AND ".join(shared_clauses)
 
-        vec_k = min(max(top_k * 20, 500), _MAX_VEC_K)
+        vec_k = min(max(top_k * 3, 30), _MAX_VEC_K)
         candidate_limit = max(top_k * 5, 50)
         q_blob = sqlite_vec.serialize_float32(query_embedding)
         fts_query = build_fts5_query(query)
@@ -999,18 +1012,26 @@ class SqliteRepository(StorageRepository):
         with self._read_conn() as conn:
             vec_rows = conn.execute(
                 f"""
-                SELECT m.*, v.distance AS _vec_dist
-                FROM memory_vec v
-                JOIN memory_items m ON m.id = v.memory_id
-                WHERE v.embedding MATCH ?
-                  AND k = ?
-                  AND v.tenant_id = ?
-                  AND v.space_id = ?
-                  AND {shared_where}
-                ORDER BY v.distance ASC
+                WITH vec_hits AS (
+                    SELECT v.memory_id, v.distance AS _vec_dist
+                    FROM memory_vec v
+                    WHERE v.embedding MATCH ?
+                      AND k = ?
+                      AND v.tenant_id = ?
+                      AND v.space_id = ?
+                      AND v.memory_id IN (
+                          SELECT m.id
+                          FROM memory_items m
+                          WHERE {shared_where}
+                      )
+                )
+                SELECT m.*, vh._vec_dist
+                FROM vec_hits vh
+                JOIN memory_items m ON m.id = vh.memory_id
+                ORDER BY vh._vec_dist ASC
                 """,
                 [q_blob, vec_k, ctx.tenant_id, space_id, *shared_params],
-            ).fetchall()[:candidate_limit]
+            ).fetchall()
 
             fts_rows: list[sqlite3.Row] = []
             if fts_query:
@@ -1079,6 +1100,8 @@ class SqliteRepository(StorageRepository):
     async def cascade_erase_subject(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
+        if ctx.user_id != subject_id and "admin" not in ctx.roles:
+            raise PermissionError("Only the subject owner or a tenant admin may erase subject data")
         space_filter = " AND space_id = ?" if space_id is not None else ""
         subject_params: list[Any] = (
             [ctx.tenant_id, subject_id, space_id]

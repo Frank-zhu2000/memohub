@@ -157,8 +157,15 @@ async def test_sqlite_queue_dedup_reinforce_and_provenance_acl(tmp_path: Path) -
         claimed_next = await repo.claim_pending_sources("t1", "team:alpha", "alice", limit=5)
         assert [s.id for s in claimed_next] == ["src_3"]
 
-        await repo.mark_sources_status(["src_1", "src_2"], ExtractStatus.DONE)
-        await repo.mark_sources_status(["src_3"], ExtractStatus.FAILED)
+        # Wrong tenant_id does not alter status; matching tenant_id updates cleanly
+        await repo.mark_sources_status(["src_1", "src_2"], ExtractStatus.DONE, tenant_id="t1")
+        await repo.mark_sources_status(["src_3"], ExtractStatus.DONE, tenant_id="other_tenant")
+        assert repo._conn is not None
+        st3 = repo._conn.execute(
+            "SELECT extract_status FROM memory_sources WHERE id = 'src_3'"
+        ).fetchone()[0]
+        assert st3 == "processing"
+        await repo.mark_sources_status(["src_3"], ExtractStatus.FAILED, tenant_id="t1")
         assert await repo.claim_pending_sources("t1", "team:alpha", "alice", limit=5) == []
 
         # Upsert active fact + find_active_by_hash + reinforce_memory

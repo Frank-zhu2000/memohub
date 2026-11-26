@@ -378,7 +378,9 @@ class ExtractionBufferWorker:
             if self._current_epoch(ctx.tenant_id, space_id, subject_id) != iteration_epoch:
                 return 0, True
             if untrusted_ids:
-                await self.repo.mark_sources_status(untrusted_ids, ExtractStatus.DONE)
+                await self.repo.mark_sources_status(
+                    untrusted_ids, ExtractStatus.DONE, tenant_id=ctx.tenant_id
+                )
             return 0, False
 
         trusted_ids = [s.id for s in trusted]
@@ -475,7 +477,9 @@ class ExtractionBufferWorker:
 
             # --- Phase 3: Commit DB write mutations ---
             if untrusted_ids:
-                await self.repo.mark_sources_status(untrusted_ids, ExtractStatus.DONE)
+                await self.repo.mark_sources_status(
+                    untrusted_ids, ExtractStatus.DONE, tenant_id=ctx.tenant_id
+                )
 
             for idx, valid_to_dt in invalidation_times.items():
                 target = index_to_item[idx]
@@ -570,11 +574,17 @@ class ExtractionBufferWorker:
                 if self.cfg.mode == "personal":
                     self.projector.sync_personal_profile_md(saved_profile)
 
-            await self.repo.mark_sources_status(trusted_ids, ExtractStatus.DONE)
+            await self.repo.mark_sources_status(
+                trusted_ids, ExtractStatus.DONE, tenant_id=ctx.tenant_id
+            )
             return written_count, False
         except Exception:
             if self._current_epoch(ctx.tenant_id, space_id, subject_id) == iteration_epoch:
                 if untrusted_ids:
-                    await self.repo.mark_sources_status(untrusted_ids, ExtractStatus.DONE)
-                await self.repo.mark_sources_status(trusted_ids, ExtractStatus.FAILED)
+                    await self.repo.mark_sources_status(
+                        untrusted_ids, ExtractStatus.DONE, tenant_id=ctx.tenant_id
+                    )
+                await self.repo.mark_sources_status(
+                    trusted_ids, ExtractStatus.FAILED, tenant_id=ctx.tenant_id
+                )
             raise

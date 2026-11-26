@@ -424,6 +424,21 @@ class PostgresRepository(StorageRepository):
         async with self._tenant_tx(ctx.tenant_id) as cur:
             await cur.execute(
                 """
+                SELECT * FROM memory_sources
+                WHERE tenant_id = %s AND space_id = %s AND subject_id = %s
+                  AND content_hash = %s AND deleted_at IS NULL
+                LIMIT 1
+                """,
+                (ctx.tenant_id, source.space_id, source.subject_id, source.content_hash),
+            )
+            pre_existing = await cur.fetchone()
+            if pre_existing is not None:
+                saved_existing = _row_to_source(pre_existing)
+                self._remember_source_tenant(saved_existing.id, ctx.tenant_id)
+                return saved_existing, False
+
+            await cur.execute(
+                """
                 INSERT INTO memory_sources (
                     id, tenant_id, space_id, subject_id, agent_id, kind, external_ref,
                     content, content_hash, pii_redacted, matched_guard_rules_json,

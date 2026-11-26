@@ -277,7 +277,7 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
         content_hash="h_src_1",
         operation_id="op_1",
     )
-    pool.fetchone_queue.append(_fake_source_row(src))
+    pool.fetchone_queue.extend([None, _fake_source_row(src)])
     saved_src, created = await repo.save_source(ctx, src)
     assert created is True
     assert saved_src.id == "src_rls_1"
@@ -423,6 +423,68 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     pool.executed.clear()
     await repo.init_schema()
     assert any("CREATE EXTENSION IF NOT EXISTS vector" in sql for sql, _ in pool.executed)
+
+
+async def test_postgres_save_source_pre_select_dedup_without_insert() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    ctx = RequestContext(
+        tenant_id="tenant_rls", user_id="alice", agent_id="claude", roles=["owner"]
+    )
+    src = MemorySource(
+        id="src_same_id",
+        tenant_id="tenant_rls",
+        space_id="personal:alice",
+        subject_id="alice",
+        content="重复提交同一 ID 的源消息",
+        content_hash="hash_same",
+        operation_id="op_same",
+    )
+    pool.fetchone_queue.append(_fake_source_row(src))
+
+    saved, created = await repo.save_source(ctx, src)
+    assert created is False
+    assert saved.id == "src_same_id"
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_rls",))
+    assert "SELECT * FROM memory_sources" in pool.executed[1][0]
+    assert not any("INSERT INTO memory_sources" in sql for sql, _ in pool.executed)
+
+    # Pre-SELECT hit also records source_id -> tenant_id for fallback mark_sources_status
+    pool.executed.clear()
+    await repo.mark_sources_status(["src_same_id"], ExtractStatus.DONE)
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_rls",))
+    assert "UPDATE memory_sources" in pool.executed[1][0]
+
+    # Concurrent distinct-ID race fallback: pre-SELECT misses, INSERT conflicts -> post-SELECT
+    pool.executed.clear()
+    src_race = src.model_copy(update={"id": "src_race_other"})
+    pool.fetchone_queue.extend([None, None, _fake_source_row(src)])
+    saved_race, created_race = await repo.save_source(ctx, src_race)
+    assert created_race is False
+    assert saved_race.id == "src_same_id"
+    assert any("ON CONFLICT" in sql for sql, _ in pool.executed)
+
+
+async def test_postgres_mark_sources_status_with_explicit_tenant_on_fresh_instance() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    assert repo._source_tenants == {}
+
+    await repo.mark_sources_status(
+        ["src_from_prior_process"], ExtractStatus.DONE, tenant_id="tenant_a"
+    )
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_a",))
+    assert "UPDATE memory_sources" in pool.executed[1][0]
+    assert pool.executed[1][1] == ("done", "tenant_a", ["src_from_prior_process"])
+    assert pool.tx_events == ["begin", "commit"]
 
 
 @pytest.mark.postgres

@@ -493,21 +493,34 @@ class SqliteRepository(StorageRepository):
                 return claimed
 
     async def mark_sources_status(
-        self, source_ids: list[str], status: ExtractStatus
+        self,
+        source_ids: list[str],
+        status: ExtractStatus,
+        tenant_id: str | None = None,
     ) -> None:
         if not source_ids:
             return None
         async with self._async_lock:
             with self._tx() as conn:
                 placeholders = ",".join("?" for _ in source_ids)
-                conn.execute(
-                    f"""
-                    UPDATE memory_sources
-                    SET extract_status = ?
-                    WHERE id IN ({placeholders})
-                    """,
-                    [status.value, *source_ids],
-                )
+                if tenant_id is not None:
+                    conn.execute(
+                        f"""
+                        UPDATE memory_sources
+                        SET extract_status = ?
+                        WHERE tenant_id = ? AND id IN ({placeholders})
+                        """,
+                        [status.value, tenant_id, *source_ids],
+                    )
+                else:
+                    conn.execute(
+                        f"""
+                        UPDATE memory_sources
+                        SET extract_status = ?
+                        WHERE id IN ({placeholders})
+                        """,
+                        [status.value, *source_ids],
+                    )
 
     async def list_active_memories_for_subject(
         self, ctx: RequestContext, space_id: str, subject_id: str, limit: int = 50

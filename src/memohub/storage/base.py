@@ -48,7 +48,10 @@ class StorageRepository(ABC):
 
     @abstractmethod
     async def mark_sources_status(
-        self, source_ids: list[str], status: ExtractStatus
+        self,
+        source_ids: list[str],
+        status: ExtractStatus,
+        tenant_id: str | None = None,
     ) -> None:
         """Update extraction status on processed L0 sources."""
 

@@ -418,6 +418,51 @@ async def test_model_router_normalizes_plain_json_and_null_indices() -> None:
     assert res.profile_dynamic == ["Working on MemoHub"]
 
 
+async def test_model_router_preserves_embedded_markdown_fences_in_json() -> None:
+    embedded_text = "Run ```bash\nuv sync --extra dev\n``` before running tests."
+    raw_json = json.dumps(
+        {
+            "add": [
+                {
+                    "text": embedded_text,
+                    "summary_l0": "Run uv sync first",
+                    "fact_type": "procedure",
+                    "uri_subpath": "procedures",
+                }
+            ],
+            "invalidate_indices": [],
+            "profile_static": [],
+            "profile_dynamic": [],
+        },
+        ensure_ascii=False,
+    )
+    responses = iter([raw_json, f"```json\n{raw_json}\n```"])
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": next(responses)}}]},
+        )
+
+    cfg = Settings(
+        _env_file=None,
+        llm_api_key="test-llm-key",
+        embedding_api_key="test-embed-key",
+        embedding_dim=4,
+    )
+    router = ModelRouter(cfg, transport=httpx.MockTransport(handler))
+
+    res_raw = await router.extract_facts_and_profile("how to sync deps?", [])
+    assert len(res_raw.add) == 1
+    assert res_raw.add[0].text == embedded_text
+    assert res_raw.add[0].fact_type == FactType.PROCEDURE
+
+    res_fenced = await router.extract_facts_and_profile("how to sync deps?", [])
+    assert len(res_fenced.add) == 1
+    assert res_fenced.add[0].text == embedded_text
+    assert res_fenced.add[0].fact_type == FactType.PROCEDURE
+
+
 @pytest.mark.live
 async def test_model_router_live_smoke() -> None:
     cfg = Settings()

@@ -13,7 +13,7 @@ from memohub.config import Settings
 from memohub.exceptions import ConfigurationError, EmbeddingDimensionError
 from memohub.models import ExtractionResult, utc_now
 
-_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*([\s\S]*)```", re.IGNORECASE)
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 _EXTRACTION_SYSTEM_PROMPT = """\
@@ -40,9 +40,9 @@ Return ONLY raw valid JSON matching this schema with no commentary."""
 
 
 def _strip_json_fences(raw: str) -> str:
-    """Strip optional markdown code fences around JSON output."""
+    """Strip an anchored outer markdown code fence around JSON output."""
     text = raw.strip()
-    match = _FENCED_JSON_RE.search(text)
+    match = _FENCED_JSON_RE.fullmatch(text)
     if match:
         return match.group(1).strip()
     return text
@@ -212,20 +212,24 @@ class ModelRouter:
         if not isinstance(content, str) or not content.strip():
             raise ValueError("Invalid /chat/completions response: empty message content")
 
-        cleaned = _strip_json_fences(content)
+        text = content.strip()
         try:
-            parsed = json.loads(cleaned)
+            parsed = json.loads(text)
         except json.JSONDecodeError as exc:
-            # Fallback: extract outermost JSON object if extra prose surrounded it
-            start = cleaned.find("{")
-            end = cleaned.rfind("}")
-            if start != -1 and end > start:
-                try:
-                    parsed = json.loads(cleaned[start : end + 1])
-                except json.JSONDecodeError as inner_exc:
-                    raise ValueError(f"LLM returned invalid JSON: {inner_exc}") from inner_exc
-            else:
-                raise ValueError(f"LLM returned invalid JSON: {exc}") from exc
+            cleaned = _strip_json_fences(text)
+            try:
+                parsed = json.loads(cleaned)
+            except json.JSONDecodeError:
+                # Fallback: extract outermost JSON object if extra prose surrounded it
+                start = cleaned.find("{")
+                end = cleaned.rfind("}")
+                if start != -1 and end > start:
+                    try:
+                        parsed = json.loads(cleaned[start : end + 1])
+                    except json.JSONDecodeError as inner_exc:
+                        raise ValueError(f"LLM returned invalid JSON: {inner_exc}") from inner_exc
+                else:
+                    raise ValueError(f"LLM returned invalid JSON: {exc}") from exc
 
         normalized = _normalize_extraction_payload(parsed)
         return ExtractionResult.model_validate(normalized)

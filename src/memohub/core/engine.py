@@ -179,6 +179,11 @@ class MemoHubEngine:
     async def erase_subject(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
-        counts = await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
-        self.worker.clear_subject(ctx.tenant_id, space_id, subject_id)
-        return counts
+        if ctx.user_id != subject_id and "admin" not in ctx.roles:
+            return await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
+        return await self.worker.erase_subject_guarded(
+            ctx.tenant_id,
+            space_id,
+            subject_id,
+            lambda: self.repo.cascade_erase_subject(ctx, space_id, subject_id),
+        )

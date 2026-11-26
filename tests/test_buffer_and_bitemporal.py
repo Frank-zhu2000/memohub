@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -23,6 +24,7 @@ from memohub.models import (
     ExtractionResult,
     ExtractStatus,
     FactType,
+    MemoryStatus,
     RecallRequest,
     RequestContext,
     RetainRequest,
@@ -506,3 +508,250 @@ def test_api_retain_returns_202_and_blocks_prompt_injection_with_422(tmp_path: P
     finally:
         app.dependency_overrides.clear()
         asyncio.run(repo.close())
+
+
+async def test_erase_subject_while_background_flush_suspended_resurrects_zero_data(
+    tmp_path: Path,
+) -> None:
+    entered_embed = asyncio.Event()
+    release_embed = asyncio.Event()
+    entered_extract = asyncio.Event()
+    release_extract = asyncio.Event()
+    pause_extract = False
+
+    class PausingRouter(FakeModelRouter):
+        async def extract_facts_and_profile(
+            self,
+            conversation_text: str,
+            existing_indexed_facts: list[tuple[int, str]],
+            reference_time: datetime | None = None,
+        ) -> ExtractionResult:
+            if pause_extract:
+                entered_extract.set()
+                await release_extract.wait()
+            return await super().extract_facts_and_profile(
+                conversation_text, existing_indexed_facts, reference_time=reference_time
+            )
+
+        async def embed(self, texts: list[str]) -> list[list[float]]:
+            if not pause_extract:
+                entered_embed.set()
+                await release_embed.wait()
+            return await super().embed(texts)
+
+    cfg = Settings(_env_file=None, embedding_dim=16, buffer_turns=1)
+    repo = SqliteRepository(str(tmp_path / "erase_race.db"), embedding_dim=16)
+    await repo.init_schema()
+    router = PausingRouter(dim=16, extractor=_smart_conflict_extractor)
+    projector = UriProjector(str(tmp_path / "md"), enable_local_md=True)
+    engine = MemoHubEngine(cfg, repo, WriteGuard(), router, projector)
+    ctx = RequestContext(tenant_id="local", user_id="owner", agent_id="claude", roles=["owner"])
+
+    try:
+        await engine.start()
+        # Case 1: space-scoped erase while background flush is suspended mid-embed
+        await engine.retain(
+            ctx,
+            "personal:owner",
+            RetainRequest(content="地址：北京市海淀区\n偏好：使用 uv"),
+        )
+        await entered_embed.wait()
+
+        erase_task = asyncio.create_task(engine.erase_subject(ctx, "personal:owner", "owner"))
+        await asyncio.sleep(0)
+        assert not erase_task.done()
+        release_embed.set()
+        erased = await erase_task
+        assert erased["sources"] == 1
+        assert not (tmp_path / "md" / "personal" / "owner" / "persona.md").exists()
+
+        # Case 2: cross-space (space_id=None) erase while background flush is suspended mid-LLM
+        pause_extract = True
+        await engine.retain(
+            ctx,
+            "team:other",
+            RetainRequest(content="偏好：全空间级联擦除零残留"),
+        )
+        await entered_extract.wait()
+
+        erase_all_task = asyncio.create_task(engine.erase_subject(ctx, None, "owner"))
+        await asyncio.sleep(0)
+        assert not erase_all_task.done()
+        release_extract.set()
+        erased_all = await erase_all_task
+        assert erased_all["sources"] == 1
+
+        # Ensure any background tasks settle before verifying zero residue
+        await asyncio.sleep(0.02)
+        await engine.stop()
+
+        assert await repo.list_active_memories_for_subject(ctx, "personal:owner", "owner") == []
+        assert await repo.list_active_memories_for_subject(ctx, "team:other", "owner") == []
+        assert await repo.get_profile(ctx, "personal:owner", "owner") is None
+        assert repo._conn is not None
+        for table in (
+            "memory_items",
+            "memory_sources",
+            "user_profiles",
+            "memory_provenance",
+            "memory_revisions",
+            "memory_vec",
+            "memory_fts",
+        ):
+            cnt = repo._conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE tenant_id = ?",
+                ("local",),
+            ).fetchone()[0]
+            assert cnt == 0, f"Unexpected non-zero residue in {table}: {cnt}"
+    finally:
+        release_embed.set()
+        release_extract.set()
+        await engine.stop()
+        await repo.close()
+
+
+async def test_embed_failure_on_superseding_turn_preserves_prior_active_fact(
+    tmp_path: Path,
+) -> None:
+    t1 = datetime(2026, 4, 1, 9, 0, tzinfo=UTC)
+    t2 = datetime(2026, 4, 2, 9, 0, tzinfo=UTC)
+
+    class FailingSecondEmbedRouter(FakeModelRouter):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self.fail_embed = False
+
+        async def embed(self, texts: list[str]) -> list[list[float]]:
+            if self.fail_embed:
+                raise RuntimeError("transient embedding outage")
+            return await super().embed(texts)
+
+    cfg = Settings(_env_file=None, embedding_dim=16, buffer_turns=5)
+    repo = SqliteRepository(str(tmp_path / "embed_fail.db"), embedding_dim=16)
+    await repo.init_schema()
+    router = FailingSecondEmbedRouter(dim=16, extractor=_smart_conflict_extractor)
+    projector = UriProjector(str(tmp_path / "md"), enable_local_md=False)
+    engine = MemoHubEngine(cfg, repo, WriteGuard(), router, projector)
+    ctx = RequestContext(tenant_id="local", user_id="owner", agent_id="claude", roles=["owner"])
+
+    try:
+        await engine.retain(
+            ctx,
+            "personal:owner",
+            RetainRequest(content="地址：北京市朝阳区望京", occurred_at=t1),
+        )
+        assert await engine.flush_buffer(ctx, "personal:owner", "owner") == 1
+
+        router.fail_embed = True
+        r2 = await engine.retain(
+            ctx,
+            "personal:owner",
+            RetainRequest(content="地址：上海市静安区南京西路", occurred_at=t2),
+        )
+        with pytest.raises(RuntimeError, match="transient embedding outage"):
+            await engine.flush_buffer(ctx, "personal:owner", "owner")
+
+        active = await repo.list_active_memories_for_subject(ctx, "personal:owner", "owner")
+        assert len(active) == 1
+        assert "北京" in active[0].text
+        assert active[0].status == MemoryStatus.ACTIVE
+        assert active[0].valid_to is None
+        assert active[0].expired_at is None
+
+        assert repo._conn is not None
+        row = repo._conn.execute(
+            "SELECT extract_status FROM memory_sources WHERE id = ?",
+            (r2.source_id,),
+        ).fetchone()
+        assert row is not None
+        assert row["extract_status"] == ExtractStatus.FAILED.value
+    finally:
+        await engine.stop()
+        await repo.close()
+
+
+async def test_readonly_grantee_reinforce_and_invalidate_not_silently_swallowed(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = Settings(_env_file=None, embedding_dim=16, buffer_turns=5)
+    repo = SqliteRepository(str(tmp_path / "acl_mismatch.db"), embedding_dim=16)
+    await repo.init_schema()
+    router = FakeModelRouter(dim=16, extractor=_smart_conflict_extractor)
+    projector = UriProjector(str(tmp_path / "md"), enable_local_md=False)
+    engine = MemoHubEngine(cfg, repo, WriteGuard(), router, projector)
+    alice = RequestContext(tenant_id="t1", user_id="alice", agent_id="claude", roles=["member"])
+    bob = RequestContext(tenant_id="t1", user_id="bob", agent_id="claude", roles=["member"])
+    shared_subject = "shared_bot"
+
+    try:
+        await engine.retain(
+            alice,
+            "team:alpha",
+            RetainRequest(
+                content="偏好：使用 uv\n地址：北京市海淀区",
+                subject_id=shared_subject,
+                visibility=Visibility.TEAM,
+            ),
+        )
+        assert await engine.flush_buffer(alice, "team:alpha", shared_subject) == 2
+
+        await repo.grant_acl(
+            alice,
+            AclEntry(
+                id="acl_bob_readonly",
+                tenant_id="t1",
+                space_id="team:alpha",
+                resource_uri_prefix="mem://team/alpha/",
+                principal_id="bob",
+                permission=AclPermission.READ,
+            ),
+        )
+
+        # Bob (READ-only) retains duplicate TEAM fact -> reinforce_memory returns None
+        with caplog.at_level(logging.WARNING, logger="memohub.core.buffer_worker"):
+            await engine.retain(
+                bob,
+                "team:alpha",
+                RetainRequest(
+                    content="偏好：使用 uv",
+                    subject_id=shared_subject,
+                    visibility=Visibility.TEAM,
+                ),
+            )
+            flushed_dup = await engine.flush_buffer(bob, "team:alpha", shared_subject)
+
+        assert flushed_dup == 0
+        assert any("reinforce" in rec.message.lower() for rec in caplog.records)
+        active_before_sup = await repo.list_active_memories_for_subject(
+            alice, "team:alpha", shared_subject
+        )
+        pref_item = next(m for m in active_before_sup if "使用 uv" in m.text)
+        assert pref_item.proof_count == 1
+        assert pref_item.version == 1
+
+        # Bob (READ-only) retains superseding address -> invalidate_memory returns False
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="memohub.core.buffer_worker"):
+            await engine.retain(
+                bob,
+                "team:alpha",
+                RetainRequest(
+                    content="地址：上海市浦东新区",
+                    subject_id=shared_subject,
+                    visibility=Visibility.TEAM,
+                ),
+            )
+            flushed_sup = await engine.flush_buffer(bob, "team:alpha", shared_subject)
+
+        assert flushed_sup == 1
+        assert any("invalidate" in rec.message.lower() for rec in caplog.records)
+        active_after_sup = await repo.list_active_memories_for_subject(
+            alice, "team:alpha", shared_subject
+        )
+        beijing_item = next(m for m in active_after_sup if "北京" in m.text)
+        assert beijing_item.status == MemoryStatus.ACTIVE
+        assert beijing_item.valid_to is None
+    finally:
+        await engine.stop()
+        await repo.close()

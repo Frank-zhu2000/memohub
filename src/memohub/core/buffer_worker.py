@@ -7,6 +7,8 @@ import hashlib
 import logging
 import re
 import uuid
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from typing import Any
 
@@ -120,6 +122,9 @@ class ExtractionBufferWorker:
         self.router = router
         self.projector = projector
         self._locks: dict[_BufferKey, tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
+        self._erase_op_locks: dict[
+            tuple[str, str], tuple[asyncio.AbstractEventLoop, asyncio.Lock]
+        ] = {}
         self._pending_counts: dict[_BufferKey, int] = {}
         self._contexts: dict[_BufferKey, RequestContext] = {}
         self._idle_timers: dict[
@@ -127,6 +132,8 @@ class ExtractionBufferWorker:
         ] = {}
         self._queued_keys: set[_BufferKey] = set()
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._subject_erasure_epochs: dict[tuple[str, str], int] = {}
+        self._space_erasure_epochs: dict[_BufferKey, int] = {}
         self._stopped = False
 
     def _lock_for(self, key: _BufferKey) -> asyncio.Lock:
@@ -137,6 +144,40 @@ class ExtractionBufferWorker:
             self._locks[key] = (loop, lock)
             return lock
         return entry[1]
+
+    def _erase_lock_for(self, tenant_id: str, subject_id: str) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        sub_key = (tenant_id, subject_id)
+        entry = self._erase_op_locks.get(sub_key)
+        if entry is None or entry[0] is not loop or entry[0].is_closed():
+            lock = asyncio.Lock()
+            self._erase_op_locks[sub_key] = (loop, lock)
+            return lock
+        return entry[1]
+
+    def _current_epoch(self, tenant_id: str, space_id: str, subject_id: str) -> tuple[int, int]:
+        return (
+            self._subject_erasure_epochs.get((tenant_id, subject_id), 0),
+            self._space_erasure_epochs.get((tenant_id, space_id, subject_id), 0),
+        )
+
+    def _matching_keys(
+        self, tenant_id: str, space_id: str | None, subject_id: str
+    ) -> list[_BufferKey]:
+        all_keys = (
+            set(self._locks)
+            | set(self._contexts)
+            | set(self._pending_counts)
+            | set(self._idle_timers)
+            | set(self._queued_keys)
+        )
+        return sorted(
+            key
+            for key in all_keys
+            if key[0] == tenant_id
+            and key[2] == subject_id
+            and (space_id is None or key[1] == space_id)
+        )
 
     def _cancel_idle_timer(self, key: _BufferKey) -> None:
         entry = self._idle_timers.pop(key, None)
@@ -247,14 +288,18 @@ class ExtractionBufferWorker:
             claim_limit = max(self.cfg.buffer_turns * 4, 20)
             total_written = 0
             while True:
+                iteration_epoch = self._current_epoch(ctx.tenant_id, space_id, subject_id)
                 sources = await self.repo.claim_pending_sources(
                     ctx.tenant_id, space_id, subject_id, limit=claim_limit
                 )
                 if not sources:
                     break
-                total_written += await self._process_claimed_batch(
-                    ctx, space_id, subject_id, sources
+                written, aborted = await self._process_claimed_batch(
+                    ctx, space_id, subject_id, sources, iteration_epoch
                 )
+                total_written += written
+                if aborted:
+                    break
             return total_written
 
     async def flush_all(self) -> int:
@@ -266,19 +311,54 @@ class ExtractionBufferWorker:
         return total
 
     def clear_subject(self, tenant_id: str, space_id: str | None, subject_id: str) -> None:
-        """Cancel idle timers and clear buffered counters for an erased subject."""
-        matching_keys = [
-            key
-            for key in set(self._contexts) | set(self._pending_counts) | set(self._idle_timers)
-            if key[0] == tenant_id
-            and key[2] == subject_id
-            and (space_id is None or key[1] == space_id)
-        ]
-        for key in matching_keys:
+        """Cancel idle timers and clear buffered metadata for an erased subject."""
+        for key in self._matching_keys(tenant_id, space_id, subject_id):
             self._cancel_idle_timer(key)
             self._pending_counts.pop(key, None)
             self._contexts.pop(key, None)
             self._queued_keys.discard(key)
+
+    async def erase_subject_guarded(
+        self,
+        tenant_id: str,
+        space_id: str | None,
+        subject_id: str,
+        erase_fn: Callable[[], Awaitable[dict[str, int]]],
+    ) -> dict[str, int]:
+        """Invalidate in-flight flushes via epoch, acquire matching locks, and erase atomically."""
+        async with self._erase_lock_for(tenant_id, subject_id):
+            if space_id is None:
+                sub_key = (tenant_id, subject_id)
+                self._subject_erasure_epochs[sub_key] = (
+                    self._subject_erasure_epochs.get(sub_key, 0) + 1
+                )
+            else:
+                spc_key = (tenant_id, space_id, subject_id)
+                self._space_erasure_epochs[spc_key] = (
+                    self._space_erasure_epochs.get(spc_key, 0) + 1
+                )
+
+            for key in self._matching_keys(tenant_id, space_id, subject_id):
+                self._cancel_idle_timer(key)
+                self._pending_counts.pop(key, None)
+                self._queued_keys.discard(key)
+
+            async with AsyncExitStack() as stack:
+                acquired: set[_BufferKey] = set()
+                while True:
+                    target_keys = set(self._matching_keys(tenant_id, space_id, subject_id))
+                    if space_id is not None:
+                        target_keys.add((tenant_id, space_id, subject_id))
+                    missing = sorted(target_keys - acquired)
+                    if not missing:
+                        break
+                    for key in missing:
+                        await stack.enter_async_context(self._lock_for(key))
+                        acquired.add(key)
+
+                counts = await erase_fn()
+                self.clear_subject(tenant_id, space_id, subject_id)
+                return counts
 
     async def _process_claimed_batch(
         self,
@@ -286,21 +366,24 @@ class ExtractionBufferWorker:
         space_id: str,
         subject_id: str,
         sources: list[MemorySource],
-    ) -> int:
+        iteration_epoch: tuple[int, int],
+    ) -> tuple[int, bool]:
         ordered = sorted(
             sources,
             key=lambda s: (_ensure_utc(s.occurred_at), _ensure_utc(s.created_at), s.id),
         )
         untrusted_ids = [s.id for s in ordered if s.trust_level == "untrusted"]
-        if untrusted_ids:
-            await self.repo.mark_sources_status(untrusted_ids, ExtractStatus.DONE)
-
         trusted = [s for s in ordered if s.trust_level != "untrusted"]
         if not trusted:
-            return 0
+            if self._current_epoch(ctx.tenant_id, space_id, subject_id) != iteration_epoch:
+                return 0, True
+            if untrusted_ids:
+                await self.repo.mark_sources_status(untrusted_ids, ExtractStatus.DONE)
+            return 0, False
 
         trusted_ids = [s.id for s in trusted]
         try:
+            # --- Phase 1: Read-only prep + external LLM/Embedding calls (no DB write mutations) ---
             existing_items = await self.repo.list_active_memories_for_subject(
                 ctx, space_id, subject_id, limit=50
             )
@@ -340,14 +423,7 @@ class ExtractionBufferWorker:
                     ):
                         invalidation_times[raw_idx] = fact_vf
 
-            for idx, valid_to_dt in invalidation_times.items():
-                target = index_to_item[idx]
-                await self.repo.invalidate_memory(
-                    ctx,
-                    target.id,
-                    valid_to=valid_to_dt,
-                    reason="superseded_by_new_fact",
-                )
+            invalidated_target_ids = {index_to_item[idx].id for idx in invalidation_times}
 
             # Dual-layer L1 MD5 deduplication: within-batch first, then DB active hash lookup.
             seen_batch_hashes: set[str] = set()
@@ -362,20 +438,81 @@ class ExtractionBufferWorker:
                 seen_batch_hashes.add(fact_hash)
                 deduped_facts.append((fact_hash, fact))
 
-            written_count = 0
+            facts_to_reinforce: list[MemoryItem] = []
             facts_to_insert: list[tuple[str, ExtractedFact]] = []
             for fact_hash, fact in deduped_facts:
                 existing_match = await self.repo.find_active_by_hash(
                     ctx, space_id, subject_id, fact_hash
                 )
-                if existing_match is not None:
-                    await self.repo.reinforce_memory(ctx, existing_match.id, trusted_ids)
-                    written_count += 1
+                if (
+                    existing_match is not None
+                    and existing_match.id not in invalidated_target_ids
+                ):
+                    facts_to_reinforce.append(existing_match)
                 else:
                     facts_to_insert.append((fact_hash, fact))
 
+            vectors: list[list[float]] = []
             if facts_to_insert:
                 vectors = await self.router.embed([f.text.strip() for _, f in facts_to_insert])
+
+            existing_profile = (
+                await self.repo.get_profile(ctx, space_id, subject_id)
+                if (result.profile_static or result.profile_dynamic)
+                else None
+            )
+
+            # --- Phase 2: Abort before any DB mutations if erasure occurred mid-flight ---
+            if self._current_epoch(ctx.tenant_id, space_id, subject_id) != iteration_epoch:
+                logger.info(
+                    "Aborting in-flight flush after concurrent erasure "
+                    "(tenant=%s space=%s subject=%s)",
+                    ctx.tenant_id,
+                    space_id,
+                    subject_id,
+                )
+                return 0, True
+
+            # --- Phase 3: Commit DB write mutations ---
+            if untrusted_ids:
+                await self.repo.mark_sources_status(untrusted_ids, ExtractStatus.DONE)
+
+            for idx, valid_to_dt in invalidation_times.items():
+                target = index_to_item[idx]
+                invalidated = await self.repo.invalidate_memory(
+                    ctx,
+                    target.id,
+                    valid_to=valid_to_dt,
+                    reason="superseded_by_new_fact",
+                )
+                if not invalidated:
+                    logger.warning(
+                        "Failed to invalidate memory=%s (write ACL denied or not active) "
+                        "for tenant=%s space=%s user=%s",
+                        target.id,
+                        ctx.tenant_id,
+                        space_id,
+                        ctx.user_id,
+                    )
+
+            written_count = 0
+            for existing_match in facts_to_reinforce:
+                reinforced = await self.repo.reinforce_memory(
+                    ctx, existing_match.id, trusted_ids
+                )
+                if reinforced is None:
+                    logger.warning(
+                        "Failed to reinforce memory=%s (write ACL denied or not active) "
+                        "for tenant=%s space=%s user=%s",
+                        existing_match.id,
+                        ctx.tenant_id,
+                        space_id,
+                        ctx.user_id,
+                    )
+                else:
+                    written_count += 1
+
+            if facts_to_insert:
                 visibility = _strictest_visibility(trusted)
                 extractor_model = getattr(self.router, "model_name", self.cfg.llm_model)
                 agent_id = trusted[-1].agent_id or ctx.agent_id
@@ -416,13 +553,11 @@ class ExtractionBufferWorker:
                     written_count += 1
 
             if result.profile_static or result.profile_dynamic:
-                profile = await self.repo.get_profile(ctx, space_id, subject_id)
-                if profile is None:
-                    profile = UserProfile(
-                        tenant_id=ctx.tenant_id,
-                        space_id=space_id,
-                        subject_id=subject_id,
-                    )
+                profile = existing_profile or UserProfile(
+                    tenant_id=ctx.tenant_id,
+                    space_id=space_id,
+                    subject_id=subject_id,
+                )
                 profile.static_facts = _merge_profile_entries(
                     profile.static_facts, result.profile_static
                 )
@@ -436,7 +571,10 @@ class ExtractionBufferWorker:
                     self.projector.sync_personal_profile_md(saved_profile)
 
             await self.repo.mark_sources_status(trusted_ids, ExtractStatus.DONE)
-            return written_count
+            return written_count, False
         except Exception:
-            await self.repo.mark_sources_status(trusted_ids, ExtractStatus.FAILED)
+            if self._current_epoch(ctx.tenant_id, space_id, subject_id) == iteration_epoch:
+                if untrusted_ids:
+                    await self.repo.mark_sources_status(untrusted_ids, ExtractStatus.DONE)
+                await self.repo.mark_sources_status(trusted_ids, ExtractStatus.FAILED)
             raise

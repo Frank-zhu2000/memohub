@@ -33,7 +33,11 @@ from memohub.models import (
     Visibility,
     utc_now,
 )
-from memohub.storage.base import StorageRepository
+from memohub.storage.base import (
+    StorageRepository,
+    eval_profile_write_access,
+    eval_space_write_access,
+)
 from memohub.storage.tokenizer import build_fts5_query, tokenize_for_fts
 
 _MIGRATION_PATH = Path(__file__).resolve().parent / "migrations" / "sqlite" / "001_init.sql"
@@ -361,6 +365,36 @@ class SqliteRepository(StorageRepository):
                 ).fetchone()
                 assert row is not None
                 return _row_to_space(row)
+
+    async def get_space(self, ctx: RequestContext, space_id: str) -> SpaceRecord | None:
+        with self._read_conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM spaces WHERE tenant_id = ? AND id = ? LIMIT 1",
+                (ctx.tenant_id, space_id),
+            ).fetchone()
+            return _row_to_space(row) if row is not None else None
+
+    async def can_write_space(self, ctx: RequestContext, space_id: str) -> bool:
+        with self._read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    sp.kind,
+                    sp.owner_id,
+                    EXISTS (
+                        SELECT 1 FROM memory_acl a
+                        WHERE a.tenant_id = sp.tenant_id
+                          AND a.space_id = sp.id
+                          AND a.principal_id = ?
+                          AND a.permission IN ('write', 'admin')
+                    ) AS has_write_acl
+                FROM spaces sp
+                WHERE sp.tenant_id = ? AND sp.id = ?
+                LIMIT 1
+                """,
+                (ctx.user_id, ctx.tenant_id, space_id),
+            ).fetchone()
+        return eval_space_write_access(ctx, space_id, row)
 
     async def grant_acl(self, ctx: RequestContext, entry: AclEntry) -> AclEntry:
         if entry.tenant_id != ctx.tenant_id:
@@ -936,14 +970,66 @@ class SqliteRepository(StorageRepository):
     async def get_profile(
         self, ctx: RequestContext, space_id: str, subject_id: str
     ) -> UserProfile | None:
+        is_admin = 1 if "admin" in ctx.roles else 0
+        personal_space = f"personal:{ctx.user_id}"
         with self._read_conn() as conn:
             row = conn.execute(
                 """
-                SELECT * FROM user_profiles
-                WHERE tenant_id = ? AND space_id = ? AND subject_id = ?
+                SELECT up.*
+                FROM user_profiles up
+                LEFT JOIN spaces sp
+                  ON sp.tenant_id = up.tenant_id AND sp.id = up.space_id
+                WHERE up.tenant_id = ? AND up.space_id = ? AND up.subject_id = ?
+                  AND (
+                      CASE
+                          WHEN (
+                              sp.kind = 'personal'
+                              OR (
+                                  sp.id IS NULL
+                                  AND (
+                                      up.space_id = 'personal'
+                                      OR substr(up.space_id, 1, 9) = 'personal:'
+                                  )
+                              )
+                          )
+                          THEN (
+                              ? = up.subject_id
+                              AND (
+                                  (sp.id IS NOT NULL AND sp.owner_id = ?)
+                                  OR (
+                                      sp.id IS NULL
+                                      AND (up.space_id = 'personal' OR up.space_id = ?)
+                                  )
+                              )
+                          )
+                          ELSE (
+                              ? = up.subject_id
+                              OR ? = 1
+                              OR sp.owner_id = ?
+                              OR EXISTS (
+                                  SELECT 1 FROM memory_acl a
+                                  WHERE a.tenant_id = up.tenant_id
+                                    AND a.space_id = up.space_id
+                                    AND a.principal_id = ?
+                                    AND a.permission IN ('read', 'write', 'admin')
+                              )
+                          )
+                      END
+                  )
                 LIMIT 1
                 """,
-                (ctx.tenant_id, space_id, subject_id),
+                (
+                    ctx.tenant_id,
+                    space_id,
+                    subject_id,
+                    ctx.user_id,
+                    ctx.user_id,
+                    personal_space,
+                    ctx.user_id,
+                    is_admin,
+                    ctx.user_id,
+                    ctx.user_id,
+                ),
             ).fetchone()
             return _row_to_profile(row) if row is not None else None
 
@@ -953,6 +1039,27 @@ class SqliteRepository(StorageRepository):
         updated_iso = _iso(profile.updated_at)
         async with self._async_lock:
             with self._tx() as conn:
+                space_row = conn.execute(
+                    """
+                    SELECT
+                        sp.kind,
+                        sp.owner_id,
+                        EXISTS (
+                            SELECT 1 FROM memory_acl a
+                            WHERE a.tenant_id = sp.tenant_id
+                              AND a.space_id = sp.id
+                              AND a.principal_id = ?
+                              AND a.permission IN ('write', 'admin')
+                        ) AS has_write_acl
+                    FROM spaces sp
+                    WHERE sp.tenant_id = ? AND sp.id = ?
+                    LIMIT 1
+                    """,
+                    (ctx.user_id, ctx.tenant_id, profile.space_id),
+                ).fetchone()
+                if not eval_profile_write_access(ctx, profile, space_row):
+                    raise PermissionError("Profile write ACL denied")
+
                 conn.execute(
                     """
                     INSERT INTO user_profiles (

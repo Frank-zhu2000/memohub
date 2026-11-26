@@ -2,6 +2,7 @@
 
 from abc import ABC, abstractmethod
 from datetime import datetime
+from typing import Any
 
 from memohub.models import (
     AclEntry,
@@ -10,9 +11,49 @@ from memohub.models import (
     MemoryRevision,
     MemorySource,
     RequestContext,
+    SpaceKind,
     SpaceRecord,
     UserProfile,
 )
+
+
+def eval_space_write_access(
+    ctx: RequestContext, space_id: str, space_row: Any | None
+) -> bool:
+    """Evaluate space write authorization from SQL-fetched space + write ACL row."""
+    if space_row is None:
+        if space_id.startswith("personal:"):
+            return space_id == f"personal:{ctx.user_id}"
+        return True
+    if space_row["kind"] == SpaceKind.PERSONAL.value:
+        return bool(space_row["owner_id"] == ctx.user_id)
+    return (
+        ("admin" in ctx.roles)
+        or (space_row["owner_id"] == ctx.user_id)
+        or bool(space_row["has_write_acl"])
+    )
+
+
+def eval_profile_write_access(
+    ctx: RequestContext, profile: UserProfile, space_row: Any | None
+) -> bool:
+    """Evaluate profile write authorization from SQL-fetched space + write ACL row."""
+    if space_row is not None:
+        if space_row["kind"] == SpaceKind.PERSONAL.value:
+            return bool(
+                ctx.user_id == profile.subject_id and space_row["owner_id"] == ctx.user_id
+            )
+        return (
+            ctx.user_id == profile.subject_id
+            or ("admin" in ctx.roles)
+            or (space_row["owner_id"] == ctx.user_id)
+            or bool(space_row["has_write_acl"])
+        )
+    if profile.space_id == "personal" or profile.space_id.startswith("personal:"):
+        return ctx.user_id == profile.subject_id and (
+            profile.space_id == "personal" or profile.space_id == f"personal:{ctx.user_id}"
+        )
+    return ctx.user_id == profile.subject_id or ("admin" in ctx.roles)
 
 
 class StorageRepository(ABC):
@@ -29,6 +70,14 @@ class StorageRepository(ABC):
     @abstractmethod
     async def ensure_space(self, ctx: RequestContext, space: SpaceRecord) -> SpaceRecord:
         """Create space record if absent and return stored record."""
+
+    @abstractmethod
+    async def get_space(self, ctx: RequestContext, space_id: str) -> SpaceRecord | None:
+        """Fetch space metadata for tenant/space if it exists."""
+
+    @abstractmethod
+    async def can_write_space(self, ctx: RequestContext, space_id: str) -> bool:
+        """Check whether caller is authorized to write/retain into space_id via SQL ACL."""
 
     @abstractmethod
     async def grant_acl(self, ctx: RequestContext, entry: AclEntry) -> AclEntry:

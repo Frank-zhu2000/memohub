@@ -33,3 +33,15 @@ def build_fts5_query(query: str) -> str:
     if not toks:
         return ""
     return " OR ".join(f'"{t}"' for t in toks[:32])
+
+
+def build_pg_tsquery(query: str) -> str:
+    """Build a safe PostgreSQL to_tsquery('simple', ...) OR query from jieba tokens."""
+    toks = [
+        t
+        for t in dict.fromkeys(tokenize_for_fts(query).split())
+        if _TOKEN_CLEAN_RE.fullmatch(t) and t.strip("_")
+    ]
+    if not toks:
+        return ""
+    return " | ".join(toks[:32])

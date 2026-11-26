@@ -30,6 +30,7 @@ from memohub.models import (
 )
 from memohub.storage.base import StorageRepository
 from memohub.storage.postgres_repo import PostgresRepository, render_postgres_migration_sql
+from memohub.storage.tokenizer import build_pg_tsquery
 from tests.storage_contract import run_storage_contract_suite
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -199,13 +200,13 @@ def test_docker_compose_uses_named_volume_and_no_host_bind_mount() -> None:
 
 
 async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -> None:
-    # All 19 abstract methods of StorageRepository must be concrete on PostgresRepository
+    # All 21 abstract methods of StorageRepository must be concrete on PostgresRepository
     abstract_methods = {
         name
         for name, val in inspect.getmembers(StorageRepository)
         if getattr(val, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 19
+    assert len(abstract_methods) == 21
     for method_name in abstract_methods:
         impl = getattr(PostgresRepository, method_name)
         assert impl is not getattr(StorageRepository, method_name)
@@ -300,7 +301,7 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     assert "FOR UPDATE SKIP LOCKED" in pool.executed[1][0]
     await repo.mark_sources_status(["src_rls_2"], ExtractStatus.DONE)
 
-    # (e) hybrid_search runs jieba-tokenized plainto_tsquery('simple', ...) + cosine <=> + RRF
+    # (e) hybrid_search runs jieba-tokenized to_tsquery('simple', ...) + cosine <=> + RRF
     pool.executed.clear()
     pool.fetchall_queue.extend([[], []])  # vec_rows, fts_rows
     hits = await repo.hybrid_search(
@@ -310,9 +311,10 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_rls",))
     assert "<=>" in pool.executed[1][0]
     assert isinstance(pool.executed[1][1][0], Vector)
-    assert "plainto_tsquery('simple'" in pool.executed[2][0]
+    assert "to_tsquery('simple'" in pool.executed[2][0]
+    assert "plainto_tsquery" not in pool.executed[2][0]
     assert "ts_rank_cd" in pool.executed[2][0]
-    assert pool.executed[2][1][0] == "深色 主题"
+    assert pool.executed[2][1][0] == "深色 | 主题"
 
     # Punctuation-only query skips FTS branch cleanly
     pool.executed.clear()
@@ -485,6 +487,80 @@ async def test_postgres_mark_sources_status_with_explicit_tenant_on_fresh_instan
     assert "UPDATE memory_sources" in pool.executed[1][0]
     assert pool.executed[1][1] == ("done", "tenant_a", ["src_from_prior_process"])
     assert pool.tx_events == ["begin", "commit"]
+
+
+def test_build_pg_tsquery_or_tokens_sanitization_and_cap() -> None:
+    assert build_pg_tsquery("") == ""
+    assert build_pg_tsquery("--- ??? !!! ___") == ""
+    assert build_pg_tsquery("PostgreSQL 支持中文全文检索 & 'drop table'!") != ""
+    q = build_pg_tsquery("深色主题 深色 & | ! ( ) ' : *")
+    assert q == "深色 | 主题"
+    many = " ".join(f"tok{i}" for i in range(40))
+    parts = build_pg_tsquery(many).split(" | ")
+    assert len(parts) == 32
+    assert parts[0] == "tok0" and parts[-1] == "tok31"
+
+
+async def test_postgres_profile_acl_and_can_write_space_sql_pushdown() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    alice = RequestContext(tenant_id="t_acl", user_id="alice", agent_id="claude", roles=["member"])
+    bob = RequestContext(tenant_id="t_acl", user_id="bob", agent_id="claude", roles=["member"])
+    admin_ctx = RequestContext(
+        tenant_id="t_acl", user_id="boss", agent_id="claude", roles=["admin"]
+    )
+
+    # get_profile pushes spaces + memory_acl check into SQL
+    pool.fetchone_queue.append(None)
+    assert await repo.get_profile(bob, "personal:alice", "alice") is None
+    assert "LEFT JOIN spaces" in pool.executed[1][0]
+    assert "memory_acl" in pool.executed[1][0]
+
+    # save_profile rejects unauthorized personal profile write (even admin)
+    pool.executed.clear()
+    pool.fetchone_queue.append({"kind": "personal", "owner_id": "alice", "has_write_acl": False})
+    with pytest.raises(PermissionError):
+        await repo.save_profile(
+            admin_ctx,
+            UserProfile(
+                tenant_id="t_acl",
+                space_id="personal:alice",
+                subject_id="alice",
+                static_facts=["hijack"],
+            ),
+        )
+    assert not any("INSERT INTO user_profiles" in sql for sql, _ in pool.executed)
+
+    # save_profile rejects READ-only member writing someone else's profile in team space
+    pool.executed.clear()
+    pool.fetchone_queue.append({"kind": "team", "owner_id": "boss", "has_write_acl": False})
+    with pytest.raises(PermissionError):
+        await repo.save_profile(
+            bob,
+            UserProfile(
+                tenant_id="t_acl",
+                space_id="team:eng",
+                subject_id="alice",
+                static_facts=["hijack"],
+            ),
+        )
+
+    # can_write_space enforces personal ownership & shared space write ACL via SQL
+    pool.executed.clear()
+    pool.fetchone_queue.append(None)
+    assert await repo.can_write_space(bob, "personal:alice") is False
+    pool.fetchone_queue.append(None)
+    assert await repo.can_write_space(alice, "personal:alice") is True
+    pool.fetchone_queue.append({"kind": "team", "owner_id": "boss", "has_write_acl": False})
+    assert await repo.can_write_space(bob, "team:eng") is False
+    pool.fetchone_queue.append({"kind": "team", "owner_id": "boss", "has_write_acl": True})
+    assert await repo.can_write_space(bob, "team:eng") is True
+    pool.fetchone_queue.append({"kind": "personal", "owner_id": "alice", "has_write_acl": True})
+    assert await repo.can_write_space(admin_ctx, "personal:alice") is False
 
 
 @pytest.mark.postgres

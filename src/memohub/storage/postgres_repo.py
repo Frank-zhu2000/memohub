@@ -36,8 +36,12 @@ from memohub.models import (
     Visibility,
     utc_now,
 )
-from memohub.storage.base import StorageRepository
-from memohub.storage.tokenizer import tokenize_for_fts
+from memohub.storage.base import (
+    StorageRepository,
+    eval_profile_write_access,
+    eval_space_write_access,
+)
+from memohub.storage.tokenizer import build_pg_tsquery, tokenize_for_fts
 
 _MIGRATION_PATH = Path(__file__).resolve().parent / "migrations" / "postgres" / "001_init.sql"
 _RRF_K = 60
@@ -386,6 +390,38 @@ class PostgresRepository(StorageRepository):
             row = await cur.fetchone()
             assert row is not None
             return _row_to_space(row)
+
+    async def get_space(self, ctx: RequestContext, space_id: str) -> SpaceRecord | None:
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                "SELECT * FROM spaces WHERE tenant_id = %s AND id = %s LIMIT 1",
+                (ctx.tenant_id, space_id),
+            )
+            row = await cur.fetchone()
+            return _row_to_space(row) if row is not None else None
+
+    async def can_write_space(self, ctx: RequestContext, space_id: str) -> bool:
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                """
+                SELECT
+                    sp.kind,
+                    sp.owner_id,
+                    EXISTS (
+                        SELECT 1 FROM memory_acl a
+                        WHERE a.tenant_id = sp.tenant_id
+                          AND a.space_id = sp.id
+                          AND a.principal_id = %s
+                          AND a.permission IN ('write', 'admin')
+                    ) AS has_write_acl
+                FROM spaces sp
+                WHERE sp.tenant_id = %s AND sp.id = %s
+                LIMIT 1
+                """,
+                (ctx.user_id, ctx.tenant_id, space_id),
+            )
+            row = await cur.fetchone()
+        return eval_space_write_access(ctx, space_id, row)
 
     async def grant_acl(self, ctx: RequestContext, entry: AclEntry) -> AclEntry:
         if entry.tenant_id != ctx.tenant_id:
@@ -987,14 +1023,66 @@ class PostgresRepository(StorageRepository):
     async def get_profile(
         self, ctx: RequestContext, space_id: str, subject_id: str
     ) -> UserProfile | None:
+        is_admin = 1 if "admin" in ctx.roles else 0
+        personal_space = f"personal:{ctx.user_id}"
         async with self._tenant_tx(ctx.tenant_id) as cur:
             await cur.execute(
                 """
-                SELECT * FROM user_profiles
-                WHERE tenant_id = %s AND space_id = %s AND subject_id = %s
+                SELECT up.*
+                FROM user_profiles up
+                LEFT JOIN spaces sp
+                  ON sp.tenant_id = up.tenant_id AND sp.id = up.space_id
+                WHERE up.tenant_id = %s AND up.space_id = %s AND up.subject_id = %s
+                  AND (
+                      CASE
+                          WHEN (
+                              sp.kind = 'personal'
+                              OR (
+                                  sp.id IS NULL
+                                  AND (
+                                      up.space_id = 'personal'
+                                      OR LEFT(up.space_id, 9) = 'personal:'
+                                  )
+                              )
+                          )
+                          THEN (
+                              %s = up.subject_id
+                              AND (
+                                  (sp.id IS NOT NULL AND sp.owner_id = %s)
+                                  OR (
+                                      sp.id IS NULL
+                                      AND (up.space_id = 'personal' OR up.space_id = %s)
+                                  )
+                              )
+                          )
+                          ELSE (
+                              %s = up.subject_id
+                              OR %s = 1
+                              OR sp.owner_id = %s
+                              OR EXISTS (
+                                  SELECT 1 FROM memory_acl a
+                                  WHERE a.tenant_id = up.tenant_id
+                                    AND a.space_id = up.space_id
+                                    AND a.principal_id = %s
+                                    AND a.permission IN ('read', 'write', 'admin')
+                              )
+                          )
+                      END
+                  )
                 LIMIT 1
                 """,
-                (ctx.tenant_id, space_id, subject_id),
+                (
+                    ctx.tenant_id,
+                    space_id,
+                    subject_id,
+                    ctx.user_id,
+                    ctx.user_id,
+                    personal_space,
+                    ctx.user_id,
+                    is_admin,
+                    ctx.user_id,
+                    ctx.user_id,
+                ),
             )
             row = await cur.fetchone()
             return _row_to_profile(row) if row is not None else None
@@ -1004,6 +1092,28 @@ class PostgresRepository(StorageRepository):
             raise PermissionError("Cross-tenant profile write denied")
         updated_utc = _ensure_utc(profile.updated_at) or utc_now()
         async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                """
+                SELECT
+                    sp.kind,
+                    sp.owner_id,
+                    EXISTS (
+                        SELECT 1 FROM memory_acl a
+                        WHERE a.tenant_id = sp.tenant_id
+                          AND a.space_id = sp.id
+                          AND a.principal_id = %s
+                          AND a.permission IN ('write', 'admin')
+                    ) AS has_write_acl
+                FROM spaces sp
+                WHERE sp.tenant_id = %s AND sp.id = %s
+                LIMIT 1
+                """,
+                (ctx.user_id, ctx.tenant_id, profile.space_id),
+            )
+            space_row = await cur.fetchone()
+            if not eval_profile_write_access(ctx, profile, space_row):
+                raise PermissionError("Profile write ACL denied")
+
             await cur.execute(
                 """
                 INSERT INTO user_profiles (
@@ -1064,8 +1174,7 @@ class PostgresRepository(StorageRepository):
 
         candidate_limit = max(top_k * 5, 50)
         vec_param = Vector(query_embedding)
-        fts_tokens_list = list(dict.fromkeys(tokenize_for_fts(query).split()))[:32]
-        fts_query = " ".join(fts_tokens_list)
+        pg_tsquery = build_pg_tsquery(query)
 
         async with self._tenant_tx(ctx.tenant_id) as cur:
             await cur.execute(
@@ -1082,17 +1191,17 @@ class PostgresRepository(StorageRepository):
             vec_rows = await cur.fetchall()
 
             fts_rows: list[dict[str, Any]] = []
-            if fts_query:
+            if pg_tsquery:
                 await cur.execute(
                     f"""
-                    SELECT m.*, ts_rank_cd(m.fts_tsv, plainto_tsquery('simple', %s)) AS _fts_score
+                    SELECT m.*, ts_rank_cd(m.fts_tsv, to_tsquery('simple', %s)) AS _fts_score
                     FROM memory_items m
                     WHERE {shared_where}
-                      AND m.fts_tsv @@ plainto_tsquery('simple', %s)
+                      AND m.fts_tsv @@ to_tsquery('simple', %s)
                     ORDER BY _fts_score DESC, m.recorded_at ASC, m.id ASC
                     LIMIT %s
                     """,
-                    [fts_query, *shared_params, fts_query, candidate_limit],
+                    [pg_tsquery, *shared_params, pg_tsquery, candidate_limit],
                 )
                 fts_rows = await cur.fetchall()
 

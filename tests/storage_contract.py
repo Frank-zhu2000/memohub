@@ -397,7 +397,214 @@ async def assert_zero_cascade_erasure_residue(repo: StorageRepository, dim: int)
     assert await repo.mark_sources_status([], ExtractStatus.DONE) is None
 
 
+async def assert_profile_acl_isolation(repo: StorageRepository, dim: int) -> None:
+    del dim
+    alice = RequestContext(
+        tenant_id="tenant_prof", user_id="alice", agent_id="agent_1", roles=["member"]
+    )
+    bob = RequestContext(
+        tenant_id="tenant_prof", user_id="bob", agent_id="agent_2", roles=["member"]
+    )
+    dave = RequestContext(
+        tenant_id="tenant_prof", user_id="dave", agent_id="agent_3", roles=["member"]
+    )
+    boss_admin = RequestContext(
+        tenant_id="tenant_prof", user_id="boss", agent_id="agent_admin", roles=["admin"]
+    )
+    other_tenant_admin = RequestContext(
+        tenant_id="tenant_other", user_id="alice", agent_id="agent_1", roles=["admin"]
+    )
+
+    # Personal space write authz & profile isolation (even before ensure_space)
+    assert await repo.can_write_space(alice, "personal:alice") is True
+    assert await repo.can_write_space(bob, "personal:alice") is False
+    assert await repo.can_write_space(boss_admin, "personal:alice") is False
+
+    await repo.ensure_space(
+        alice,
+        SpaceRecord(
+            id="personal:alice", tenant_id="tenant_prof", kind=SpaceKind.PERSONAL, owner_id="alice"
+        ),
+    )
+    assert await repo.can_write_space(alice, "personal:alice") is True
+    assert await repo.can_write_space(bob, "personal:alice") is False
+    assert await repo.can_write_space(boss_admin, "personal:alice") is False
+
+    alice_personal_prof = UserProfile(
+        tenant_id="tenant_prof",
+        space_id="personal:alice",
+        subject_id="alice",
+        static_facts=["常驻北京"],
+        dynamic_context=["隐私日程"],
+    )
+    await repo.save_profile(alice, alice_personal_prof)
+
+    # Authorized owner reads personal profile
+    got_alice = await repo.get_profile(alice, "personal:alice", "alice")
+    assert got_alice is not None and got_alice.static_facts == ["常驻北京"]
+
+    # Unauthorized same-tenant member, tenant admin, and cross-tenant admin get None
+    assert await repo.get_profile(bob, "personal:alice", "alice") is None
+    assert await repo.get_profile(boss_admin, "personal:alice", "alice") is None
+    assert await repo.get_profile(other_tenant_admin, "personal:alice", "alice") is None
+
+    # Unauthorized callers CANNOT overwrite Alice's personal profile (even admin)
+    for bad_actor in (bob, boss_admin, other_tenant_admin):
+        with pytest.raises(PermissionError):
+            await repo.save_profile(
+                bad_actor,
+                alice_personal_prof.model_copy(update={"static_facts": ["tampered"]}),
+            )
+    # Uncreated personal space write by another user is also rejected
+    with pytest.raises(PermissionError):
+        await repo.save_profile(
+            boss_admin,
+            UserProfile(
+                tenant_id="tenant_prof",
+                space_id="personal:alice_ghost",
+                subject_id="alice_ghost",
+                static_facts=["tampered"],
+            ),
+        )
+
+    # Shared team space: ACL pushdown on profiles & can_write_space
+    assert await repo.can_write_space(boss_admin, "team:prof_eng") is True
+    await repo.ensure_space(
+        boss_admin,
+        SpaceRecord(
+            id="team:prof_eng", tenant_id="tenant_prof", kind=SpaceKind.TEAM, owner_id="boss"
+        ),
+    )
+    assert await repo.can_write_space(bob, "team:prof_eng") is False
+
+    await repo.save_profile(
+        alice,
+        UserProfile(
+            tenant_id="tenant_prof",
+            space_id="team:prof_eng",
+            subject_id="alice",
+            static_facts=["后端工程师"],
+        ),
+    )
+    # Bob has NO ACL yet -> cannot read or write Alice's team profile
+    assert await repo.get_profile(bob, "team:prof_eng", "alice") is None
+    with pytest.raises(PermissionError):
+        await repo.save_profile(
+            bob,
+            UserProfile(
+                tenant_id="tenant_prof",
+                space_id="team:prof_eng",
+                subject_id="alice",
+                static_facts=["tampered"],
+            ),
+        )
+
+    # Grant Bob READ -> can read, still cannot write or overwrite Alice's profile
+    await repo.grant_acl(
+        boss_admin,
+        AclEntry(
+            id="acl_prof_bob_read",
+            tenant_id="tenant_prof",
+            space_id="team:prof_eng",
+            resource_uri_prefix="mem://team/prof_eng/",
+            principal_id="bob",
+            permission=AclPermission.READ,
+        ),
+    )
+    assert await repo.can_write_space(bob, "team:prof_eng") is False
+    got_bob = await repo.get_profile(bob, "team:prof_eng", "alice")
+    assert got_bob is not None and got_bob.static_facts == ["后端工程师"]
+    with pytest.raises(PermissionError):
+        await repo.save_profile(
+            bob,
+            UserProfile(
+                tenant_id="tenant_prof",
+                space_id="team:prof_eng",
+                subject_id="alice",
+                static_facts=["tampered"],
+            ),
+        )
+
+    # Grant Dave WRITE -> can write space, read & update shared profile; admin/owner also can
+    await repo.grant_acl(
+        boss_admin,
+        AclEntry(
+            id="acl_prof_dave_write",
+            tenant_id="tenant_prof",
+            space_id="team:prof_eng",
+            resource_uri_prefix="mem://team/prof_eng/",
+            principal_id="dave",
+            permission=AclPermission.WRITE,
+        ),
+    )
+    assert await repo.can_write_space(dave, "team:prof_eng") is True
+    assert await repo.can_write_space(boss_admin, "team:prof_eng") is True
+    await repo.save_profile(
+        dave,
+        UserProfile(
+            tenant_id="tenant_prof",
+            space_id="team:prof_eng",
+            subject_id="alice",
+            static_facts=["资深后端工程师"],
+        ),
+    )
+    got_admin = await repo.get_profile(boss_admin, "team:prof_eng", "alice")
+    assert got_admin is not None and got_admin.static_facts == ["资深后端工程师"]
+
+
+async def assert_fts_partial_token_or_parity(repo: StorageRepository, dim: int) -> None:
+    ctx = RequestContext(
+        tenant_id="tenant_fts", user_id="alice", agent_id="claude", roles=["owner"]
+    )
+    await repo.ensure_space(
+        ctx,
+        SpaceRecord(
+            id="personal:alice", tenant_id="tenant_fts", kind=SpaceKind.PERSONAL, owner_id="alice"
+        ),
+    )
+    q_vec = [1.0] + [0.0] * (dim - 1)
+    ortho_vec = [0.0, 1.0] + [0.0] * (dim - 2)
+
+    target = MemoryItem(
+        id="mem_fts_target",
+        tenant_id="tenant_fts",
+        space_id="personal:alice",
+        user_id="alice",
+        agent_id="claude",
+        visibility=Visibility.PRIVATE,
+        uri_path="mem://personal/alice/memories/notes/pg.md",
+        text="PostgreSQL 支持 WAL 持久化",
+        content_hash="h_fts_t",
+    )
+    distractor = MemoryItem(
+        id="mem_fts_distractor",
+        tenant_id="tenant_fts",
+        space_id="personal:alice",
+        user_id="alice",
+        agent_id="claude",
+        visibility=Visibility.PRIVATE,
+        uri_path="mem://personal/alice/memories/notes/noise.md",
+        text="完全无关的干扰向量文档",
+        content_hash="h_fts_d",
+    )
+    await repo.upsert_memory(ctx, target, ortho_vec)
+    await repo.upsert_memory(ctx, distractor, q_vec)
+
+    # Query contains extra words ("请问", "为什么", "重要") absent from target.text:
+    # OR semantics must match target via FTS and boost it above the distractor at top_k=1.
+    hits = await repo.hybrid_search(
+        ctx=ctx,
+        space_id="personal:alice",
+        query="请问 PostgreSQL 持久化 为什么 重要",
+        query_embedding=q_vec,
+        top_k=1,
+    )
+    assert [m.id for m in hits] == ["mem_fts_target"]
+
+
 async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_bitemporal_and_hybrid_search(repo, dim)
     await assert_zero_acl_and_cross_tenant_leakage(repo, dim)
     await assert_zero_cascade_erasure_residue(repo, dim)
+    await assert_profile_acl_isolation(repo, dim)
+    await assert_fts_partial_token_or_parity(repo, dim)

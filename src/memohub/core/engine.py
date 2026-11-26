@@ -68,8 +68,18 @@ class MemoHubEngine:
     async def retain(
         self, ctx: RequestContext, space_id: str, req: RetainRequest
     ) -> RetainResponse:
-        guarded = self.guard.inspect_and_redact(req.content)
+        if not await self.repo.can_write_space(ctx, space_id):
+            raise PermissionError(f"Write access denied for space {space_id!r}")
+        subject = req.subject_id or ctx.user_id
+        existing_space = await self.repo.get_space(ctx, space_id)
         space_kind, default_vis = _infer_space_defaults(space_id)
+        effective_kind = existing_space.kind if existing_space is not None else space_kind
+        if effective_kind == SpaceKind.PERSONAL and subject != ctx.user_id:
+            raise PermissionError("Personal space retain requires subject_id == caller user_id")
+        if req.visibility == Visibility.PRIVATE and subject != ctx.user_id:
+            raise PermissionError("PRIVATE visibility requires subject_id == caller user_id")
+
+        guarded = self.guard.inspect_and_redact(req.content)
         await self.repo.ensure_space(
             ctx,
             SpaceRecord(
@@ -81,7 +91,6 @@ class MemoHubEngine:
             ),
         )
 
-        subject = req.subject_id or ctx.user_id
         occurred_at = req.occurred_at or utc_now()
         if occurred_at.tzinfo is None:
             occurred_at = occurred_at.replace(tzinfo=UTC)
@@ -90,6 +99,9 @@ class MemoHubEngine:
 
         operation_id = f"op_{uuid.uuid4().hex[:12]}"
         content_hash = hashlib.md5(guarded.sanitized_text.encode("utf-8")).hexdigest()
+        source_metadata = dict(req.metadata)
+        source_metadata["actor_user_id"] = ctx.user_id
+        source_metadata["actor_roles"] = list(ctx.roles)
         source = MemorySource(
             id=f"src_{uuid.uuid4().hex[:12]}",
             tenant_id=ctx.tenant_id,
@@ -107,7 +119,7 @@ class MemoHubEngine:
             occurred_at=occurred_at,
             operation_id=operation_id,
             extract_status=ExtractStatus.PENDING,
-            metadata=dict(req.metadata),
+            metadata=source_metadata,
         )
         saved_source, created = await self.repo.save_source(ctx, source)
         if created:

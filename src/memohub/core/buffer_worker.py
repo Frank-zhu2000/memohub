@@ -23,6 +23,7 @@ from memohub.models import (
     MemorySource,
     MemoryStatus,
     RequestContext,
+    SpaceKind,
     UserProfile,
     Visibility,
     utc_now,
@@ -55,6 +56,47 @@ def _ensure_utc(dt: datetime) -> datetime:
 
 def _strictest_visibility(sources: list[MemorySource]) -> Visibility:
     return max((s.visibility for s in sources), key=lambda v: _VISIBILITY_STRICTNESS[v])
+
+
+def _actor_context_for_source(
+    source: MemorySource, fallback_ctx: RequestContext
+) -> RequestContext:
+    meta = source.metadata or {}
+    if "actor_user_id" not in meta and "actor_roles" not in meta:
+        return fallback_ctx
+    raw_user = meta.get("actor_user_id")
+    user_id = raw_user if isinstance(raw_user, str) and raw_user else fallback_ctx.user_id
+    raw_roles = meta.get("actor_roles")
+    roles = (
+        [str(r) for r in raw_roles]
+        if isinstance(raw_roles, list)
+        else list(fallback_ctx.roles)
+    )
+    agent_id = source.agent_id or fallback_ctx.agent_id
+    return RequestContext(
+        tenant_id=source.tenant_id or fallback_ctx.tenant_id,
+        user_id=user_id,
+        agent_id=agent_id,
+        roles=roles,
+    )
+
+
+def _partition_sources_by_actor(
+    sources: list[MemorySource], fallback_ctx: RequestContext
+) -> list[tuple[RequestContext, list[MemorySource]]]:
+    runs: list[tuple[tuple[str, str, tuple[str, ...]], RequestContext, list[MemorySource]]] = []
+    for src in sources:
+        actor_ctx = _actor_context_for_source(src, fallback_ctx)
+        actor_key = (
+            actor_ctx.user_id,
+            actor_ctx.agent_id,
+            tuple(sorted(actor_ctx.roles)),
+        )
+        if runs and runs[-1][0] == actor_key:
+            runs[-1][2].append(src)
+        else:
+            runs.append((actor_key, actor_ctx, [src]))
+    return [(actor_ctx, group) for _, actor_ctx, group in runs]
 
 
 def _build_uri(
@@ -134,6 +176,8 @@ class ExtractionBufferWorker:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._subject_erasure_epochs: dict[tuple[str, str], int] = {}
         self._space_erasure_epochs: dict[_BufferKey, int] = {}
+        self._erasing_barriers: dict[tuple[str, str], asyncio.Event] = {}
+        self._space_erasing_barriers: dict[_BufferKey, asyncio.Event] = {}
         self._stopped = False
 
     def _lock_for(self, key: _BufferKey) -> asyncio.Lock:
@@ -160,6 +204,31 @@ class ExtractionBufferWorker:
             self._subject_erasure_epochs.get((tenant_id, subject_id), 0),
             self._space_erasure_epochs.get((tenant_id, space_id, subject_id), 0),
         )
+
+    def _bump_erasure_epoch(
+        self, tenant_id: str, space_id: str | None, subject_id: str
+    ) -> None:
+        if space_id is None:
+            sub_key = (tenant_id, subject_id)
+            self._subject_erasure_epochs[sub_key] = (
+                self._subject_erasure_epochs.get(sub_key, 0) + 1
+            )
+        else:
+            spc_key = (tenant_id, space_id, subject_id)
+            self._space_erasure_epochs[spc_key] = (
+                self._space_erasure_epochs.get(spc_key, 0) + 1
+            )
+
+    async def _wait_for_erasure_barrier(
+        self, tenant_id: str, space_id: str, subject_id: str
+    ) -> None:
+        while True:
+            barrier = self._erasing_barriers.get((tenant_id, subject_id))
+            if barrier is None or barrier.is_set():
+                barrier = self._space_erasing_barriers.get((tenant_id, space_id, subject_id))
+            if barrier is None or barrier.is_set():
+                return
+            await barrier.wait()
 
     def _matching_keys(
         self, tenant_id: str, space_id: str | None, subject_id: str
@@ -278,6 +347,7 @@ class ExtractionBufferWorker:
         self, ctx: RequestContext, space_id: str, subject_id: str
     ) -> int:
         """Drain all pending L0 sources for one subject with per-key lock coordination."""
+        await self._wait_for_erasure_barrier(ctx.tenant_id, space_id, subject_id)
         key = (ctx.tenant_id, space_id, subject_id)
         self._contexts[key] = ctx
         lock = self._lock_for(key)
@@ -327,38 +397,42 @@ class ExtractionBufferWorker:
     ) -> dict[str, int]:
         """Invalidate in-flight flushes via epoch, acquire matching locks, and erase atomically."""
         async with self._erase_lock_for(tenant_id, subject_id):
+            self._bump_erasure_epoch(tenant_id, space_id, subject_id)
+            barrier = asyncio.Event()
             if space_id is None:
-                sub_key = (tenant_id, subject_id)
-                self._subject_erasure_epochs[sub_key] = (
-                    self._subject_erasure_epochs.get(sub_key, 0) + 1
-                )
+                self._erasing_barriers[(tenant_id, subject_id)] = barrier
             else:
-                spc_key = (tenant_id, space_id, subject_id)
-                self._space_erasure_epochs[spc_key] = (
-                    self._space_erasure_epochs.get(spc_key, 0) + 1
-                )
+                self._space_erasing_barriers[(tenant_id, space_id, subject_id)] = barrier
 
             for key in self._matching_keys(tenant_id, space_id, subject_id):
                 self._cancel_idle_timer(key)
                 self._pending_counts.pop(key, None)
                 self._queued_keys.discard(key)
 
-            async with AsyncExitStack() as stack:
-                acquired: set[_BufferKey] = set()
-                while True:
-                    target_keys = set(self._matching_keys(tenant_id, space_id, subject_id))
-                    if space_id is not None:
-                        target_keys.add((tenant_id, space_id, subject_id))
-                    missing = sorted(target_keys - acquired)
-                    if not missing:
-                        break
-                    for key in missing:
-                        await stack.enter_async_context(self._lock_for(key))
-                        acquired.add(key)
+            try:
+                async with AsyncExitStack() as stack:
+                    acquired: set[_BufferKey] = set()
+                    while True:
+                        target_keys = set(self._matching_keys(tenant_id, space_id, subject_id))
+                        if space_id is not None:
+                            target_keys.add((tenant_id, space_id, subject_id))
+                        missing = sorted(target_keys - acquired)
+                        if not missing:
+                            break
+                        for key in missing:
+                            await stack.enter_async_context(self._lock_for(key))
+                            acquired.add(key)
 
-                counts = await erase_fn()
-                self.clear_subject(tenant_id, space_id, subject_id)
-                return counts
+                    counts = await erase_fn()
+                    self._bump_erasure_epoch(tenant_id, space_id, subject_id)
+                    self.clear_subject(tenant_id, space_id, subject_id)
+                    return counts
+            finally:
+                if space_id is None:
+                    self._erasing_barriers.pop((tenant_id, subject_id), None)
+                else:
+                    self._space_erasing_barriers.pop((tenant_id, space_id, subject_id), None)
+                barrier.set()
 
     async def _process_claimed_batch(
         self,
@@ -372,22 +446,56 @@ class ExtractionBufferWorker:
             sources,
             key=lambda s: (_ensure_utc(s.occurred_at), _ensure_utc(s.created_at), s.id),
         )
-        untrusted_ids = [s.id for s in ordered if s.trust_level == "untrusted"]
-        trusted = [s for s in ordered if s.trust_level != "untrusted"]
+        actor_batches = _partition_sources_by_actor(ordered, ctx)
+        total_written = 0
+        for idx, (actor_ctx, sub_sources) in enumerate(actor_batches):
+            try:
+                written, aborted = await self._process_actor_subbatch(
+                    actor_ctx, space_id, subject_id, sub_sources, iteration_epoch
+                )
+            except Exception:
+                if self._current_epoch(ctx.tenant_id, space_id, subject_id) == iteration_epoch:
+                    remaining_ids = [
+                        s.id for _, later in actor_batches[idx + 1 :] for s in later
+                    ]
+                    if remaining_ids:
+                        await self.repo.mark_sources_status(
+                            remaining_ids, ExtractStatus.PENDING, tenant_id=ctx.tenant_id
+                        )
+                raise
+            total_written += written
+            if aborted:
+                return total_written, True
+        return total_written, False
+
+    async def _process_actor_subbatch(
+        self,
+        actor_ctx: RequestContext,
+        space_id: str,
+        subject_id: str,
+        sources: list[MemorySource],
+        iteration_epoch: tuple[int, int],
+    ) -> tuple[int, bool]:
+        untrusted_ids = [s.id for s in sources if s.trust_level == "untrusted"]
+        trusted = [s for s in sources if s.trust_level != "untrusted"]
         if not trusted:
-            if self._current_epoch(ctx.tenant_id, space_id, subject_id) != iteration_epoch:
+            if self._current_epoch(actor_ctx.tenant_id, space_id, subject_id) != iteration_epoch:
                 return 0, True
             if untrusted_ids:
                 await self.repo.mark_sources_status(
-                    untrusted_ids, ExtractStatus.DONE, tenant_id=ctx.tenant_id
+                    untrusted_ids, ExtractStatus.DONE, tenant_id=actor_ctx.tenant_id
                 )
             return 0, False
 
         trusted_ids = [s.id for s in trusted]
+        effective_visibility = _strictest_visibility(trusted)
+        item_user_id = (
+            actor_ctx.user_id if effective_visibility == Visibility.PRIVATE else subject_id
+        )
         try:
             # --- Phase 1: Read-only prep + external LLM/Embedding calls (no DB write mutations) ---
             existing_items = await self.repo.list_active_memories_for_subject(
-                ctx, space_id, subject_id, limit=50
+                actor_ctx, space_id, item_user_id, limit=50
             )
             index_to_item: dict[int, MemoryItem] = {
                 idx: item for idx, item in enumerate(existing_items, start=1)
@@ -444,7 +552,7 @@ class ExtractionBufferWorker:
             facts_to_insert: list[tuple[str, ExtractedFact]] = []
             for fact_hash, fact in deduped_facts:
                 existing_match = await self.repo.find_active_by_hash(
-                    ctx, space_id, subject_id, fact_hash
+                    actor_ctx, space_id, item_user_id, fact_hash
                 )
                 if (
                     existing_match is not None
@@ -458,18 +566,27 @@ class ExtractionBufferWorker:
             if facts_to_insert:
                 vectors = await self.router.embed([f.text.strip() for _, f in facts_to_insert])
 
+            space = await self.repo.get_space(actor_ctx, space_id)
+            if space is not None:
+                is_personal = space.kind == SpaceKind.PERSONAL
+            else:
+                is_personal = space_id == "personal" or space_id.startswith("personal:")
+            should_update_profile = bool(result.profile_static or result.profile_dynamic) and (
+                (is_personal and actor_ctx.user_id == subject_id)
+                or (not is_personal and effective_visibility == Visibility.TEAM)
+            )
             existing_profile = (
-                await self.repo.get_profile(ctx, space_id, subject_id)
-                if (result.profile_static or result.profile_dynamic)
+                await self.repo.get_profile(actor_ctx, space_id, subject_id)
+                if should_update_profile
                 else None
             )
 
             # --- Phase 2: Abort before any DB mutations if erasure occurred mid-flight ---
-            if self._current_epoch(ctx.tenant_id, space_id, subject_id) != iteration_epoch:
+            if self._current_epoch(actor_ctx.tenant_id, space_id, subject_id) != iteration_epoch:
                 logger.info(
                     "Aborting in-flight flush after concurrent erasure "
                     "(tenant=%s space=%s subject=%s)",
-                    ctx.tenant_id,
+                    actor_ctx.tenant_id,
                     space_id,
                     subject_id,
                 )
@@ -478,13 +595,13 @@ class ExtractionBufferWorker:
             # --- Phase 3: Commit DB write mutations ---
             if untrusted_ids:
                 await self.repo.mark_sources_status(
-                    untrusted_ids, ExtractStatus.DONE, tenant_id=ctx.tenant_id
+                    untrusted_ids, ExtractStatus.DONE, tenant_id=actor_ctx.tenant_id
                 )
 
             for idx, valid_to_dt in invalidation_times.items():
                 target = index_to_item[idx]
                 invalidated = await self.repo.invalidate_memory(
-                    ctx,
+                    actor_ctx,
                     target.id,
                     valid_to=valid_to_dt,
                     reason="superseded_by_new_fact",
@@ -494,32 +611,31 @@ class ExtractionBufferWorker:
                         "Failed to invalidate memory=%s (write ACL denied or not active) "
                         "for tenant=%s space=%s user=%s",
                         target.id,
-                        ctx.tenant_id,
+                        actor_ctx.tenant_id,
                         space_id,
-                        ctx.user_id,
+                        actor_ctx.user_id,
                     )
 
             written_count = 0
             for existing_match in facts_to_reinforce:
                 reinforced = await self.repo.reinforce_memory(
-                    ctx, existing_match.id, trusted_ids
+                    actor_ctx, existing_match.id, trusted_ids
                 )
                 if reinforced is None:
                     logger.warning(
                         "Failed to reinforce memory=%s (write ACL denied or not active) "
                         "for tenant=%s space=%s user=%s",
                         existing_match.id,
-                        ctx.tenant_id,
+                        actor_ctx.tenant_id,
                         space_id,
-                        ctx.user_id,
+                        actor_ctx.user_id,
                     )
                 else:
                     written_count += 1
 
             if facts_to_insert:
-                visibility = _strictest_visibility(trusted)
                 extractor_model = getattr(self.router, "model_name", self.cfg.llm_model)
-                agent_id = trusted[-1].agent_id or ctx.agent_id
+                agent_id = trusted[-1].agent_id or actor_ctx.agent_id
                 now = utc_now()
                 for (fact_hash, fact), vec in zip(facts_to_insert, vectors, strict=True):
                     cleaned_text = fact.text.strip()
@@ -531,12 +647,14 @@ class ExtractionBufferWorker:
                     )
                     item = MemoryItem(
                         id=memory_id,
-                        tenant_id=ctx.tenant_id,
+                        tenant_id=actor_ctx.tenant_id,
                         space_id=space_id,
-                        user_id=subject_id,
+                        user_id=item_user_id,
                         agent_id=agent_id,
-                        visibility=visibility,
-                        uri_path=_build_uri(space_id, subject_id, fact, memory_id, trusted),
+                        visibility=effective_visibility,
+                        uri_path=_build_uri(
+                            space_id, item_user_id, fact, memory_id, trusted
+                        ),
                         layer=MemoryLayer.L1_FACT,
                         fact_type=fact.fact_type,
                         text=cleaned_text,
@@ -553,12 +671,12 @@ class ExtractionBufferWorker:
                         prompt_version=self.cfg.prompt_version,
                         version=1,
                     )
-                    await self.repo.upsert_memory(ctx, item, vec)
+                    await self.repo.upsert_memory(actor_ctx, item, vec)
                     written_count += 1
 
-            if result.profile_static or result.profile_dynamic:
+            if should_update_profile:
                 profile = existing_profile or UserProfile(
-                    tenant_id=ctx.tenant_id,
+                    tenant_id=actor_ctx.tenant_id,
                     space_id=space_id,
                     subject_id=subject_id,
                 )
@@ -570,21 +688,32 @@ class ExtractionBufferWorker:
                 )
                 profile.updated_at = utc_now()
                 profile.rendered_md = _render_profile_md(profile)
-                saved_profile = await self.repo.save_profile(ctx, profile)
-                if self.cfg.mode == "personal":
-                    self.projector.sync_personal_profile_md(saved_profile)
+                try:
+                    saved_profile = await self.repo.save_profile(actor_ctx, profile)
+                except PermissionError:
+                    logger.warning(
+                        "Failed to save profile for subject=%s (write ACL denied) "
+                        "for tenant=%s space=%s user=%s",
+                        subject_id,
+                        actor_ctx.tenant_id,
+                        space_id,
+                        actor_ctx.user_id,
+                    )
+                else:
+                    if self.cfg.mode == "personal" and is_personal:
+                        self.projector.sync_personal_profile_md(saved_profile)
 
             await self.repo.mark_sources_status(
-                trusted_ids, ExtractStatus.DONE, tenant_id=ctx.tenant_id
+                trusted_ids, ExtractStatus.DONE, tenant_id=actor_ctx.tenant_id
             )
             return written_count, False
         except Exception:
-            if self._current_epoch(ctx.tenant_id, space_id, subject_id) == iteration_epoch:
+            if self._current_epoch(actor_ctx.tenant_id, space_id, subject_id) == iteration_epoch:
                 if untrusted_ids:
                     await self.repo.mark_sources_status(
-                        untrusted_ids, ExtractStatus.DONE, tenant_id=ctx.tenant_id
+                        untrusted_ids, ExtractStatus.DONE, tenant_id=actor_ctx.tenant_id
                     )
                 await self.repo.mark_sources_status(
-                    trusted_ids, ExtractStatus.FAILED, tenant_id=ctx.tenant_id
+                    trusted_ids, ExtractStatus.FAILED, tenant_id=actor_ctx.tenant_id
                 )
             raise

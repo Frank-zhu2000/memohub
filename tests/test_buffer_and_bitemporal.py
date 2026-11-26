@@ -24,10 +24,15 @@ from memohub.models import (
     ExtractionResult,
     ExtractStatus,
     FactType,
+    MemoryItem,
+    MemorySource,
     MemoryStatus,
     RecallRequest,
     RequestContext,
     RetainRequest,
+    SpaceKind,
+    SpaceRecord,
+    UserProfile,
     Visibility,
 )
 from memohub.storage.sqlite_repo import SqliteRepository
@@ -368,7 +373,7 @@ async def test_buffer_dedup_visibility_uri_idle_timer_flush_all_and_failure(tmp_
                 space_id="team:alpha",
                 resource_uri_prefix="mem://team/alpha/",
                 principal_id="bob",
-                permission=AclPermission.READ,
+                permission=AclPermission.WRITE,
             ),
         )
         await engine.retain(
@@ -696,6 +701,28 @@ async def test_readonly_grantee_reinforce_and_invalidate_not_silently_swallowed(
         )
         assert await engine.flush_buffer(alice, "team:alpha", shared_subject) == 2
 
+        # Bob has WRITE when retaining, then is downgraded to READ before flush_buffer ->
+        # reinforce_memory returns None and BufferWorker logs warning instead of swallowing.
+        await repo.grant_acl(
+            alice,
+            AclEntry(
+                id="acl_bob_readonly",
+                tenant_id="t1",
+                space_id="team:alpha",
+                resource_uri_prefix="mem://team/alpha/",
+                principal_id="bob",
+                permission=AclPermission.WRITE,
+            ),
+        )
+        await engine.retain(
+            bob,
+            "team:alpha",
+            RetainRequest(
+                content="偏好：使用 uv",
+                subject_id=shared_subject,
+                visibility=Visibility.TEAM,
+            ),
+        )
         await repo.grant_acl(
             alice,
             AclEntry(
@@ -708,17 +735,7 @@ async def test_readonly_grantee_reinforce_and_invalidate_not_silently_swallowed(
             ),
         )
 
-        # Bob (READ-only) retains duplicate TEAM fact -> reinforce_memory returns None
         with caplog.at_level(logging.WARNING, logger="memohub.core.buffer_worker"):
-            await engine.retain(
-                bob,
-                "team:alpha",
-                RetainRequest(
-                    content="偏好：使用 uv",
-                    subject_id=shared_subject,
-                    visibility=Visibility.TEAM,
-                ),
-            )
             flushed_dup = await engine.flush_buffer(bob, "team:alpha", shared_subject)
 
         assert flushed_dup == 0
@@ -730,18 +747,41 @@ async def test_readonly_grantee_reinforce_and_invalidate_not_silently_swallowed(
         assert pref_item.proof_count == 1
         assert pref_item.version == 1
 
-        # Bob (READ-only) retains superseding address -> invalidate_memory returns False
+        # Bob has WRITE at retain time, downgraded to READ before flush_buffer ->
+        # invalidate_memory returns False and BufferWorker logs warning.
         caplog.clear()
+        await repo.grant_acl(
+            alice,
+            AclEntry(
+                id="acl_bob_readonly",
+                tenant_id="t1",
+                space_id="team:alpha",
+                resource_uri_prefix="mem://team/alpha/",
+                principal_id="bob",
+                permission=AclPermission.WRITE,
+            ),
+        )
+        await engine.retain(
+            bob,
+            "team:alpha",
+            RetainRequest(
+                content="地址：上海市浦东新区",
+                subject_id=shared_subject,
+                visibility=Visibility.TEAM,
+            ),
+        )
+        await repo.grant_acl(
+            alice,
+            AclEntry(
+                id="acl_bob_readonly",
+                tenant_id="t1",
+                space_id="team:alpha",
+                resource_uri_prefix="mem://team/alpha/",
+                principal_id="bob",
+                permission=AclPermission.READ,
+            ),
+        )
         with caplog.at_level(logging.WARNING, logger="memohub.core.buffer_worker"):
-            await engine.retain(
-                bob,
-                "team:alpha",
-                RetainRequest(
-                    content="地址：上海市浦东新区",
-                    subject_id=shared_subject,
-                    visibility=Visibility.TEAM,
-                ),
-            )
             flushed_sup = await engine.flush_buffer(bob, "team:alpha", shared_subject)
 
         assert flushed_sup == 1
@@ -831,5 +871,473 @@ async def test_buffer_worker_passes_tenant_id_to_mark_sources_status(tmp_path: P
         assert calls[-1][1] == ExtractStatus.FAILED
         assert calls[-1][2] == "tenant_worker"
     finally:
+        await engine.stop()
+        await repo.close()
+
+
+def test_personal_profile_acl_isolation_across_get_save_recall_and_api(tmp_path: Path) -> None:
+    cfg = Settings(_env_file=None, embedding_dim=16, buffer_turns=5)
+    repo = SqliteRepository(str(tmp_path / "prof_acl.db"), embedding_dim=16)
+    router = FakeModelRouter(dim=16, extractor=_smart_conflict_extractor)
+    projector = UriProjector(str(tmp_path / "md"), enable_local_md=False)
+    test_engine = MemoHubEngine(cfg, repo, WriteGuard(), router, projector)
+
+    asyncio.run(repo.init_schema())
+    app.dependency_overrides[get_engine] = lambda: test_engine
+    try:
+        with TestClient(app) as client:
+            client.portal.call(test_engine.start)
+            alice_headers = {"X-Tenant-Id": "tenant_a", "X-User-Id": "alice"}
+            bob_headers = {"X-Tenant-Id": "tenant_a", "X-User-Id": "bob"}
+            alice_ctx = RequestContext(
+                tenant_id="tenant_a", user_id="alice", agent_id="default", roles=["member"]
+            )
+            bob_ctx = RequestContext(
+                tenant_id="tenant_a", user_id="bob", agent_id="default", roles=["member"]
+            )
+            admin_ctx = RequestContext(
+                tenant_id="tenant_a", user_id="boss", agent_id="default", roles=["admin"]
+            )
+
+            retain_resp = client.post(
+                "/v1/spaces/personal:alice/retain",
+                headers=alice_headers,
+                json={"content": "地址：北京市海淀区中关村机密号\n偏好：使用深色主题"},
+            )
+            assert retain_resp.status_code == 202
+            assert client.portal.call(
+                test_engine.flush_buffer, alice_ctx, "personal:alice", "alice"
+            ) == 2
+
+            # Alice sees her full profile
+            alice_prof = client.get(
+                "/v1/spaces/personal:alice/profile/alice", headers=alice_headers
+            )
+            assert alice_prof.status_code == 200
+            assert any("中关村" in s for s in alice_prof.json()["static_facts"])
+            assert any("深色主题" in d for d in alice_prof.json()["dynamic_context"])
+
+            # Bob in same tenant CANNOT read Alice's personal profile via GET /profile
+            bob_prof = client.get(
+                "/v1/spaces/personal:alice/profile/alice", headers=bob_headers
+            )
+            assert bob_prof.status_code == 200
+            assert bob_prof.json()["static_facts"] == []
+            assert bob_prof.json()["dynamic_context"] == []
+            assert bob_prof.json()["rendered_md"] == ""
+
+            # Bob CANNOT dump Alice's personal profile via POST /recall(subject_id="alice")
+            bob_recall = client.post(
+                "/v1/spaces/personal:alice/recall",
+                headers=bob_headers,
+                json={"query": "地址", "subject_id": "alice", "include_profile": True},
+            )
+            assert bob_recall.status_code == 200
+            assert bob_recall.json()["profile"]["static_facts"] == []
+            assert bob_recall.json()["profile"]["dynamic_context"] == []
+            assert bob_recall.json()["items"] == []
+
+            # Bob CANNOT dump Alice's profile/items via Mem0 compat search
+            bob_mem0 = client.post(
+                "/compat/mem0/v1/memories/search",
+                headers=bob_headers,
+                json={"query": "地址", "user_id": "alice"},
+            )
+            assert bob_mem0.status_code == 200
+            assert bob_mem0.json()["results"] == []
+
+            # Even tenant admin CANNOT read or overwrite Alice's personal profile
+            assert client.portal.call(
+                repo.get_profile, admin_ctx, "personal:alice", "alice"
+            ) is None
+            admin_recall = client.portal.call(
+                test_engine.recall,
+                admin_ctx,
+                "personal:alice",
+                RecallRequest(query="地址", subject_id="alice", include_profile=True),
+            )
+            assert admin_recall.profile is not None
+            assert admin_recall.profile.static_facts == []
+            assert admin_recall.profile.dynamic_context == []
+            assert admin_recall.items == []
+
+            for bad_ctx in (bob_ctx, admin_ctx):
+                with pytest.raises(PermissionError):
+                    client.portal.call(
+                        repo.save_profile,
+                        bad_ctx,
+                        UserProfile(
+                            tenant_id="tenant_a",
+                            space_id="personal:alice",
+                            subject_id="alice",
+                            static_facts=["hijacked"],
+                        ),
+                    )
+            client.portal.call(test_engine.stop)
+    finally:
+        app.dependency_overrides.clear()
+        asyncio.run(repo.close())
+
+
+async def test_shared_space_private_agent_restricted_never_pollutes_shared_profile(
+    tmp_path: Path,
+) -> None:
+    cfg = Settings(_env_file=None, embedding_dim=16, buffer_turns=5)
+    repo = SqliteRepository(str(tmp_path / "shared_prof_vis.db"), embedding_dim=16)
+    await repo.init_schema()
+    router = FakeModelRouter(dim=16, extractor=_smart_conflict_extractor)
+    projector = UriProjector(str(tmp_path / "md"), enable_local_md=False)
+    engine = MemoHubEngine(cfg, repo, WriteGuard(), router, projector)
+    alice = RequestContext(tenant_id="t1", user_id="alice", agent_id="claude", roles=["member"])
+    bob = RequestContext(tenant_id="t1", user_id="bob", agent_id="claude", roles=["member"])
+
+    try:
+        await repo.ensure_space(
+            alice,
+            SpaceRecord(id="team:alpha", tenant_id="t1", kind=SpaceKind.TEAM, owner_id="alice"),
+        )
+        await repo.grant_acl(
+            alice,
+            AclEntry(
+                id="acl_bob_read",
+                tenant_id="t1",
+                space_id="team:alpha",
+                resource_uri_prefix="mem://team/alpha/",
+                principal_id="bob",
+                permission=AclPermission.READ,
+            ),
+        )
+
+        # Retain PRIVATE, AGENT, and RESTRICTED turns for alice in shared space team:alpha
+        for vis, tag in (
+            (Visibility.PRIVATE, "私有秘密地址"),
+            (Visibility.AGENT, "Agent内部偏好"),
+            (Visibility.RESTRICTED, "受限事故偏好"),
+        ):
+            content = f"地址：{tag}" if vis == Visibility.PRIVATE else f"偏好：{tag}"
+            await engine.retain(
+                alice, "team:alpha", RetainRequest(content=content, visibility=vis)
+            )
+            await engine.flush_buffer(alice, "team:alpha", "alice")
+
+        # Bob (and even Alice in team:alpha profile) must see ZERO non-TEAM profile data
+        assert await repo.get_profile(bob, "team:alpha", "alice") is None
+        assert await repo.get_profile(alice, "team:alpha", "alice") is None
+
+        # Only TEAM-visible batch updates the shared-space profile
+        await engine.retain(
+            alice,
+            "team:alpha",
+            RetainRequest(content="偏好：团队统一用 ruff", visibility=Visibility.TEAM),
+        )
+        await engine.flush_buffer(alice, "team:alpha", "alice")
+        bob_prof = await repo.get_profile(bob, "team:alpha", "alice")
+        assert bob_prof is not None
+        assert bob_prof.static_facts == []
+        assert bob_prof.dynamic_context == ["近期偏好：团队统一用 ruff"]
+    finally:
+        await engine.stop()
+        await repo.close()
+
+
+def test_retain_enforces_space_write_acl_and_private_subject_match(tmp_path: Path) -> None:
+    cfg = Settings(_env_file=None, embedding_dim=16, buffer_turns=5)
+    repo = SqliteRepository(str(tmp_path / "retain_acl.db"), embedding_dim=16)
+    router = FakeModelRouter(dim=16, extractor=_smart_conflict_extractor)
+    projector = UriProjector(str(tmp_path / "md"), enable_local_md=False)
+    test_engine = MemoHubEngine(cfg, repo, WriteGuard(), router, projector)
+
+    asyncio.run(repo.init_schema())
+    app.dependency_overrides[get_engine] = lambda: test_engine
+    try:
+        with TestClient(app) as client:
+            client.portal.call(test_engine.start)
+            alice = RequestContext(
+                tenant_id="t1", user_id="alice", agent_id="claude", roles=["member"]
+            )
+            admin_ctx = RequestContext(
+                tenant_id="t1", user_id="boss", agent_id="claude", roles=["admin"]
+            )
+
+            # 1. Bob cannot pre-create or write into uncreated or existing personal:alice (HTTP 403)
+            resp_bob_uncreated = client.post(
+                "/v1/spaces/personal:alice/retain",
+                headers={"X-Tenant-Id": "t1", "X-User-Id": "bob"},
+                json={"content": "偏好：越权预占空间"},
+            )
+            assert resp_bob_uncreated.status_code == 403
+            assert client.portal.call(repo.get_space, alice, "personal:alice") is None
+
+            # Admin cannot retain into personal:alice either
+            with pytest.raises(PermissionError):
+                client.portal.call(
+                    test_engine.retain,
+                    admin_ctx,
+                    "personal:alice",
+                    RetainRequest(content="偏好：管理员越权写入个人空间"),
+                )
+
+            # Alice retains validly into personal:alice
+            resp_alice_ok = client.post(
+                "/v1/spaces/personal:alice/retain",
+                headers={"X-Tenant-Id": "t1", "X-User-Id": "alice"},
+                json={"content": "偏好：Alice 个人正常写入"},
+            )
+            assert resp_alice_ok.status_code == 202
+
+            # Alice cannot retain into personal:alice with another subject_id
+            with pytest.raises(PermissionError):
+                client.portal.call(
+                    test_engine.retain,
+                    alice,
+                    "personal:alice",
+                    RetainRequest(content="偏好：伪造他人 subject", subject_id="bob"),
+                )
+
+            # 2. Shared team space: READ-only Bob gets HTTP 403 on retain;
+            #    Alice cannot write PRIVATE visibility under subject_id="bob"
+            client.portal.call(
+                repo.ensure_space,
+                alice,
+                SpaceRecord(id="team:eng", tenant_id="t1", kind=SpaceKind.TEAM, owner_id="alice"),
+            )
+            client.portal.call(
+                repo.grant_acl,
+                alice,
+                AclEntry(
+                    id="acl_bob_read_only",
+                    tenant_id="t1",
+                    space_id="team:eng",
+                    resource_uri_prefix="mem://team/eng/",
+                    principal_id="bob",
+                    permission=AclPermission.READ,
+                ),
+            )
+            resp_bob_ro = client.post(
+                "/v1/spaces/team:eng/retain",
+                headers={"X-Tenant-Id": "t1", "X-User-Id": "bob"},
+                json={"content": "偏好：只读成员尝试写入", "visibility": "team"},
+            )
+            assert resp_bob_ro.status_code == 403
+
+            with pytest.raises(PermissionError):
+                client.portal.call(
+                    test_engine.retain,
+                    alice,
+                    "team:eng",
+                    RetainRequest(
+                        content="偏好：跨主体写私有记忆",
+                        subject_id="bob",
+                        visibility=Visibility.PRIVATE,
+                    ),
+                )
+            # Even with READ-only Bob, pending queue in team:eng remains empty
+            assert client.portal.call(
+                repo.claim_pending_sources, "t1", "team:eng", "bob"
+            ) == []
+            client.portal.call(test_engine.stop)
+    finally:
+        app.dependency_overrides.clear()
+        asyncio.run(repo.close())
+
+
+async def test_mixed_actor_batch_preserves_originating_actor_context_and_private_owner(
+    tmp_path: Path,
+) -> None:
+    cfg = Settings(_env_file=None, embedding_dim=16, buffer_turns=5)
+    repo = SqliteRepository(str(tmp_path / "mixed_actor.db"), embedding_dim=16)
+    await repo.init_schema()
+    router = FakeModelRouter(dim=16, extractor=_smart_conflict_extractor)
+    projector = UriProjector(str(tmp_path / "md"), enable_local_md=False)
+    engine = MemoHubEngine(cfg, repo, WriteGuard(), router, projector)
+
+    admin_b = RequestContext(tenant_id="t1", user_id="boss", agent_id="claude", roles=["admin"])
+    member_a = RequestContext(
+        tenant_id="t1", user_id="member_a", agent_id="claude", roles=["member"]
+    )
+    shared_subject = "shared_bot"
+
+    try:
+        await repo.ensure_space(
+            admin_b,
+            SpaceRecord(id="team:eng", tenant_id="t1", kind=SpaceKind.TEAM, owner_id="boss"),
+        )
+        # Admin creates a RESTRICTED memory item under shared_bot
+        secret_item = MemoryItem(
+            id="mem_secret_addr",
+            tenant_id="t1",
+            space_id="team:eng",
+            user_id=shared_subject,
+            agent_id="claude",
+            visibility=Visibility.RESTRICTED,
+            uri_path="mem://team/eng/secret/addr.md",
+            fact_type=FactType.PREFERENCE,
+            text="用户收货地址：北京市机密地址",
+            summary_l0="机密地址",
+            content_hash="h_sec_addr",
+        )
+        await repo.upsert_memory(admin_b, secret_item, [1.0] + [0.0] * 15)
+
+        # Grant member_a READ on secret/ (can see it) and WRITE on public/ (can retain in space),
+        # but member_a does NOT have WRITE on secret/addr.md!
+        await repo.grant_acl(
+            admin_b,
+            AclEntry(
+                id="acl_ma_sec_read",
+                tenant_id="t1",
+                space_id="team:eng",
+                resource_uri_prefix="mem://team/eng/secret/",
+                principal_id="member_a",
+                permission=AclPermission.READ,
+            ),
+        )
+        await repo.grant_acl(
+            admin_b,
+            AclEntry(
+                id="acl_ma_pub_write",
+                tenant_id="t1",
+                space_id="team:eng",
+                resource_uri_prefix="mem://team/eng/public/",
+                principal_id="member_a",
+                permission=AclPermission.WRITE,
+            ),
+        )
+
+        # member_a retains a turn first, then admin_b retains a turn into the SAME shared_subject
+        # and triggers flush_buffer under admin_b's context!
+        t1 = datetime(2026, 5, 1, 10, 0, tzinfo=UTC)
+        t2 = datetime(2026, 5, 1, 10, 1, tzinfo=UTC)
+        await engine.retain(
+            member_a,
+            "team:eng",
+            RetainRequest(
+                content="地址：上海市恶意覆盖地址",
+                subject_id=shared_subject,
+                visibility=Visibility.TEAM,
+                occurred_at=t1,
+            ),
+        )
+        await engine.retain(
+            admin_b,
+            "team:eng",
+            RetainRequest(
+                content="偏好：管理员记录",
+                subject_id=shared_subject,
+                visibility=Visibility.TEAM,
+                occurred_at=t2,
+            ),
+        )
+        # Admin triggers flush on shared_subject -> member_a's turn MUST NOT inherit admin role!
+        await engine.flush_buffer(admin_b, "team:eng", shared_subject)
+
+        active = await repo.list_active_memories_for_subject(admin_b, "team:eng", shared_subject)
+        active_by_id = {m.id: m for m in active}
+        assert "mem_secret_addr" in active_by_id
+        assert active_by_id["mem_secret_addr"].status == MemoryStatus.ACTIVE
+        assert active_by_id["mem_secret_addr"].valid_to is None
+
+        # Backwards-compat + PRIVATE MemoryItem.user_id check when save_source records actor
+        priv_src = MemorySource(
+            id="src_priv_actor",
+            tenant_id="t1",
+            space_id="team:eng",
+            subject_id=shared_subject,
+            agent_id="agent_ma",
+            content="偏好：私有个人习惯",
+            content_hash="h_priv_ma",
+            visibility=Visibility.PRIVATE,
+            operation_id="op_priv_ma",
+            metadata={"actor_user_id": "member_a", "actor_roles": ["member"]},
+        )
+        await repo.save_source(member_a, priv_src)
+        await engine.flush_buffer(admin_b, "team:eng", shared_subject)
+
+        member_a_priv = await repo.list_active_memories_for_subject(
+            member_a.model_copy(update={"agent_id": "agent_ma"}), "team:eng", "member_a"
+        )
+        assert any(
+            m.visibility == Visibility.PRIVATE
+            and m.user_id == "member_a"
+            and "私有个人习惯" in m.text
+            for m in member_a_priv
+        )
+    finally:
+        await engine.stop()
+        await repo.close()
+
+
+async def test_cross_space_erasure_barrier_prevents_new_space_resurrection(
+    tmp_path: Path,
+) -> None:
+    cfg = Settings(_env_file=None, embedding_dim=16, buffer_turns=5)
+    repo = SqliteRepository(str(tmp_path / "erase_barrier.db"), embedding_dim=16)
+    await repo.init_schema()
+    router = FakeModelRouter(dim=16, extractor=_smart_conflict_extractor)
+    projector = UriProjector(str(tmp_path / "md"), enable_local_md=False)
+    engine = MemoHubEngine(cfg, repo, WriteGuard(), router, projector)
+    ctx = RequestContext(tenant_id="t_barrier", user_id="alice", agent_id="claude", roles=["owner"])
+
+    entered_erase_fn = asyncio.Event()
+    release_erase_fn = asyncio.Event()
+
+    async def paused_erase_fn() -> dict[str, int]:
+        entered_erase_fn.set()
+        await release_erase_fn.wait()
+        return await repo.cascade_erase_subject(ctx, None, "alice")
+
+    try:
+        await engine.start()
+        # Seed an initial existing space
+        await engine.retain(
+            ctx,
+            "personal:alice",
+            RetainRequest(content="偏好：初始个人事实"),
+        )
+        assert await engine.flush_buffer(ctx, "personal:alice", "alice") == 1
+        router.extract_calls.clear()
+
+        # Start cross-space (space_id=None) erasure and pause inside erase_fn()
+        erase_task = asyncio.create_task(
+            engine.worker.erase_subject_guarded("t_barrier", None, "alice", paused_erase_fn)
+        )
+        await entered_erase_fn.wait()
+
+        # Concurrent retain + flush_subject on a BRAND-NEW unseen space_id while erase_fn paused
+        await engine.retain(
+            ctx,
+            "team:brand_new",
+            RetainRequest(content="偏好：新空间竞态复活测试"),
+        )
+        flush_task = asyncio.create_task(engine.flush_buffer(ctx, "team:brand_new", "alice"))
+        await asyncio.sleep(0.02)
+
+        # Barrier MUST hold flush_task from extracting mid-erasure
+        assert not flush_task.done()
+        assert router.extract_calls == []
+
+        release_erase_fn.set()
+        counts = await erase_task
+        flushed = await flush_task
+        assert counts["sources"] == 2
+        assert flushed == 0
+        assert router.extract_calls == []
+
+        assert repo._conn is not None
+        for table in (
+            "memory_items",
+            "memory_sources",
+            "user_profiles",
+            "memory_provenance",
+            "memory_revisions",
+            "memory_vec",
+            "memory_fts",
+        ):
+            cnt = repo._conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE tenant_id = ?",
+                ("t_barrier",),
+            ).fetchone()[0]
+            assert cnt == 0, f"Unexpected residue in {table}: {cnt}"
+    finally:
+        release_erase_fn.set()
         await engine.stop()
         await repo.close()

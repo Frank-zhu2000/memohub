@@ -1,0 +1,439 @@
+"""Tests for PostgresRepository: migration DDL, FORCE RLS, Compose, unit & live contract."""
+
+from __future__ import annotations
+
+import inspect
+import os
+import re
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import psycopg
+import pytest
+from pgvector import Vector
+
+from memohub.exceptions import EmbeddingDimensionError
+from memohub.models import (
+    AclEntry,
+    AclPermission,
+    ExtractStatus,
+    FactType,
+    MemoryItem,
+    MemorySource,
+    RequestContext,
+    SpaceKind,
+    SpaceRecord,
+    UserProfile,
+    Visibility,
+)
+from memohub.storage.base import StorageRepository
+from memohub.storage.postgres_repo import PostgresRepository, render_postgres_migration_sql
+from tests.storage_contract import run_storage_contract_suite
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_COMPOSE_PATH = _REPO_ROOT / "docker-compose.yml"
+
+_TENANT_TABLES = (
+    "spaces",
+    "memory_sources",
+    "memory_items",
+    "user_profiles",
+    "memory_provenance",
+    "memory_revisions",
+    "memory_acl",
+)
+
+
+class _FakeCursor:
+    def __init__(self, pool: _FakePool) -> None:
+        self._pool = pool
+
+    async def execute(self, sql: str, params: Any = None) -> _FakeCursor:
+        self._pool.executed.append((sql, params))
+        if self._pool.on_execute is not None:
+            self._pool.on_execute(sql, params)
+        return self
+
+    async def fetchone(self) -> dict[str, Any] | None:
+        if self._pool.fetchone_queue:
+            return self._pool.fetchone_queue.pop(0)
+        return None
+
+    async def fetchall(self) -> list[dict[str, Any]]:
+        if self._pool.fetchall_queue:
+            return self._pool.fetchall_queue.pop(0)
+        return []
+
+    @property
+    def rowcount(self) -> int:
+        return self._pool.next_rowcount
+
+
+class _FakeConn:
+    def __init__(self, pool: _FakePool) -> None:
+        self._pool = pool
+
+    @asynccontextmanager
+    async def transaction(self):
+        self._pool.tx_events.append("begin")
+        try:
+            yield self
+            self._pool.tx_events.append("commit")
+        except Exception:
+            self._pool.tx_events.append("rollback")
+            raise
+
+    @asynccontextmanager
+    async def cursor(self, **_kwargs: Any):
+        yield _FakeCursor(self._pool)
+
+
+class _FakePool:
+    def __init__(self) -> None:
+        self.executed: list[tuple[str, Any]] = []
+        self.tx_events: list[str] = []
+        self.fetchone_queue: list[dict[str, Any] | None] = []
+        self.fetchall_queue: list[list[dict[str, Any]]] = []
+        self.next_rowcount: int = 1
+        self.on_execute: Any = None
+
+    @asynccontextmanager
+    async def connection(self):
+        yield _FakeConn(self)
+
+
+def _fake_item_row(item: MemoryItem) -> dict[str, Any]:
+    return {
+        "id": item.id,
+        "tenant_id": item.tenant_id,
+        "space_id": item.space_id,
+        "user_id": item.user_id,
+        "agent_id": item.agent_id,
+        "visibility": item.visibility.value,
+        "uri_path": item.uri_path,
+        "layer": item.layer.value,
+        "fact_type": item.fact_type.value,
+        "text": item.text,
+        "summary_l0": item.summary_l0,
+        "content_hash": item.content_hash,
+        "fts_tokens": item.fts_tokens or "深色 主题",
+        "attrs_json": item.attrs,
+        "valid_from": item.valid_from,
+        "valid_to": item.valid_to,
+        "recorded_at": item.recorded_at,
+        "expired_at": item.expired_at,
+        "mentioned_at": item.mentioned_at,
+        "confidence": item.confidence,
+        "proof_count": item.proof_count,
+        "status": item.status.value,
+        "extractor_model": item.extractor_model,
+        "prompt_version": item.prompt_version,
+        "version": item.version,
+    }
+
+
+def _fake_source_row(src: MemorySource) -> dict[str, Any]:
+    return {
+        "id": src.id,
+        "tenant_id": src.tenant_id,
+        "space_id": src.space_id,
+        "subject_id": src.subject_id,
+        "agent_id": src.agent_id,
+        "kind": src.kind,
+        "external_ref": src.external_ref,
+        "content": src.content,
+        "content_hash": src.content_hash,
+        "pii_redacted": src.pii_redacted,
+        "matched_guard_rules_json": src.matched_guard_rules,
+        "trust_level": src.trust_level,
+        "visibility": src.visibility.value,
+        "uri_hint": src.uri_hint,
+        "occurred_at": src.occurred_at,
+        "operation_id": src.operation_id,
+        "extract_status": src.extract_status.value,
+        "metadata_json": src.metadata,
+        "created_at": src.created_at,
+        "deleted_at": src.deleted_at,
+    }
+
+
+def test_postgres_migration_sql_has_parity_tables_rls_and_indexes() -> None:
+    ddl = render_postgres_migration_sql(1024)
+
+    assert "CREATE EXTENSION IF NOT EXISTS vector" in ddl
+    assert "vector(1024)" in ddl
+    assert "USING hnsw" in ddl
+    assert "vector_cosine_ops" in ddl
+    assert "to_tsvector('simple', fts_tokens)" in ddl
+    assert "USING gin" in ddl
+    assert "PRIMARY KEY (tenant_id, id)" in ddl
+    assert "uq_sources_dedup" in ddl
+    assert "WHERE deleted_at IS NULL" in ddl
+
+    for table in _TENANT_TABLES:
+        assert re.search(rf"CREATE TABLE IF NOT EXISTS {table}\b", ddl), table
+        assert f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY" in ddl
+        assert f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY" in ddl
+        assert f"CREATE POLICY {table}_tenant_isolation ON {table}" in ddl
+        assert ddl.count("current_setting('app.tenant_id', true)") >= len(_TENANT_TABLES)
+
+    with pytest.raises(ValueError):
+        render_postgres_migration_sql(0)
+    with pytest.raises(ValueError):
+        render_postgres_migration_sql(-4)
+    with pytest.raises(ValueError):
+        render_postgres_migration_sql(True)
+
+
+def test_docker_compose_uses_named_volume_and_no_host_bind_mount() -> None:
+    content = _COMPOSE_PATH.read_text(encoding="utf-8")
+    assert "pgvector/pgvector:pg16" in content
+    assert "memohub_pgdata:/var/lib/postgresql/data" in content
+    assert "${MEMOHUB_PG_PORT:-5432}:5432" in content
+    assert "pg_isready" in content
+    assert re.search(r"(?m)^volumes:\s*\n\s+memohub_pgdata:", content)
+    assert "./data:" not in content
+    assert not re.search(r"(?m)^\s*-\s*['\"]?(?:\.{1,2}[/\\]|[/\\]|[A-Za-z]:[/\\])", content)
+
+
+async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -> None:
+    # All 19 abstract methods of StorageRepository must be concrete on PostgresRepository
+    abstract_methods = {
+        name
+        for name, val in inspect.getmembers(StorageRepository)
+        if getattr(val, "__isabstractmethod__", False)
+    }
+    assert len(abstract_methods) == 19
+    for method_name in abstract_methods:
+        impl = getattr(PostgresRepository, method_name)
+        assert impl is not getattr(StorageRepository, method_name)
+
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    ctx = RequestContext(
+        tenant_id="tenant_rls", user_id="alice", agent_id="claude", roles=["owner"]
+    )
+
+    # (a) get_profile sets app.tenant_id FIRST inside the transaction
+    pool.fetchone_queue.append(
+        {
+            "id": "prof_1",
+            "tenant_id": "tenant_rls",
+            "space_id": "personal:alice",
+            "subject_id": "alice",
+            "static_facts_json": ["喜欢深色主题"],
+            "dynamic_context_json": ["实现 PostgresRepository"],
+            "rendered_md": "# Profile",
+            "updated_at": datetime(2026, 11, 26, 12, 0, tzinfo=UTC),
+        }
+    )
+    prof = await repo.get_profile(ctx, "personal:alice", "alice")
+    assert isinstance(prof, UserProfile)
+    assert prof.static_facts == ["喜欢深色主题"]
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_rls",))
+    assert "FROM user_profiles" in pool.executed[1][0]
+    assert pool.tx_events == ["begin", "commit"]
+
+    # (b) hybrid_search and upsert_memory raise EmbeddingDimensionError on wrong dim
+    with pytest.raises(EmbeddingDimensionError):
+        await repo.hybrid_search(ctx, "personal:alice", "深色主题", [0.1, 0.2], top_k=5)
+
+    bad_item = MemoryItem(
+        id="mem_bad_dim",
+        tenant_id="tenant_rls",
+        space_id="personal:alice",
+        user_id="alice",
+        agent_id="claude",
+        visibility=Visibility.PRIVATE,
+        uri_path="mem://personal/alice/memories/test.md",
+        fact_type=FactType.PREFERENCE,
+        text="测试向量维度校验",
+        content_hash="h_bad",
+    )
+    with pytest.raises(EmbeddingDimensionError):
+        await repo.upsert_memory(ctx, bad_item, [0.1, 0.2])
+
+    # (c) cascade_erase_subject rejects non-admin attempting to erase another user
+    mallory = RequestContext(
+        tenant_id="tenant_rls", user_id="mallory", agent_id="claude", roles=["member"]
+    )
+    with pytest.raises(PermissionError):
+        await repo.cascade_erase_subject(mallory, "personal:alice", "alice")
+
+    # (d) mark_sources_status preserves RLS using tracked source tenant, rejects unknown without tid
+    pool.executed.clear()
+    src = MemorySource(
+        id="src_rls_1",
+        tenant_id="tenant_rls",
+        space_id="personal:alice",
+        subject_id="alice",
+        content="偏好使用 uv",
+        content_hash="h_src_1",
+        operation_id="op_1",
+    )
+    pool.fetchone_queue.append(_fake_source_row(src))
+    saved_src, created = await repo.save_source(ctx, src)
+    assert created is True
+    assert saved_src.id == "src_rls_1"
+
+    pool.executed.clear()
+    await repo.mark_sources_status(["src_rls_1"], ExtractStatus.DONE)
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_rls",))
+    assert "UPDATE memory_sources" in pool.executed[1][0]
+
+    with pytest.raises(ValueError):
+        await repo.mark_sources_status(["untracked_source_id"], ExtractStatus.DONE)
+
+    # claim_pending_sources uses FOR UPDATE SKIP LOCKED and remembers tenant for subsequent mark
+    pool.executed.clear()
+    src2 = src.model_copy(update={"id": "src_rls_2"})
+    pool.fetchall_queue.append([_fake_source_row(src2)])
+    claimed = await repo.claim_pending_sources("tenant_rls", "personal:alice", "alice", limit=5)
+    assert [s.id for s in claimed] == ["src_rls_2"]
+    assert claimed[0].extract_status == ExtractStatus.PROCESSING
+    assert "FOR UPDATE SKIP LOCKED" in pool.executed[1][0]
+    await repo.mark_sources_status(["src_rls_2"], ExtractStatus.DONE)
+
+    # (e) hybrid_search runs jieba-tokenized plainto_tsquery('simple', ...) + cosine <=> + RRF
+    pool.executed.clear()
+    pool.fetchall_queue.extend([[], []])  # vec_rows, fts_rows
+    hits = await repo.hybrid_search(
+        ctx, "personal:alice", "深色主题", [1.0, 0.0, 0.0, 0.0], top_k=5
+    )
+    assert hits == []
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_rls",))
+    assert "<=>" in pool.executed[1][0]
+    assert isinstance(pool.executed[1][1][0], Vector)
+    assert "plainto_tsquery('simple'" in pool.executed[2][0]
+    assert "ts_rank_cd" in pool.executed[2][0]
+    assert pool.executed[2][1][0] == "深色 主题"
+
+    # Punctuation-only query skips FTS branch cleanly
+    pool.executed.clear()
+    pool.fetchall_queue.append([])
+    await repo.hybrid_search(ctx, "personal:alice", "--- ??? !!!", [1.0, 0.0, 0.0, 0.0], top_k=5)
+    assert len(pool.executed) == 2  # set_config + vec query only
+
+    # (f) upsert_memory binds pgvector.Vector, populates fts_tokens, provenance, and revision;
+    #     cross-tenant PK collision caught via InsufficientPrivilege -> PermissionError
+    pool.executed.clear()
+    item = MemoryItem(
+        id="mem_ok_1",
+        tenant_id="tenant_rls",
+        space_id="personal:alice",
+        user_id="alice",
+        agent_id="claude",
+        visibility=Visibility.PRIVATE,
+        uri_path="mem://personal/alice/memories/preferences/theme.md",
+        fact_type=FactType.PREFERENCE,
+        text="Alice 喜欢深色主题",
+        content_hash="h_theme",
+        source_ids=["src_rls_1"],
+    )
+    pool.fetchone_queue.extend([None, _fake_item_row(item)])
+    pool.fetchall_queue.append([{"memory_id": "mem_ok_1", "source_id": "src_rls_1"}])
+    stored = await repo.upsert_memory(ctx, item, [1.0, 0.0, 0.0, 0.0])
+    assert stored.id == "mem_ok_1"
+    assert stored.source_ids == ["src_rls_1"]
+    insert_sql, insert_params = pool.executed[2]
+    assert "INSERT INTO memory_items" in insert_sql
+    assert isinstance(insert_params[13], Vector)
+    assert "深色" in insert_params[12]
+
+    def _raise_rls_collision(sql: str, _params: Any) -> None:
+        if "INSERT INTO memory_items" in sql:
+            raise psycopg.errors.InsufficientPrivilege("rls violation")
+
+    pool.fetchone_queue.append(None)
+    pool.on_execute = _raise_rls_collision
+    try:
+        with pytest.raises(PermissionError):
+            await repo.upsert_memory(ctx, item, [1.0, 0.0, 0.0, 0.0])
+    finally:
+        pool.on_execute = None
+
+    # (g) ensure_space, grant_acl, list_by_uri, cascade_erase_subject, and init_schema
+    pool.executed.clear()
+    space = SpaceRecord(
+        id="team:eng", tenant_id="tenant_rls", kind=SpaceKind.TEAM, owner_id="alice"
+    )
+    pool.fetchone_queue.append(
+        {
+            "id": space.id,
+            "tenant_id": space.tenant_id,
+            "kind": space.kind.value,
+            "owner_id": space.owner_id,
+            "default_visibility": space.default_visibility.value,
+            "config_json": {},
+            "created_at": space.created_at,
+        }
+    )
+    ensured = await repo.ensure_space(ctx, space)
+    assert ensured.id == "team:eng"
+
+    pool.fetchone_queue.append(
+        {
+            "id": "acl_1",
+            "tenant_id": "tenant_rls",
+            "space_id": "team:eng",
+            "resource_uri_prefix": "mem://team/eng/inc_1/",
+            "principal_id": "bob",
+            "role": "member",
+            "permission": "read",
+            "created_at": datetime.now(UTC),
+        }
+    )
+    acl = await repo.grant_acl(
+        ctx,
+        AclEntry(
+            id="acl_1",
+            tenant_id="tenant_rls",
+            space_id="team:eng",
+            resource_uri_prefix="mem://team/eng/inc_1/",
+            principal_id="bob",
+            permission=AclPermission.READ,
+        ),
+    )
+    assert acl.permission == AclPermission.READ
+
+    pool.executed.clear()
+    pool.fetchall_queue.append([])
+    await repo.list_by_uri(ctx, "team:eng", "mem://team/eng/inc_1/")
+    assert "LEFT(m.uri_path, LENGTH(%s)) = %s" in pool.executed[1][0]
+    assert "LIKE" not in pool.executed[1][0]
+
+    pool.executed.clear()
+    pool.next_rowcount = 2
+    counts = await repo.cascade_erase_subject(ctx, "personal:alice", "alice")
+    assert counts == {
+        "items": 2,
+        "sources": 2,
+        "profiles": 2,
+        "provenance": 2,
+        "revisions": 2,
+    }
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_rls",))
+
+    pool.executed.clear()
+    await repo.init_schema()
+    assert any("CREATE EXTENSION IF NOT EXISTS vector" in sql for sql, _ in pool.executed)
+
+
+@pytest.mark.postgres
+async def test_postgres_live_contract_suite() -> None:
+    dsn = os.getenv("MEMOHUB_TEST_POSTGRES_DSN", "").strip()
+    if not dsn:
+        pytest.skip("MEMOHUB_TEST_POSTGRES_DSN not set")
+
+    repo = PostgresRepository(dsn, embedding_dim=16)
+    await repo.init_schema()
+    try:
+        await run_storage_contract_suite(repo, dim=16)
+    finally:
+        await repo.close()

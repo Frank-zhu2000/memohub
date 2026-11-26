@@ -1,96 +1,1022 @@
-"""Team/Infra-mode storage skeleton: PostgreSQL + pgvector + Chinese BM25 + RLS."""
+"""Team/Infra-mode persistent storage: PostgreSQL + pgvector HNSW + simple GIN FTS + FORCE RLS."""
 
-from datetime import datetime
+from __future__ import annotations
 
+import asyncio
+import json
+import uuid
+from collections import OrderedDict
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import psycopg
+from pgvector import Vector
+from pgvector.psycopg import register_vector_async
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
+
+from memohub.exceptions import EmbeddingDimensionError
 from memohub.models import (
     AclEntry,
+    AclPermission,
     ExtractStatus,
+    FactType,
     MemoryItem,
+    MemoryLayer,
     MemoryRevision,
     MemorySource,
+    MemoryStatus,
     RequestContext,
+    SpaceKind,
     SpaceRecord,
     UserProfile,
+    Visibility,
+    utc_now,
 )
 from memohub.storage.base import StorageRepository
+from memohub.storage.tokenizer import tokenize_for_fts
+
+_MIGRATION_PATH = Path(__file__).resolve().parent / "migrations" / "postgres" / "001_init.sql"
+_RRF_K = 60
+_SOURCE_TENANT_CACHE_MAX = 50_000
+
+
+def render_postgres_migration_sql(embedding_dim: int = 1024) -> str:
+    """Validate embedding dimension and render PostgreSQL schema + FORCE RLS DDL."""
+    if isinstance(embedding_dim, bool) or not isinstance(embedding_dim, int) or embedding_dim <= 0:
+        raise ValueError(f"embedding_dim must be a positive integer, got {embedding_dim}")
+    template = _MIGRATION_PATH.read_text(encoding="utf-8")
+    return template.replace("{{EMBEDDING_DIM}}", str(embedding_dim))
+
+
+def _ensure_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _parse_dt(val: Any) -> datetime | None:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return _ensure_utc(val)
+    parsed = datetime.fromisoformat(str(val))
+    return _ensure_utc(parsed)
+
+
+def _parse_json(val: Any, default: Any) -> Any:
+    if val is None:
+        return default
+    if isinstance(val, (dict, list)):
+        return val
+    return json.loads(val)
+
+
+def _acl_clause(ctx: RequestContext, write: bool = False) -> tuple[str, list[Any]]:
+    is_admin = 1 if "admin" in ctx.roles else 0
+    perms_sql = "('write', 'admin')" if write else "('read', 'write', 'admin')"
+    sql = f"""(
+        (m.visibility = 'private' AND m.user_id = %s)
+        OR (m.visibility = 'agent' AND m.agent_id = %s)
+        OR (
+            m.visibility = 'team' AND (
+                %s = 1
+                OR EXISTS (
+                    SELECT 1 FROM spaces sp
+                    WHERE sp.tenant_id = m.tenant_id AND sp.id = m.space_id AND sp.owner_id = %s
+                )
+                OR EXISTS (
+                    SELECT 1 FROM memory_acl a
+                    WHERE a.tenant_id = m.tenant_id AND a.space_id = m.space_id
+                      AND a.principal_id = %s AND a.permission IN {perms_sql}
+                )
+            )
+        )
+        OR (
+            m.visibility = 'restricted' AND (
+                %s = 1
+                OR EXISTS (
+                    SELECT 1 FROM memory_acl a
+                    WHERE a.tenant_id = m.tenant_id AND a.space_id = m.space_id
+                      AND a.principal_id = %s AND a.permission IN {perms_sql}
+                      AND LEFT(m.uri_path, LENGTH(a.resource_uri_prefix)) = a.resource_uri_prefix
+                )
+            )
+        )
+    )"""
+    params: list[Any] = [
+        ctx.user_id,
+        ctx.agent_id,
+        is_admin,
+        ctx.user_id,
+        ctx.user_id,
+        is_admin,
+        ctx.user_id,
+    ]
+    return sql, params
+
+
+def _temporal_clause(as_of: datetime | None) -> tuple[str, list[Any]]:
+    if as_of is None:
+        return "m.status = 'active' AND m.valid_to IS NULL", []
+    as_of_utc = _ensure_utc(as_of)
+    return (
+        "m.status != 'deleted' AND m.valid_from <= %s AND (m.valid_to IS NULL OR m.valid_to > %s)",
+        [as_of_utc, as_of_utc],
+    )
+
+
+def _row_to_space(row: dict[str, Any]) -> SpaceRecord:
+    return SpaceRecord(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        kind=SpaceKind(row["kind"]),
+        owner_id=row["owner_id"],
+        default_visibility=Visibility(row["default_visibility"]),
+        config=_parse_json(row["config_json"], {}),
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
+    )
+
+
+def _row_to_acl(row: dict[str, Any]) -> AclEntry:
+    return AclEntry(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        space_id=row["space_id"],
+        resource_uri_prefix=row["resource_uri_prefix"],
+        principal_id=row["principal_id"],
+        role=row["role"],
+        permission=AclPermission(row["permission"]),
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
+    )
+
+
+def _row_to_source(row: dict[str, Any]) -> MemorySource:
+    return MemorySource(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        space_id=row["space_id"],
+        subject_id=row["subject_id"],
+        agent_id=row["agent_id"],
+        kind=row["kind"],
+        external_ref=row["external_ref"],
+        content=row["content"],
+        content_hash=row["content_hash"],
+        pii_redacted=bool(row["pii_redacted"]),
+        matched_guard_rules=_parse_json(row["matched_guard_rules_json"], []),
+        trust_level=row["trust_level"],
+        visibility=Visibility(row["visibility"]),
+        uri_hint=row["uri_hint"],
+        occurred_at=_parse_dt(row["occurred_at"]) or utc_now(),
+        operation_id=row["operation_id"],
+        extract_status=ExtractStatus(row["extract_status"]),
+        metadata=_parse_json(row["metadata_json"], {}),
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
+        deleted_at=_parse_dt(row["deleted_at"]),
+    )
+
+
+def _row_to_item(row: dict[str, Any], source_ids: list[str] | None = None) -> MemoryItem:
+    return MemoryItem(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        space_id=row["space_id"],
+        user_id=row["user_id"],
+        agent_id=row["agent_id"],
+        visibility=Visibility(row["visibility"]),
+        uri_path=row["uri_path"],
+        layer=MemoryLayer(row["layer"]),
+        fact_type=FactType(row["fact_type"]),
+        text=row["text"],
+        summary_l0=row["summary_l0"],
+        content_hash=row["content_hash"],
+        fts_tokens=row["fts_tokens"],
+        attrs=_parse_json(row["attrs_json"], {}),
+        valid_from=_parse_dt(row["valid_from"]) or utc_now(),
+        valid_to=_parse_dt(row["valid_to"]),
+        recorded_at=_parse_dt(row["recorded_at"]) or utc_now(),
+        expired_at=_parse_dt(row["expired_at"]),
+        mentioned_at=_parse_dt(row["mentioned_at"]) or utc_now(),
+        confidence=float(row["confidence"]),
+        proof_count=int(row["proof_count"]),
+        status=MemoryStatus(row["status"]),
+        source_ids=list(source_ids or []),
+        extractor_model=row["extractor_model"],
+        prompt_version=row["prompt_version"],
+        version=int(row["version"]),
+    )
+
+
+def _row_to_revision(row: dict[str, Any]) -> MemoryRevision:
+    return MemoryRevision(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        memory_id=row["memory_id"],
+        action=row["action"],
+        reason=row["reason"],
+        actor_id=row["actor_id"],
+        before_json=_parse_json(row["before_json"], None),
+        after_json=_parse_json(row["after_json"], None),
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
+    )
+
+
+def _row_to_profile(row: dict[str, Any]) -> UserProfile:
+    return UserProfile(
+        tenant_id=row["tenant_id"],
+        space_id=row["space_id"],
+        subject_id=row["subject_id"],
+        static_facts=_parse_json(row["static_facts_json"], []),
+        dynamic_context=_parse_json(row["dynamic_context_json"], []),
+        rendered_md=row["rendered_md"],
+        updated_at=_parse_dt(row["updated_at"]) or utc_now(),
+    )
 
 
 class PostgresRepository(StorageRepository):
     """Single-stack PostgreSQL repository enforcing tenant RLS & 4-tier memory ACL."""
 
-    def __init__(self, dsn: str) -> None:
+    def __init__(
+        self,
+        dsn: str,
+        embedding_dim: int = 1024,
+        pool: Any | None = None,
+    ) -> None:
+        if (
+            isinstance(embedding_dim, bool)
+            or not isinstance(embedding_dim, int)
+            or embedding_dim <= 0
+        ):
+            raise ValueError(f"embedding_dim must be a positive integer, got {embedding_dim}")
         self.dsn = dsn
+        self.embedding_dim = int(embedding_dim)
+        self._pool: Any | None = pool
+        self._owns_pool: bool = pool is None
+        self._pool_lock: tuple[asyncio.AbstractEventLoop, asyncio.Lock] | None = None
+        self._source_tenants: OrderedDict[str, str] = OrderedDict()
+
+    def _get_pool_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if (
+            self._pool_lock is None
+            or self._pool_lock[0] is not loop
+            or self._pool_lock[0].is_closed()
+        ):
+            lock = asyncio.Lock()
+            self._pool_lock = (loop, lock)
+            return lock
+        return self._pool_lock[1]
+
+    async def _ensure_pool(self) -> Any:
+        if self._pool is not None:
+            return self._pool
+        async with self._get_pool_lock():
+            if self._pool is None:
+                pool = AsyncConnectionPool(
+                    conninfo=self.dsn,
+                    open=False,
+                    configure=register_vector_async,
+                )
+                await pool.open()
+                self._pool = pool
+            return self._pool
+
+    @asynccontextmanager
+    async def _tenant_tx(self, tenant_id: str) -> AsyncIterator[Any]:
+        pool = await self._ensure_pool()
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(
+                        "SELECT set_config('app.tenant_id', %s, true)",
+                        (tenant_id,),
+                    )
+                    yield cur
+
+    def _assert_embedding_dim(self, vec: list[float]) -> None:
+        if len(vec) != self.embedding_dim:
+            raise EmbeddingDimensionError(
+                f"Expected embedding dimension {self.embedding_dim}, got {len(vec)}"
+            )
+
+    def _remember_source_tenant(self, source_id: str, tenant_id: str) -> None:
+        self._source_tenants[source_id] = tenant_id
+        self._source_tenants.move_to_end(source_id)
+        while len(self._source_tenants) > _SOURCE_TENANT_CACHE_MAX:
+            self._source_tenants.popitem(last=False)
+
+    async def _load_source_ids(
+        self, cur: Any, tenant_id: str, memory_ids: list[str]
+    ) -> dict[str, list[str]]:
+        if not memory_ids:
+            return {}
+        await cur.execute(
+            """
+            SELECT memory_id, source_id
+            FROM memory_provenance
+            WHERE tenant_id = %s AND memory_id = ANY(%s)
+            ORDER BY created_at ASC, source_id ASC
+            """,
+            (tenant_id, memory_ids),
+        )
+        rows = await cur.fetchall()
+        mapping: dict[str, list[str]] = {mid: [] for mid in memory_ids}
+        for r in rows:
+            mapping[r["memory_id"]].append(r["source_id"])
+        return mapping
+
+    async def _hydrate_items(
+        self, cur: Any, tenant_id: str, rows: list[dict[str, Any]]
+    ) -> list[MemoryItem]:
+        if not rows:
+            return []
+        ids = [r["id"] for r in rows]
+        prov_map = await self._load_source_ids(cur, tenant_id, ids)
+        return [_row_to_item(r, prov_map.get(r["id"], [])) for r in rows]
 
     async def init_schema(self) -> None:
-        # TODO(Week 1 Task 5): pgvector HNSW + simple GIN + FORCE RLS policies
-        raise NotImplementedError("PostgresRepository schema migration scheduled for MVP Week 1.")
+        ddl = render_postgres_migration_sql(self.embedding_dim)
+        if self._pool is not None:
+            async with self._pool.connection() as conn:
+                async with conn.transaction():
+                    async with conn.cursor(row_factory=dict_row) as cur:
+                        await cur.execute(ddl)
+            return
+
+        # Bootstrap CREATE EXTENSION vector before AsyncConnectionPool runs register_vector_async.
+        async with await psycopg.AsyncConnection.connect(self.dsn, autocommit=True) as conn:
+            await conn.execute(ddl)
+        await self._ensure_pool()
 
     async def close(self) -> None:
-        raise NotImplementedError
+        if self._pool is not None and self._owns_pool:
+            await self._pool.close()
+            self._pool = None
 
     async def ensure_space(self, ctx: RequestContext, space: SpaceRecord) -> SpaceRecord:
-        raise NotImplementedError
+        if space.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant space operation denied")
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                """
+                INSERT INTO spaces (
+                    id, tenant_id, kind, owner_id, default_visibility, config_json, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_id, id) DO NOTHING
+                """,
+                (
+                    space.id,
+                    ctx.tenant_id,
+                    space.kind.value,
+                    space.owner_id,
+                    space.default_visibility.value,
+                    json.dumps(space.config, ensure_ascii=False),
+                    _ensure_utc(space.created_at) or utc_now(),
+                ),
+            )
+            await cur.execute(
+                "SELECT * FROM spaces WHERE tenant_id = %s AND id = %s",
+                (ctx.tenant_id, space.id),
+            )
+            row = await cur.fetchone()
+            assert row is not None
+            return _row_to_space(row)
 
     async def grant_acl(self, ctx: RequestContext, entry: AclEntry) -> AclEntry:
-        raise NotImplementedError
+        if entry.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant ACL grant denied")
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                """
+                INSERT INTO memory_acl (
+                    id, tenant_id, space_id, resource_uri_prefix,
+                    principal_id, role, permission, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_id, space_id, resource_uri_prefix, principal_id)
+                DO UPDATE SET role = EXCLUDED.role, permission = EXCLUDED.permission
+                RETURNING *
+                """,
+                (
+                    entry.id,
+                    ctx.tenant_id,
+                    entry.space_id,
+                    entry.resource_uri_prefix,
+                    entry.principal_id,
+                    entry.role,
+                    entry.permission.value,
+                    _ensure_utc(entry.created_at) or utc_now(),
+                ),
+            )
+            row = await cur.fetchone()
+            assert row is not None
+            return _row_to_acl(row)
 
     async def save_source(
         self, ctx: RequestContext, source: MemorySource
     ) -> tuple[MemorySource, bool]:
-        raise NotImplementedError
+        if source.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant source write denied")
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                """
+                INSERT INTO memory_sources (
+                    id, tenant_id, space_id, subject_id, agent_id, kind, external_ref,
+                    content, content_hash, pii_redacted, matched_guard_rules_json,
+                    trust_level, visibility, uri_hint, occurred_at, operation_id,
+                    extract_status, metadata_json, created_at, deleted_at
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                )
+                ON CONFLICT (tenant_id, space_id, subject_id, content_hash)
+                WHERE deleted_at IS NULL
+                DO NOTHING
+                RETURNING *
+                """,
+                (
+                    source.id,
+                    ctx.tenant_id,
+                    source.space_id,
+                    source.subject_id,
+                    source.agent_id,
+                    source.kind,
+                    source.external_ref,
+                    source.content,
+                    source.content_hash,
+                    bool(source.pii_redacted),
+                    json.dumps(source.matched_guard_rules, ensure_ascii=False),
+                    source.trust_level,
+                    source.visibility.value,
+                    source.uri_hint,
+                    _ensure_utc(source.occurred_at) or utc_now(),
+                    source.operation_id,
+                    source.extract_status.value,
+                    json.dumps(source.metadata, ensure_ascii=False),
+                    _ensure_utc(source.created_at) or utc_now(),
+                    _ensure_utc(source.deleted_at),
+                ),
+            )
+            inserted = await cur.fetchone()
+            if inserted is not None:
+                saved = _row_to_source(inserted)
+                self._remember_source_tenant(saved.id, ctx.tenant_id)
+                return saved, True
+
+            await cur.execute(
+                """
+                SELECT * FROM memory_sources
+                WHERE tenant_id = %s AND space_id = %s AND subject_id = %s
+                  AND content_hash = %s AND deleted_at IS NULL
+                LIMIT 1
+                """,
+                (ctx.tenant_id, source.space_id, source.subject_id, source.content_hash),
+            )
+            existing = await cur.fetchone()
+            assert existing is not None
+            saved_existing = _row_to_source(existing)
+            self._remember_source_tenant(saved_existing.id, ctx.tenant_id)
+            return saved_existing, False
 
     async def claim_pending_sources(
         self, tenant_id: str, space_id: str, subject_id: str, limit: int = 20
     ) -> list[MemorySource]:
-        raise NotImplementedError
+        if limit <= 0:
+            return []
+        async with self._tenant_tx(tenant_id) as cur:
+            await cur.execute(
+                """
+                WITH to_claim AS (
+                    SELECT id
+                    FROM memory_sources
+                    WHERE tenant_id = %s AND space_id = %s AND subject_id = %s
+                      AND extract_status = 'pending' AND deleted_at IS NULL
+                    ORDER BY created_at ASC, occurred_at ASC, id ASC
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE memory_sources s
+                SET extract_status = 'processing'
+                FROM to_claim
+                WHERE s.id = to_claim.id AND s.tenant_id = %s
+                RETURNING s.*
+                """,
+                (tenant_id, space_id, subject_id, limit, tenant_id),
+            )
+            rows = await cur.fetchall()
+            if not rows:
+                return []
+            rows.sort(
+                key=lambda r: (
+                    _parse_dt(r["created_at"]) or utc_now(),
+                    _parse_dt(r["occurred_at"]) or utc_now(),
+                    r["id"],
+                )
+            )
+            claimed: list[MemorySource] = []
+            for row in rows:
+                src = _row_to_source(row)
+                src.extract_status = ExtractStatus.PROCESSING
+                self._remember_source_tenant(src.id, tenant_id)
+                claimed.append(src)
+            return claimed
 
     async def mark_sources_status(
-        self, source_ids: list[str], status: ExtractStatus
+        self,
+        source_ids: list[str],
+        status: ExtractStatus,
+        tenant_id: str | None = None,
     ) -> None:
-        raise NotImplementedError
+        if not source_ids:
+            return None
+
+        grouped: dict[str, list[str]] = {}
+        if tenant_id is not None:
+            grouped[tenant_id] = list(source_ids)
+        else:
+            for sid in source_ids:
+                resolved = self._source_tenants.get(sid)
+                if resolved is None:
+                    raise ValueError(
+                        f"Cannot resolve tenant_id for source_id={sid!r} under PostgreSQL RLS; "
+                        "pass tenant_id explicitly or claim/save source via this repository first."
+                    )
+                grouped.setdefault(resolved, []).append(sid)
+
+        for tid, ids_for_tid in grouped.items():
+            async with self._tenant_tx(tid) as cur:
+                await cur.execute(
+                    """
+                    UPDATE memory_sources
+                    SET extract_status = %s
+                    WHERE tenant_id = %s AND id = ANY(%s)
+                    """,
+                    (status.value, tid, ids_for_tid),
+                )
 
     async def list_active_memories_for_subject(
         self, ctx: RequestContext, space_id: str, subject_id: str, limit: int = 50
     ) -> list[MemoryItem]:
-        raise NotImplementedError
+        if limit <= 0:
+            return []
+        acl_sql, acl_params = _acl_clause(ctx)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT m.*
+                FROM memory_items m
+                WHERE m.tenant_id = %s AND m.space_id = %s AND m.user_id = %s
+                  AND m.status = 'active' AND m.valid_to IS NULL
+                  AND {acl_sql}
+                ORDER BY m.recorded_at ASC, m.valid_from ASC, m.id ASC
+                LIMIT %s
+                """,
+                [ctx.tenant_id, space_id, subject_id, *acl_params, limit],
+            )
+            rows = await cur.fetchall()
+            return await self._hydrate_items(cur, ctx.tenant_id, rows)
 
     async def find_active_by_hash(
         self, ctx: RequestContext, space_id: str, subject_id: str, content_hash: str
     ) -> MemoryItem | None:
-        raise NotImplementedError
+        if not content_hash:
+            return None
+        acl_sql, acl_params = _acl_clause(ctx)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT m.*
+                FROM memory_items m
+                WHERE m.tenant_id = %s AND m.space_id = %s AND m.user_id = %s
+                  AND m.content_hash = %s
+                  AND m.status = 'active' AND m.valid_to IS NULL
+                  AND {acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, space_id, subject_id, content_hash, *acl_params],
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            return (await self._hydrate_items(cur, ctx.tenant_id, [row]))[0]
 
     async def reinforce_memory(
         self, ctx: RequestContext, memory_id: str, source_ids: list[str]
     ) -> MemoryItem | None:
-        raise NotImplementedError
+        acl_sql, acl_params = _acl_clause(ctx, write=True)
+        now_utc = utc_now()
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT m.*
+                FROM memory_items m
+                WHERE m.id = %s AND m.tenant_id = %s
+                  AND m.status = 'active' AND m.valid_to IS NULL
+                  AND {acl_sql}
+                LIMIT 1
+                FOR UPDATE
+                """,
+                [memory_id, ctx.tenant_id, *acl_params],
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return None
+
+            new_proof = int(row["proof_count"]) + 1
+            new_ver = int(row["version"]) + 1
+            await cur.execute(
+                """
+                UPDATE memory_items
+                SET proof_count = %s, version = %s
+                WHERE id = %s AND tenant_id = %s
+                RETURNING *
+                """,
+                (new_proof, new_ver, memory_id, ctx.tenant_id),
+            )
+            updated = await cur.fetchone()
+            assert updated is not None
+
+            for sid in source_ids:
+                await cur.execute(
+                    """
+                    INSERT INTO memory_provenance (
+                        tenant_id, memory_id, source_id, parent_memory_id, created_at
+                    ) VALUES (%s, %s, %s, NULL, %s)
+                    ON CONFLICT (memory_id, source_id) DO NOTHING
+                    """,
+                    (ctx.tenant_id, memory_id, sid, now_utc),
+                )
+
+            await cur.execute(
+                """
+                INSERT INTO memory_revisions (
+                    id, tenant_id, memory_id, action, reason, actor_id,
+                    before_json, after_json, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    f"rev_{uuid.uuid4().hex[:12]}",
+                    ctx.tenant_id,
+                    memory_id,
+                    "reinforced",
+                    "duplicate_fact_reinforced",
+                    ctx.user_id,
+                    json.dumps(
+                        {"proof_count": int(row["proof_count"]), "version": int(row["version"])}
+                    ),
+                    json.dumps({"proof_count": new_proof, "version": new_ver}),
+                    now_utc,
+                ),
+            )
+            return (await self._hydrate_items(cur, ctx.tenant_id, [updated]))[0]
 
     async def upsert_memory(
         self, ctx: RequestContext, item: MemoryItem, embedding: list[float]
     ) -> MemoryItem:
-        raise NotImplementedError
+        if item.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant memory write denied")
+        self._assert_embedding_dim(embedding)
+        fts_tokens = item.fts_tokens or tokenize_for_fts(item.text)
+        now_utc = utc_now()
+        vec_param = Vector(embedding)
+
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                "SELECT * FROM memory_items WHERE id = %s FOR UPDATE",
+                (item.id,),
+            )
+            existing = await cur.fetchone()
+            if existing is not None:
+                if existing["tenant_id"] != ctx.tenant_id:
+                    raise PermissionError("Cross-tenant memory overwrite denied")
+                write_acl_sql, write_acl_params = _acl_clause(ctx, write=True)
+                await cur.execute(
+                    f"""
+                    SELECT 1 FROM memory_items m
+                    WHERE m.id = %s AND m.tenant_id = %s AND {write_acl_sql}
+                    LIMIT 1
+                    """,
+                    [item.id, ctx.tenant_id, *write_acl_params],
+                )
+                authorized = await cur.fetchone()
+                if authorized is None:
+                    raise PermissionError("Write ACL denied for existing memory item")
+
+            is_update = existing is not None
+            next_version = (
+                max(item.version, int(existing["version"]) + 1) if existing else item.version
+            )
+            before_json = (
+                json.dumps(
+                    {
+                        "text": existing["text"],
+                        "status": existing["status"],
+                        "version": int(existing["version"]),
+                    },
+                    ensure_ascii=False,
+                )
+                if existing is not None
+                else None
+            )
+
+            try:
+                await cur.execute(
+                    """
+                    INSERT INTO memory_items (
+                        id, tenant_id, space_id, user_id, agent_id, visibility, uri_path,
+                        layer, fact_type, text, summary_l0, content_hash, fts_tokens, embedding,
+                        attrs_json, valid_from, valid_to, recorded_at, expired_at, mentioned_at,
+                        confidence, proof_count, status, extractor_model, prompt_version, version
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s
+                    )
+                    ON CONFLICT (id) DO UPDATE SET
+                        space_id = EXCLUDED.space_id,
+                        user_id = EXCLUDED.user_id,
+                        agent_id = EXCLUDED.agent_id,
+                        visibility = EXCLUDED.visibility,
+                        uri_path = EXCLUDED.uri_path,
+                        layer = EXCLUDED.layer,
+                        fact_type = EXCLUDED.fact_type,
+                        text = EXCLUDED.text,
+                        summary_l0 = EXCLUDED.summary_l0,
+                        content_hash = EXCLUDED.content_hash,
+                        fts_tokens = EXCLUDED.fts_tokens,
+                        embedding = EXCLUDED.embedding,
+                        attrs_json = EXCLUDED.attrs_json,
+                        valid_from = EXCLUDED.valid_from,
+                        valid_to = EXCLUDED.valid_to,
+                        recorded_at = EXCLUDED.recorded_at,
+                        expired_at = EXCLUDED.expired_at,
+                        mentioned_at = EXCLUDED.mentioned_at,
+                        confidence = EXCLUDED.confidence,
+                        proof_count = EXCLUDED.proof_count,
+                        status = EXCLUDED.status,
+                        extractor_model = EXCLUDED.extractor_model,
+                        prompt_version = EXCLUDED.prompt_version,
+                        version = EXCLUDED.version
+                    RETURNING *
+                    """,
+                    (
+                        item.id,
+                        ctx.tenant_id,
+                        item.space_id,
+                        item.user_id,
+                        item.agent_id,
+                        item.visibility.value,
+                        item.uri_path,
+                        item.layer.value,
+                        item.fact_type.value,
+                        item.text,
+                        item.summary_l0,
+                        item.content_hash,
+                        fts_tokens,
+                        vec_param,
+                        json.dumps(item.attrs, ensure_ascii=False),
+                        _ensure_utc(item.valid_from) or now_utc,
+                        _ensure_utc(item.valid_to),
+                        _ensure_utc(item.recorded_at) or now_utc,
+                        _ensure_utc(item.expired_at),
+                        _ensure_utc(item.mentioned_at) or now_utc,
+                        float(item.confidence),
+                        int(item.proof_count),
+                        item.status.value,
+                        item.extractor_model,
+                        item.prompt_version,
+                        int(next_version),
+                    ),
+                )
+            except psycopg.errors.InsufficientPrivilege as exc:
+                raise PermissionError("Cross-tenant memory overwrite denied") from exc
+
+            stored = await cur.fetchone()
+            assert stored is not None
+
+            for sid in item.source_ids:
+                await cur.execute(
+                    """
+                    INSERT INTO memory_provenance (
+                        tenant_id, memory_id, source_id, parent_memory_id, created_at
+                    ) VALUES (%s, %s, %s, NULL, %s)
+                    ON CONFLICT (memory_id, source_id) DO NOTHING
+                    """,
+                    (ctx.tenant_id, item.id, sid, now_utc),
+                )
+
+            after_json = json.dumps(
+                {
+                    "text": item.text,
+                    "status": item.status.value,
+                    "version": int(next_version),
+                },
+                ensure_ascii=False,
+            )
+            await cur.execute(
+                """
+                INSERT INTO memory_revisions (
+                    id, tenant_id, memory_id, action, reason, actor_id,
+                    before_json, after_json, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    f"rev_{uuid.uuid4().hex[:12]}",
+                    ctx.tenant_id,
+                    item.id,
+                    "updated" if is_update else "created",
+                    "",
+                    ctx.user_id,
+                    before_json,
+                    after_json,
+                    now_utc,
+                ),
+            )
+            return (await self._hydrate_items(cur, ctx.tenant_id, [stored]))[0]
 
     async def invalidate_memory(
         self, ctx: RequestContext, memory_id: str, valid_to: datetime, reason: str = ""
     ) -> bool:
-        raise NotImplementedError
+        acl_sql, acl_params = _acl_clause(ctx, write=True)
+        valid_to_utc = _ensure_utc(valid_to) or utc_now()
+        expired_utc = utc_now()
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT m.*
+                FROM memory_items m
+                WHERE m.id = %s AND m.tenant_id = %s AND m.status = 'active'
+                  AND {acl_sql}
+                LIMIT 1
+                FOR UPDATE
+                """,
+                [memory_id, ctx.tenant_id, *acl_params],
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return False
+
+            new_ver = int(row["version"]) + 1
+            await cur.execute(
+                """
+                UPDATE memory_items
+                SET valid_to = %s, expired_at = %s, status = 'invalidated', version = %s
+                WHERE id = %s AND tenant_id = %s
+                """,
+                (valid_to_utc, expired_utc, new_ver, memory_id, ctx.tenant_id),
+            )
+            prev_valid_to = _parse_dt(row["valid_to"])
+            await cur.execute(
+                """
+                INSERT INTO memory_revisions (
+                    id, tenant_id, memory_id, action, reason, actor_id,
+                    before_json, after_json, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    f"rev_{uuid.uuid4().hex[:12]}",
+                    ctx.tenant_id,
+                    memory_id,
+                    "invalidated",
+                    reason,
+                    ctx.user_id,
+                    json.dumps(
+                        {
+                            "status": row["status"],
+                            "valid_to": (
+                                prev_valid_to.isoformat() if prev_valid_to is not None else None
+                            ),
+                            "version": int(row["version"]),
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "status": MemoryStatus.INVALIDATED.value,
+                            "valid_to": valid_to_utc.isoformat(),
+                            "expired_at": expired_utc.isoformat(),
+                            "version": new_ver,
+                        }
+                    ),
+                    expired_utc,
+                ),
+            )
+            return True
 
     async def get_provenance(
         self, ctx: RequestContext, memory_id: str
     ) -> list[MemorySource]:
-        raise NotImplementedError
+        acl_sql, acl_params = _acl_clause(ctx)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT 1
+                FROM memory_items m
+                WHERE m.id = %s AND m.tenant_id = %s AND m.status != 'deleted'
+                  AND {acl_sql}
+                LIMIT 1
+                """,
+                [memory_id, ctx.tenant_id, *acl_params],
+            )
+            authorized = await cur.fetchone()
+            if authorized is None:
+                return []
+
+            await cur.execute(
+                """
+                SELECT s.*
+                FROM memory_sources s
+                JOIN memory_provenance p
+                  ON p.source_id = s.id AND p.tenant_id = s.tenant_id
+                WHERE p.tenant_id = %s AND p.memory_id = %s AND s.deleted_at IS NULL
+                ORDER BY s.occurred_at ASC, s.created_at ASC, s.id ASC
+                """,
+                (ctx.tenant_id, memory_id),
+            )
+            rows = await cur.fetchall()
+            return [_row_to_source(r) for r in rows]
 
     async def get_revisions(
         self, ctx: RequestContext, memory_id: str
     ) -> list[MemoryRevision]:
-        raise NotImplementedError
+        acl_sql, acl_params = _acl_clause(ctx)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT 1
+                FROM memory_items m
+                WHERE m.id = %s AND m.tenant_id = %s AND m.status != 'deleted'
+                  AND {acl_sql}
+                LIMIT 1
+                """,
+                [memory_id, ctx.tenant_id, *acl_params],
+            )
+            authorized = await cur.fetchone()
+            if authorized is None:
+                return []
+
+            await cur.execute(
+                """
+                SELECT * FROM memory_revisions
+                WHERE tenant_id = %s AND memory_id = %s
+                ORDER BY created_at ASC, id ASC
+                """,
+                (ctx.tenant_id, memory_id),
+            )
+            rows = await cur.fetchall()
+            return [_row_to_revision(r) for r in rows]
 
     async def get_profile(
         self, ctx: RequestContext, space_id: str, subject_id: str
     ) -> UserProfile | None:
-        raise NotImplementedError
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                """
+                SELECT * FROM user_profiles
+                WHERE tenant_id = %s AND space_id = %s AND subject_id = %s
+                LIMIT 1
+                """,
+                (ctx.tenant_id, space_id, subject_id),
+            )
+            row = await cur.fetchone()
+            return _row_to_profile(row) if row is not None else None
 
     async def save_profile(self, ctx: RequestContext, profile: UserProfile) -> UserProfile:
-        raise NotImplementedError
+        if profile.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant profile write denied")
+        updated_utc = _ensure_utc(profile.updated_at) or utc_now()
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                """
+                INSERT INTO user_profiles (
+                    id, tenant_id, space_id, subject_id,
+                    static_facts_json, dynamic_context_json, rendered_md, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_id, space_id, subject_id)
+                DO UPDATE SET
+                    static_facts_json = EXCLUDED.static_facts_json,
+                    dynamic_context_json = EXCLUDED.dynamic_context_json,
+                    rendered_md = EXCLUDED.rendered_md,
+                    updated_at = EXCLUDED.updated_at
+                RETURNING *
+                """,
+                (
+                    f"prof_{uuid.uuid4().hex[:12]}",
+                    ctx.tenant_id,
+                    profile.space_id,
+                    profile.subject_id,
+                    json.dumps(profile.static_facts, ensure_ascii=False),
+                    json.dumps(profile.dynamic_context, ensure_ascii=False),
+                    profile.rendered_md,
+                    updated_utc,
+                ),
+            )
+            row = await cur.fetchone()
+            assert row is not None
+            return _row_to_profile(row)
 
     async def hybrid_search(
         self,
@@ -102,7 +1028,85 @@ class PostgresRepository(StorageRepository):
         uri_prefix: str | None = None,
         top_k: int = 10,
     ) -> list[MemoryItem]:
-        raise NotImplementedError
+        self._assert_embedding_dim(query_embedding)
+        if top_k <= 0:
+            return []
+
+        temp_sql, temp_params = _temporal_clause(as_of)
+        acl_sql, acl_params = _acl_clause(ctx)
+
+        shared_clauses = [
+            "m.tenant_id = %s",
+            "m.space_id = %s",
+            temp_sql,
+            acl_sql,
+        ]
+        shared_params: list[Any] = [ctx.tenant_id, space_id, *temp_params, *acl_params]
+        if uri_prefix:
+            shared_clauses.append("LEFT(m.uri_path, LENGTH(%s)) = %s")
+            shared_params.extend([uri_prefix, uri_prefix])
+        shared_where = " AND ".join(shared_clauses)
+
+        candidate_limit = max(top_k * 5, 50)
+        vec_param = Vector(query_embedding)
+        fts_tokens_list = list(dict.fromkeys(tokenize_for_fts(query).split()))[:32]
+        fts_query = " ".join(fts_tokens_list)
+
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT m.*, (m.embedding <=> %s) AS _vec_dist
+                FROM memory_items m
+                WHERE {shared_where}
+                  AND m.embedding IS NOT NULL
+                ORDER BY m.embedding <=> %s ASC
+                LIMIT %s
+                """,
+                [vec_param, *shared_params, vec_param, candidate_limit],
+            )
+            vec_rows = await cur.fetchall()
+
+            fts_rows: list[dict[str, Any]] = []
+            if fts_query:
+                await cur.execute(
+                    f"""
+                    SELECT m.*, ts_rank_cd(m.fts_tsv, plainto_tsquery('simple', %s)) AS _fts_score
+                    FROM memory_items m
+                    WHERE {shared_where}
+                      AND m.fts_tsv @@ plainto_tsquery('simple', %s)
+                    ORDER BY _fts_score DESC, m.recorded_at ASC, m.id ASC
+                    LIMIT %s
+                    """,
+                    [fts_query, *shared_params, fts_query, candidate_limit],
+                )
+                fts_rows = await cur.fetchall()
+
+            rrf_scores: dict[str, float] = {}
+            rows_by_id: dict[str, dict[str, Any]] = {}
+
+            for rank, row in enumerate(vec_rows, start=1):
+                mid = row["id"]
+                rows_by_id[mid] = row
+                rrf_scores[mid] = rrf_scores.get(mid, 0.0) + 1.0 / (_RRF_K + rank)
+
+            for rank, row in enumerate(fts_rows, start=1):
+                mid = row["id"]
+                rows_by_id.setdefault(mid, row)
+                rrf_scores[mid] = rrf_scores.get(mid, 0.0) + 1.0 / (_RRF_K + rank)
+
+            if not rrf_scores:
+                return []
+
+            ranked_ids = sorted(
+                rrf_scores,
+                key=lambda mid: (
+                    -rrf_scores[mid],
+                    _parse_dt(rows_by_id[mid]["recorded_at"]) or utc_now(),
+                    mid,
+                ),
+            )[:top_k]
+            ordered_rows = [rows_by_id[mid] for mid in ranked_ids]
+            return await self._hydrate_items(cur, ctx.tenant_id, ordered_rows)
 
     async def list_by_uri(
         self,
@@ -111,9 +1115,100 @@ class PostgresRepository(StorageRepository):
         uri_prefix: str,
         as_of: datetime | None = None,
     ) -> list[MemoryItem]:
-        raise NotImplementedError
+        temp_sql, temp_params = _temporal_clause(as_of)
+        acl_sql, acl_params = _acl_clause(ctx)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT m.*
+                FROM memory_items m
+                WHERE m.tenant_id = %s AND m.space_id = %s
+                  AND LEFT(m.uri_path, LENGTH(%s)) = %s
+                  AND {temp_sql}
+                  AND {acl_sql}
+                ORDER BY m.uri_path ASC, m.valid_from DESC, m.id ASC
+                """,
+                [ctx.tenant_id, space_id, uri_prefix, uri_prefix, *temp_params, *acl_params],
+            )
+            rows = await cur.fetchall()
+            return await self._hydrate_items(cur, ctx.tenant_id, rows)
 
     async def cascade_erase_subject(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
-        raise NotImplementedError
+        if ctx.user_id != subject_id and "admin" not in ctx.roles:
+            raise PermissionError("Only the subject owner or a tenant admin may erase subject data")
+        space_filter = " AND space_id = %s" if space_id is not None else ""
+        subject_params: list[Any] = (
+            [ctx.tenant_id, subject_id, space_id]
+            if space_id is not None
+            else [ctx.tenant_id, subject_id]
+        )
+
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                DELETE FROM memory_provenance
+                WHERE tenant_id = %s
+                  AND (
+                      memory_id IN (
+                          SELECT id FROM memory_items
+                          WHERE tenant_id = %s AND user_id = %s{space_filter}
+                      )
+                      OR source_id IN (
+                          SELECT id FROM memory_sources
+                          WHERE tenant_id = %s AND subject_id = %s{space_filter}
+                      )
+                  )
+                """,
+                [ctx.tenant_id, *subject_params, *subject_params],
+            )
+            prov_count = max(0, int(cur.rowcount or 0))
+
+            await cur.execute(
+                f"""
+                DELETE FROM memory_revisions
+                WHERE tenant_id = %s
+                  AND memory_id IN (
+                      SELECT id FROM memory_items
+                      WHERE tenant_id = %s AND user_id = %s{space_filter}
+                  )
+                """,
+                [ctx.tenant_id, *subject_params],
+            )
+            rev_count = max(0, int(cur.rowcount or 0))
+
+            await cur.execute(
+                f"""
+                DELETE FROM memory_items
+                WHERE tenant_id = %s AND user_id = %s{space_filter}
+                """,
+                subject_params,
+            )
+            items_count = max(0, int(cur.rowcount or 0))
+
+            await cur.execute(
+                f"""
+                DELETE FROM memory_sources
+                WHERE tenant_id = %s AND subject_id = %s{space_filter}
+                """,
+                subject_params,
+            )
+            sources_count = max(0, int(cur.rowcount or 0))
+
+            await cur.execute(
+                f"""
+                DELETE FROM user_profiles
+                WHERE tenant_id = %s AND subject_id = %s{space_filter}
+                """,
+                subject_params,
+            )
+            profiles_count = max(0, int(cur.rowcount or 0))
+
+            return {
+                "items": items_count,
+                "sources": sources_count,
+                "profiles": profiles_count,
+                "provenance": prov_count,
+                "revisions": rev_count,
+            }

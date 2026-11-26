@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${MEMOHUB_PG_USER:-memohub}
+      POSTGRES_PASSWORD: ${MEMOHUB_PG_PASSWORD:-memohub}
+      POSTGRES_DB: ${MEMOHUB_PG_DB:-memohub}
+    ports:
+      - "${MEMOHUB_PG_PORT:-5432}:5432"
+    volumes:
+      - memohub_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-memohub} -d $${POSTGRES_DB:-memohub}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  memohub_pgdata:
+    name: memohub_pgdata

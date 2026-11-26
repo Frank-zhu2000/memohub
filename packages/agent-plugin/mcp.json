@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "memohub": {
+      "command": "uv",
+      "args": ["run", "--directory", "../../", "python", "-m", "memohub.mcp_server.server"],
+      "env": {
+        "MEMOHUB_URL": "http://127.0.0.1:8765",
+        "MEMOHUB_SPACE_ID": "personal:owner"
+      }
+    }
+  }
+}

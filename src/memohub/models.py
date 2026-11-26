@@ -1,0 +1,226 @@
+"""Core domain models: bi-temporal facts, dual-layer profiles, 4-tier ACL, mem:// URI."""
+
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class SpaceKind(StrEnum):
+    PERSONAL = "personal"
+    TEAM = "team"
+    PROJECT = "project"
+    INFRA = "infra"
+
+
+class Visibility(StrEnum):
+    PRIVATE = "private"
+    TEAM = "team"
+    RESTRICTED = "restricted"
+    AGENT = "agent"
+
+
+class MemoryLayer(StrEnum):
+    L0_SOURCE = "L0_source"
+    L1_FACT = "L1_fact"
+    L2_OBSERVATION = "L2_observation"  # v0.2 consolidation
+    L3_PROFILE = "L3_profile"
+
+
+class FactType(StrEnum):
+    WORLD = "world"
+    EXPERIENCE = "experience"
+    PREFERENCE = "preference"
+    PROCEDURE = "procedure"
+
+
+class MemoryStatus(StrEnum):
+    ACTIVE = "active"
+    INVALIDATED = "invalidated"
+    DELETED = "deleted"
+
+
+class ExtractStatus(StrEnum):
+    PENDING = "pending"
+    PROCESSING = "processing"
+    DONE = "done"
+    FAILED = "failed"
+
+
+class AclPermission(StrEnum):
+    READ = "read"
+    WRITE = "write"
+    ADMIN = "admin"
+
+
+class UriTier(StrEnum):
+    L0 = "L0"  # .abstract one-line summary
+    L1 = "L1"  # .overview structured summary
+    L2 = "L2"  # full content & provenance
+
+
+class RequestContext(BaseModel):
+    """Zero-trust identity envelope injected by gateway / auth middleware."""
+
+    tenant_id: str = "local"
+    user_id: str = "owner"
+    agent_id: str = "default"
+    roles: list[str] = Field(default_factory=lambda: ["owner"])
+
+
+class SpaceRecord(BaseModel):
+    id: str
+    tenant_id: str
+    kind: SpaceKind = SpaceKind.PERSONAL
+    owner_id: str
+    default_visibility: Visibility = Visibility.PRIVATE
+    config: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class AclEntry(BaseModel):
+    id: str
+    tenant_id: str
+    space_id: str
+    resource_uri_prefix: str = "mem://"
+    principal_id: str
+    role: str = "member"
+    permission: AclPermission = AclPermission.READ
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class MemorySource(BaseModel):
+    id: str
+    tenant_id: str
+    space_id: str
+    subject_id: str = "owner"
+    agent_id: str = "default"
+    kind: str = "conversation"
+    external_ref: str | None = None
+    content: str
+    content_hash: str
+    pii_redacted: bool = False
+    matched_guard_rules: list[str] = Field(default_factory=list)
+    trust_level: str = "normal"
+    visibility: Visibility = Visibility.PRIVATE
+    uri_hint: str | None = None
+    occurred_at: datetime = Field(default_factory=utc_now)
+    operation_id: str = ""
+    extract_status: ExtractStatus = ExtractStatus.PENDING
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utc_now)
+    deleted_at: datetime | None = None
+
+
+class MemoryItem(BaseModel):
+    id: str
+    tenant_id: str
+    space_id: str
+    user_id: str
+    agent_id: str = "default"
+    visibility: Visibility = Visibility.PRIVATE
+    uri_path: str
+    layer: MemoryLayer = MemoryLayer.L1_FACT
+    fact_type: FactType = FactType.WORLD
+    text: str
+    summary_l0: str = ""
+    content_hash: str = ""
+    fts_tokens: str = ""
+    attrs: dict[str, Any] = Field(default_factory=dict)
+
+    # Bi-temporal timeline (Graphiti + Hindsight mentioned_at)
+    valid_from: datetime = Field(default_factory=utc_now)
+    valid_to: datetime | None = None
+    recorded_at: datetime = Field(default_factory=utc_now)
+    expired_at: datetime | None = None
+    mentioned_at: datetime = Field(default_factory=utc_now)
+
+    confidence: float = 0.85
+    proof_count: int = 1
+    status: MemoryStatus = MemoryStatus.ACTIVE
+    source_ids: list[str] = Field(default_factory=list)
+    extractor_model: str = ""
+    prompt_version: str = "v1"
+    version: int = 1
+
+
+class MemoryRevision(BaseModel):
+    id: str
+    tenant_id: str
+    memory_id: str
+    action: str
+    reason: str = ""
+    actor_id: str = "system"
+    before_json: dict[str, Any] | None = None
+    after_json: dict[str, Any] | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class ExtractedFact(BaseModel):
+    text: str
+    summary_l0: str = ""
+    fact_type: FactType = FactType.WORLD
+    uri_subpath: str = "experiences"
+    valid_from: datetime | None = None
+    confidence: float = 0.85
+    supersedes_indices: list[int] = Field(default_factory=list)
+
+
+class ExtractionResult(BaseModel):
+    add: list[ExtractedFact] = Field(default_factory=list)
+    invalidate_indices: list[int] = Field(default_factory=list)
+    profile_static: list[str] = Field(default_factory=list)
+    profile_dynamic: list[str] = Field(default_factory=list)
+
+
+class UserProfile(BaseModel):
+    """Supermemory + Memobase dual-layer fast-path profile (~50ms read)."""
+
+    tenant_id: str
+    space_id: str
+    subject_id: str
+    static_facts: list[str] = Field(default_factory=list)
+    dynamic_context: list[str] = Field(default_factory=list)
+    rendered_md: str = ""
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class RetainRequest(BaseModel):
+    content: str
+    kind: str = "conversation"
+    subject_id: str | None = None
+    visibility: Visibility = Visibility.PRIVATE
+    uri_hint: str | None = None
+    occurred_at: datetime | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class RetainResponse(BaseModel):
+    operation_id: str
+    source_id: str
+    status: str = "accepted"
+    pii_redacted: bool = False
+    deduplicated: bool = False
+    matched_rules: list[str] = Field(default_factory=list)
+
+
+class RecallRequest(BaseModel):
+    query: str
+    subject_id: str | None = None
+    as_of: datetime | None = None
+    budget_tokens: int = 2048
+    top_k: int = 10
+    include_profile: bool = True
+    uri_prefix: str | None = None
+
+
+class RecallResponse(BaseModel):
+    profile: UserProfile | None = None
+    items: list[MemoryItem] = Field(default_factory=list)
+    used_tokens_estimate: int = 0
+    degraded: bool = False

@@ -1,0 +1,7 @@
+{
+  "name": "memohub",
+  "version": "0.1.0",
+  "description": "Portable Agent Plugins 1.0 package for MemoHub: governable personal & team memory via MCP + SKILL.md.",
+  "skills": ["skills/memohub-memory"],
+  "mcp": "mcp.json"
+}

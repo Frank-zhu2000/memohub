@@ -1,0 +1,164 @@
+"""FastAPI main application for MemoHub Core (Dual-Mode Personal & Team/Infra)."""
+
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from typing import Annotated
+
+import uvicorn
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from pydantic import BaseModel
+
+from memohub import __version__
+from memohub.api.compat_mem0 import build_mem0_router
+from memohub.config import settings
+from memohub.core.engine import MemoHubEngine
+from memohub.core.guard import WriteGuard
+from memohub.core.llm_router import ModelRouter
+from memohub.core.uri_projector import UriProjector
+from memohub.models import (
+    RecallRequest,
+    RecallResponse,
+    RequestContext,
+    RetainRequest,
+    RetainResponse,
+    UriTier,
+    UserProfile,
+)
+from memohub.storage import PostgresRepository, SqliteRepository
+
+
+def _create_engine() -> MemoHubEngine:
+    repo = (
+        PostgresRepository(settings.postgres_dsn)
+        if settings.mode == "team"
+        else SqliteRepository(settings.sqlite_path)
+    )
+    return MemoHubEngine(
+        cfg=settings,
+        repo=repo,
+        guard=WriteGuard(),
+        router=ModelRouter(settings),
+        projector=UriProjector(
+            export_dir=settings.md_export_dir,
+            enable_local_md=(settings.mode == "personal" and settings.enable_md_projection),
+        ),
+    )
+
+
+_engine = _create_engine()
+
+
+def get_engine() -> MemoHubEngine:
+    return _engine
+
+
+def get_request_context(
+    authorization: str | None = Header(default=None),
+    x_tenant_id: str = Header(default="local"),
+    x_user_id: str = Header(default="owner"),
+    x_agent_id: str = Header(default="default"),
+) -> RequestContext:
+    """Zero-trust identity extraction: team mode requires valid Bearer API key."""
+    if settings.mode == "team" and settings.api_key:
+        if authorization != f"Bearer {settings.api_key}":
+            raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    return RequestContext(tenant_id=x_tenant_id, user_id=x_user_id, agent_id=x_agent_id)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await _engine.repo.init_schema()
+    yield
+
+
+app = FastAPI(title="MemoHub Core API", version=__version__, lifespan=lifespan)
+app.include_router(build_mem0_router(get_engine, get_request_context))
+
+
+class InvalidatePayload(BaseModel):
+    valid_to: datetime | None = None
+    reason: str = ""
+
+
+@app.get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok", "mode": settings.mode, "version": __version__}
+
+
+EngineDep = Annotated[MemoHubEngine, Depends(get_engine)]
+ContextDep = Annotated[RequestContext, Depends(get_request_context)]
+
+
+@app.post("/v1/spaces/{space_id}/retain", status_code=202, response_model=RetainResponse)
+async def retain(
+    space_id: str,
+    req: RetainRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> RetainResponse:
+    return await engine.retain(ctx, space_id, req)
+
+
+@app.get("/v1/spaces/{space_id}/profile/{subject_id}", response_model=UserProfile)
+async def get_profile(
+    space_id: str,
+    subject_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> UserProfile:
+    return await engine.get_profile(ctx, space_id, subject_id)
+
+
+@app.post("/v1/spaces/{space_id}/recall", response_model=RecallResponse)
+async def recall(
+    space_id: str,
+    req: RecallRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> RecallResponse:
+    return await engine.recall(ctx, space_id, req)
+
+
+@app.get("/v1/uri/read")
+async def read_uri(
+    space_id: Annotated[str, Query()],
+    engine: EngineDep,
+    ctx: ContextDep,
+    uri: Annotated[str, Query()] = "mem://",
+    tier: Annotated[UriTier, Query()] = UriTier.L1,
+) -> dict[str, str]:
+    content = await engine.browse_uri(ctx, space_id, uri, tier)
+    return {"uri": uri, "tier": tier.value, "content": content}
+
+
+@app.post("/v1/memories/{memory_id}:invalidate")
+async def invalidate_memory(
+    memory_id: str,
+    payload: InvalidatePayload,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> dict[str, bool]:
+    ts = payload.valid_to or datetime.now(UTC)
+    ok = await engine.invalidate(ctx, memory_id, ts, payload.reason)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return {"invalidated": True}
+
+
+@app.delete("/v1/subjects/{subject_id}/erasure")
+async def erase_subject(
+    subject_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    space_id: Annotated[str | None, Query()] = None,
+) -> dict[str, object]:
+    counts = await engine.erase_subject(ctx, space_id, subject_id)
+    return {"subject_id": subject_id, "erased": counts}
+
+
+def main() -> None:
+    uvicorn.run("memohub.api.app:app", host=settings.host, port=settings.port, reload=False)
+
+
+if __name__ == "__main__":
+    main()

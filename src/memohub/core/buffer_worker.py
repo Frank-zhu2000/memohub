@@ -1,0 +1,442 @@
+"""DB-backed Per-User Buffer worker: batch extraction, MD5 dedup, UUID->int guard & bi-temporal."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import re
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+from memohub.config import Settings
+from memohub.core.llm_router import ModelRouter
+from memohub.core.uri_projector import UriProjector
+from memohub.models import (
+    ExtractedFact,
+    ExtractStatus,
+    MemoryItem,
+    MemoryLayer,
+    MemorySource,
+    MemoryStatus,
+    RequestContext,
+    UserProfile,
+    Visibility,
+    utc_now,
+)
+from memohub.storage.base import StorageRepository
+
+logger = logging.getLogger(__name__)
+
+_BufferKey = tuple[str, str, str]
+
+_VISIBILITY_STRICTNESS: dict[Visibility, int] = {
+    Visibility.PRIVATE: 4,
+    Visibility.AGENT: 3,
+    Visibility.RESTRICTED: 2,
+    Visibility.TEAM: 1,
+}
+
+
+def _fact_md5(text: str) -> str:
+    """Canonicalize fact text and compute its MD5 digest for L1 deduplication."""
+    canonical = re.sub(r"\s+", " ", text.strip().lower())
+    return hashlib.md5(canonical.encode("utf-8")).hexdigest()
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _strictest_visibility(sources: list[MemorySource]) -> Visibility:
+    return max((s.visibility for s in sources), key=lambda v: _VISIBILITY_STRICTNESS[v])
+
+
+def _build_uri(
+    space_id: str,
+    subject_id: str,
+    fact: ExtractedFact,
+    memory_id: str,
+    sources: list[MemorySource],
+) -> str:
+    for src in reversed(sources):
+        if src.uri_hint and src.uri_hint.strip():
+            hint = src.uri_hint.strip()
+            return hint if hint.startswith("mem://") else f"mem://{hint.lstrip('/')}"
+    subpath = fact.uri_subpath.strip().strip("/") or "experiences"
+    if space_id == "personal" or space_id.startswith("personal:"):
+        return f"mem://personal/{subject_id}/memories/{subpath}/{memory_id}.md"
+    space_slug = space_id.split(":", 1)[1] if ":" in space_id else space_id
+    space_slug = space_slug.strip("/") or "default"
+    return f"mem://team/{space_slug}/{subpath}/{memory_id}.md"
+
+
+def _merge_profile_entries(
+    existing: list[str], incoming: list[str], max_items: int = 50
+) -> list[str]:
+    cleaned_incoming = [s.strip() for s in incoming if s and s.strip()]
+    incoming_set = set(cleaned_incoming)
+    merged: list[str] = []
+    seen: set[str] = set()
+    for raw in existing:
+        item = raw.strip()
+        if item and item not in incoming_set and item not in seen:
+            seen.add(item)
+            merged.append(item)
+    for item in cleaned_incoming:
+        if item not in seen:
+            seen.add(item)
+            merged.append(item)
+    return merged[-max_items:]
+
+
+def _render_profile_md(profile: UserProfile) -> str:
+    static_md = "\n".join(f"- {s}" for s in profile.static_facts) or "- (暂无)"
+    dynamic_md = "\n".join(f"- {d}" for d in profile.dynamic_context) or "- (暂无)"
+    return (
+        f"---\nsubject_id: {profile.subject_id}\nspace_id: {profile.space_id}\n"
+        f"updated_at: {profile.updated_at.isoformat()}\nsource_of_truth: memohub_db\n---\n\n"
+        f"# User Profile ({profile.subject_id})\n\n"
+        f"## Static Facts\n{static_md}\n\n"
+        f"## Dynamic Context\n{dynamic_md}\n"
+    )
+
+
+class ExtractionBufferWorker:
+    """Aggregates pending L0 sources per subject, deduplicates, and resolves bi-temporal facts."""
+
+    def __init__(
+        self,
+        cfg: Settings,
+        repo: StorageRepository,
+        router: ModelRouter,
+        projector: UriProjector,
+    ) -> None:
+        self.cfg = cfg
+        self.repo = repo
+        self.router = router
+        self.projector = projector
+        self._locks: dict[_BufferKey, tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
+        self._pending_counts: dict[_BufferKey, int] = {}
+        self._contexts: dict[_BufferKey, RequestContext] = {}
+        self._idle_timers: dict[
+            _BufferKey, tuple[asyncio.AbstractEventLoop, asyncio.TimerHandle]
+        ] = {}
+        self._queued_keys: set[_BufferKey] = set()
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._stopped = False
+
+    def _lock_for(self, key: _BufferKey) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        entry = self._locks.get(key)
+        if entry is None or entry[0] is not loop or entry[0].is_closed():
+            lock = asyncio.Lock()
+            self._locks[key] = (loop, lock)
+            return lock
+        return entry[1]
+
+    def _cancel_idle_timer(self, key: _BufferKey) -> None:
+        entry = self._idle_timers.pop(key, None)
+        if entry is None:
+            return
+        timer_loop, handle = entry
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        if current_loop is timer_loop:
+            handle.cancel()
+        elif not timer_loop.is_closed():
+            timer_loop.call_soon_threadsafe(handle.cancel)
+
+    def _on_idle_timer(self, ctx: RequestContext, space_id: str, subject_id: str) -> None:
+        key = (ctx.tenant_id, space_id, subject_id)
+        self._idle_timers.pop(key, None)
+        if not self._stopped:
+            self._schedule_flush(ctx, space_id, subject_id)
+
+    def _schedule_flush(self, ctx: RequestContext, space_id: str, subject_id: str) -> None:
+        if self._stopped:
+            return
+        key = (ctx.tenant_id, space_id, subject_id)
+        if key in self._queued_keys:
+            return
+        self._queued_keys.add(key)
+        task = asyncio.create_task(self._run_background_flush(ctx, space_id, subject_id))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _run_background_flush(
+        self, ctx: RequestContext, space_id: str, subject_id: str
+    ) -> None:
+        try:
+            await self.flush_subject(ctx, space_id, subject_id)
+        except Exception:
+            logger.exception(
+                "Background buffer flush failed for tenant=%s space=%s subject=%s",
+                ctx.tenant_id,
+                space_id,
+                subject_id,
+            )
+
+    async def start(self) -> None:
+        """Mark worker active and ready to schedule background flushes."""
+        self._stopped = False
+
+    async def stop(self) -> None:
+        """Cancel idle timers, wait for in-flight tasks, and flush remaining buffered keys."""
+        self._stopped = True
+        for key in list(self._idle_timers):
+            self._cancel_idle_timer(key)
+        if self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+        for key, ctx in list(self._contexts.items()):
+            if self._pending_counts.get(key, 0) > 0:
+                _, space_id, subject_id = key
+                try:
+                    await self.flush_subject(ctx, space_id, subject_id)
+                except Exception:
+                    logger.exception(
+                        "Shutdown flush failed for tenant=%s space=%s subject=%s",
+                        ctx.tenant_id,
+                        space_id,
+                        subject_id,
+                    )
+
+    async def notify_new_source(
+        self, ctx: RequestContext, space_id: str, subject_id: str
+    ) -> None:
+        """Track a newly persisted pending L0 source and trigger threshold or idle flush."""
+        key = (ctx.tenant_id, space_id, subject_id)
+        self._contexts[key] = ctx
+        self._pending_counts[key] = self._pending_counts.get(key, 0) + 1
+        if self._stopped:
+            return
+
+        threshold = max(1, self.cfg.buffer_turns)
+        if self._pending_counts[key] >= threshold:
+            self._cancel_idle_timer(key)
+            self._pending_counts[key] = 0
+            self._schedule_flush(ctx, space_id, subject_id)
+        elif self.cfg.buffer_flush_interval_s > 0:
+            self._cancel_idle_timer(key)
+            loop = asyncio.get_running_loop()
+            handle = loop.call_later(
+                self.cfg.buffer_flush_interval_s,
+                self._on_idle_timer,
+                ctx,
+                space_id,
+                subject_id,
+            )
+            self._idle_timers[key] = (loop, handle)
+
+    async def flush_subject(
+        self, ctx: RequestContext, space_id: str, subject_id: str
+    ) -> int:
+        """Drain all pending L0 sources for one subject with per-key lock coordination."""
+        key = (ctx.tenant_id, space_id, subject_id)
+        self._contexts[key] = ctx
+        lock = self._lock_for(key)
+        async with lock:
+            self._queued_keys.discard(key)
+            self._cancel_idle_timer(key)
+            self._pending_counts[key] = 0
+            claim_limit = max(self.cfg.buffer_turns * 4, 20)
+            total_written = 0
+            while True:
+                sources = await self.repo.claim_pending_sources(
+                    ctx.tenant_id, space_id, subject_id, limit=claim_limit
+                )
+                if not sources:
+                    break
+                total_written += await self._process_claimed_batch(
+                    ctx, space_id, subject_id, sources
+                )
+            return total_written
+
+    async def flush_all(self) -> int:
+        """Flush every buffered subject currently tracked by the worker."""
+        total = 0
+        for key, ctx in list(self._contexts.items()):
+            _, space_id, subject_id = key
+            total += await self.flush_subject(ctx, space_id, subject_id)
+        return total
+
+    def clear_subject(self, tenant_id: str, space_id: str | None, subject_id: str) -> None:
+        """Cancel idle timers and clear buffered counters for an erased subject."""
+        matching_keys = [
+            key
+            for key in set(self._contexts) | set(self._pending_counts) | set(self._idle_timers)
+            if key[0] == tenant_id
+            and key[2] == subject_id
+            and (space_id is None or key[1] == space_id)
+        ]
+        for key in matching_keys:
+            self._cancel_idle_timer(key)
+            self._pending_counts.pop(key, None)
+            self._contexts.pop(key, None)
+            self._queued_keys.discard(key)
+
+    async def _process_claimed_batch(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        subject_id: str,
+        sources: list[MemorySource],
+    ) -> int:
+        ordered = sorted(
+            sources,
+            key=lambda s: (_ensure_utc(s.occurred_at), _ensure_utc(s.created_at), s.id),
+        )
+        untrusted_ids = [s.id for s in ordered if s.trust_level == "untrusted"]
+        if untrusted_ids:
+            await self.repo.mark_sources_status(untrusted_ids, ExtractStatus.DONE)
+
+        trusted = [s for s in ordered if s.trust_level != "untrusted"]
+        if not trusted:
+            return 0
+
+        trusted_ids = [s.id for s in trusted]
+        try:
+            existing_items = await self.repo.list_active_memories_for_subject(
+                ctx, space_id, subject_id, limit=50
+            )
+            index_to_item: dict[int, MemoryItem] = {
+                idx: item for idx, item in enumerate(existing_items, start=1)
+            }
+            existing_indexed = [(idx, item.text) for idx, item in index_to_item.items()]
+
+            combined_text = "\n".join(s.content for s in trusted)
+            batch_valid_from = max(_ensure_utc(s.occurred_at) for s in trusted)
+            result = await self.router.extract_facts_and_profile(
+                combined_text,
+                existing_indexed,
+                reference_time=batch_valid_from,
+            )
+
+            # Validate 1..N integer indices and ignore out-of-range/hallucinated indices.
+            invalidation_times: dict[int, datetime] = {}
+            for raw_idx in result.invalidate_indices:
+                if (
+                    isinstance(raw_idx, int)
+                    and not isinstance(raw_idx, bool)
+                    and raw_idx in index_to_item
+                ):
+                    invalidation_times.setdefault(raw_idx, batch_valid_from)
+            for fact in result.add:
+                fact_vf = (
+                    _ensure_utc(fact.valid_from)
+                    if fact.valid_from is not None
+                    else batch_valid_from
+                )
+                for raw_idx in fact.supersedes_indices:
+                    if (
+                        isinstance(raw_idx, int)
+                        and not isinstance(raw_idx, bool)
+                        and raw_idx in index_to_item
+                    ):
+                        invalidation_times[raw_idx] = fact_vf
+
+            for idx, valid_to_dt in invalidation_times.items():
+                target = index_to_item[idx]
+                await self.repo.invalidate_memory(
+                    ctx,
+                    target.id,
+                    valid_to=valid_to_dt,
+                    reason="superseded_by_new_fact",
+                )
+
+            # Dual-layer L1 MD5 deduplication: within-batch first, then DB active hash lookup.
+            seen_batch_hashes: set[str] = set()
+            deduped_facts: list[tuple[str, ExtractedFact]] = []
+            for fact in result.add:
+                cleaned_text = fact.text.strip()
+                if not cleaned_text:
+                    continue
+                fact_hash = _fact_md5(cleaned_text)
+                if fact_hash in seen_batch_hashes:
+                    continue
+                seen_batch_hashes.add(fact_hash)
+                deduped_facts.append((fact_hash, fact))
+
+            written_count = 0
+            facts_to_insert: list[tuple[str, ExtractedFact]] = []
+            for fact_hash, fact in deduped_facts:
+                existing_match = await self.repo.find_active_by_hash(
+                    ctx, space_id, subject_id, fact_hash
+                )
+                if existing_match is not None:
+                    await self.repo.reinforce_memory(ctx, existing_match.id, trusted_ids)
+                    written_count += 1
+                else:
+                    facts_to_insert.append((fact_hash, fact))
+
+            if facts_to_insert:
+                vectors = await self.router.embed([f.text.strip() for _, f in facts_to_insert])
+                visibility = _strictest_visibility(trusted)
+                extractor_model = getattr(self.router, "model_name", self.cfg.llm_model)
+                agent_id = trusted[-1].agent_id or ctx.agent_id
+                now = utc_now()
+                for (fact_hash, fact), vec in zip(facts_to_insert, vectors, strict=True):
+                    cleaned_text = fact.text.strip()
+                    memory_id = f"mem_{uuid.uuid4().hex[:12]}"
+                    valid_from = (
+                        _ensure_utc(fact.valid_from)
+                        if fact.valid_from is not None
+                        else batch_valid_from
+                    )
+                    item = MemoryItem(
+                        id=memory_id,
+                        tenant_id=ctx.tenant_id,
+                        space_id=space_id,
+                        user_id=subject_id,
+                        agent_id=agent_id,
+                        visibility=visibility,
+                        uri_path=_build_uri(space_id, subject_id, fact, memory_id, trusted),
+                        layer=MemoryLayer.L1_FACT,
+                        fact_type=fact.fact_type,
+                        text=cleaned_text,
+                        summary_l0=fact.summary_l0.strip() or cleaned_text[:80],
+                        content_hash=fact_hash,
+                        valid_from=valid_from,
+                        recorded_at=now,
+                        mentioned_at=batch_valid_from,
+                        confidence=fact.confidence,
+                        proof_count=1,
+                        status=MemoryStatus.ACTIVE,
+                        source_ids=trusted_ids,
+                        extractor_model=extractor_model,
+                        prompt_version=self.cfg.prompt_version,
+                        version=1,
+                    )
+                    await self.repo.upsert_memory(ctx, item, vec)
+                    written_count += 1
+
+            if result.profile_static or result.profile_dynamic:
+                profile = await self.repo.get_profile(ctx, space_id, subject_id)
+                if profile is None:
+                    profile = UserProfile(
+                        tenant_id=ctx.tenant_id,
+                        space_id=space_id,
+                        subject_id=subject_id,
+                    )
+                profile.static_facts = _merge_profile_entries(
+                    profile.static_facts, result.profile_static
+                )
+                profile.dynamic_context = _merge_profile_entries(
+                    profile.dynamic_context, result.profile_dynamic
+                )
+                profile.updated_at = utc_now()
+                profile.rendered_md = _render_profile_md(profile)
+                saved_profile = await self.repo.save_profile(ctx, profile)
+                if self.cfg.mode == "personal":
+                    self.projector.sync_personal_profile_md(saved_profile)
+
+            await self.repo.mark_sources_status(trusted_ids, ExtractStatus.DONE)
+            return written_count
+        except Exception:
+            await self.repo.mark_sources_status(trusted_ids, ExtractStatus.FAILED)
+            raise

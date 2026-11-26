@@ -6,6 +6,7 @@ import hashlib
 import math
 import re
 from collections.abc import Callable
+from datetime import datetime
 
 from memohub.models import ExtractedFact, ExtractionResult, FactType
 
@@ -41,6 +42,7 @@ class FakeModelRouter:
         self.model_name = model_name
         self.embed_calls: list[list[str]] = []
         self.extract_calls: list[tuple[str, list[tuple[int, str]]]] = []
+        self.extract_reference_times: list[datetime | None] = []
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         self.embed_calls.append(list(texts))
@@ -50,7 +52,9 @@ class FakeModelRouter:
         self,
         conversation_text: str,
         existing_indexed_facts: list[tuple[int, str]],
+        reference_time: datetime | None = None,
     ) -> ExtractionResult:
+        self.extract_reference_times.append(reference_time)
         self.extract_calls.append((conversation_text, list(existing_indexed_facts)))
         if self.extractor is not None:
             return self.extractor(conversation_text, existing_indexed_facts)

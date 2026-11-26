@@ -5,7 +5,8 @@ from datetime import UTC, datetime
 from typing import Annotated
 
 import uvicorn
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from memohub import __version__
@@ -15,7 +16,9 @@ from memohub.core.engine import MemoHubEngine
 from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
 from memohub.core.uri_projector import UriProjector
+from memohub.exceptions import ConfigurationError, WriteBlockedError
 from memohub.models import (
+    MemorySource,
     RecallRequest,
     RecallResponse,
     RequestContext,
@@ -29,14 +32,14 @@ from memohub.storage import PostgresRepository, SqliteRepository
 
 def _create_engine() -> MemoHubEngine:
     repo = (
-        PostgresRepository(settings.postgres_dsn)
+        PostgresRepository(settings.postgres_dsn, embedding_dim=settings.embedding_dim)
         if settings.mode == "team"
-        else SqliteRepository(settings.sqlite_path)
+        else SqliteRepository(settings.sqlite_path, embedding_dim=settings.embedding_dim)
     )
     return MemoHubEngine(
         cfg=settings,
         repo=repo,
-        guard=WriteGuard(),
+        guard=WriteGuard(block_prompt_injection=settings.block_prompt_injection),
         router=ModelRouter(settings),
         projector=UriProjector(
             export_dir=settings.md_export_dir,
@@ -68,11 +71,34 @@ def get_request_context(
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await _engine.repo.init_schema()
-    yield
+    await _engine.start()
+    try:
+        yield
+    finally:
+        await _engine.stop()
+        await _engine.repo.close()
 
 
 app = FastAPI(title="MemoHub Core API", version=__version__, lifespan=lifespan)
 app.include_router(build_mem0_router(get_engine, get_request_context))
+
+
+@app.exception_handler(WriteBlockedError)
+async def handle_write_blocked(_request: Request, exc: WriteBlockedError) -> JSONResponse:
+    return JSONResponse(
+        status_code=422,
+        content={"detail": str(exc), "matched_rules": exc.matched_rules},
+    )
+
+
+@app.exception_handler(ConfigurationError)
+async def handle_configuration_error(_request: Request, exc: ConfigurationError) -> JSONResponse:
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
+@app.exception_handler(PermissionError)
+async def handle_permission_error(_request: Request, exc: PermissionError) -> JSONResponse:
+    return JSONResponse(status_code=403, content={"detail": str(exc)})
 
 
 class InvalidatePayload(BaseModel):
@@ -129,6 +155,15 @@ async def read_uri(
 ) -> dict[str, str]:
     content = await engine.browse_uri(ctx, space_id, uri, tier)
     return {"uri": uri, "tier": tier.value, "content": content}
+
+
+@app.get("/v1/memories/{memory_id}/provenance", response_model=list[MemorySource])
+async def get_memory_provenance(
+    memory_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> list[MemorySource]:
+    return await engine.get_provenance(ctx, memory_id)
 
 
 @app.post("/v1/memories/{memory_id}:invalidate")

@@ -1,25 +1,42 @@
-"""MemoHubEngine: orchestrates retain (202 async), fast-path profile, hybrid recall & erasure."""
+"""MemoHubEngine: orchestrates retain (202 async), buffer flush, fast-path profile & recall."""
+
+from __future__ import annotations
 
 import hashlib
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 
 from memohub.config import Settings
+from memohub.core.buffer_worker import ExtractionBufferWorker
 from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
 from memohub.core.uri_projector import UriProjector
 from memohub.models import (
-    MemoryItem,
+    ExtractStatus,
     MemorySource,
     RecallRequest,
     RecallResponse,
     RequestContext,
     RetainRequest,
     RetainResponse,
+    SpaceKind,
+    SpaceRecord,
     UriTier,
     UserProfile,
+    Visibility,
+    utc_now,
 )
 from memohub.storage.base import StorageRepository
+
+
+def _infer_space_defaults(space_id: str) -> tuple[SpaceKind, Visibility]:
+    if space_id.startswith("team:"):
+        return SpaceKind.TEAM, Visibility.TEAM
+    if space_id.startswith("project:"):
+        return SpaceKind.PROJECT, Visibility.TEAM
+    if space_id.startswith("infra:"):
+        return SpaceKind.INFRA, Visibility.TEAM
+    return SpaceKind.PERSONAL, Visibility.PRIVATE
 
 
 class MemoHubEngine:
@@ -38,47 +55,85 @@ class MemoHubEngine:
         self.guard = guard
         self.router = router
         self.projector = projector
+        self.worker = ExtractionBufferWorker(cfg, repo, router, projector)
+
+    async def start(self) -> None:
+        """Start background extraction worker lifecycle."""
+        await self.worker.start()
+
+    async def stop(self) -> None:
+        """Gracefully stop background extraction worker and drain pending buffers."""
+        await self.worker.stop()
 
     async def retain(
         self, ctx: RequestContext, space_id: str, req: RetainRequest
     ) -> RetainResponse:
         guarded = self.guard.inspect_and_redact(req.content)
+        space_kind, default_vis = _infer_space_defaults(space_id)
+        await self.repo.ensure_space(
+            ctx,
+            SpaceRecord(
+                id=space_id,
+                tenant_id=ctx.tenant_id,
+                kind=space_kind,
+                owner_id=ctx.user_id,
+                default_visibility=default_vis,
+            ),
+        )
+
+        subject = req.subject_id or ctx.user_id
+        occurred_at = req.occurred_at or utc_now()
+        if occurred_at.tzinfo is None:
+            occurred_at = occurred_at.replace(tzinfo=UTC)
+        else:
+            occurred_at = occurred_at.astimezone(UTC)
+
+        operation_id = f"op_{uuid.uuid4().hex[:12]}"
         content_hash = hashlib.md5(guarded.sanitized_text.encode("utf-8")).hexdigest()
         source = MemorySource(
             id=f"src_{uuid.uuid4().hex[:12]}",
             tenant_id=ctx.tenant_id,
             space_id=space_id,
+            subject_id=subject,
+            agent_id=ctx.agent_id,
             kind=req.kind,
             content=guarded.sanitized_text,
             content_hash=content_hash,
             pii_redacted=guarded.redacted,
-        )
-        await self.repo.save_source(ctx, source)
-
-        # MVP skeleton: immediate L1 placeholder; Week 1 replaces with async buffer worker
-        subject = req.subject_id or ctx.user_id
-        uri_path = req.uri_hint or f"mem://personal/{subject}/memories/experiences/{source.id}.md"
-        embedding = (await self.router.embed([guarded.sanitized_text]))[0]
-        item = MemoryItem(
-            id=f"mem_{uuid.uuid4().hex[:12]}",
-            tenant_id=ctx.tenant_id,
-            space_id=space_id,
-            user_id=subject,
-            agent_id=ctx.agent_id,
+            matched_guard_rules=list(guarded.matched_rules),
+            trust_level=guarded.trust_level,
             visibility=req.visibility,
-            uri_path=uri_path,
-            text=guarded.sanitized_text,
-            summary_l0=guarded.sanitized_text[:80],
-            source_ids=[source.id],
+            uri_hint=req.uri_hint,
+            occurred_at=occurred_at,
+            operation_id=operation_id,
+            extract_status=ExtractStatus.PENDING,
+            metadata=dict(req.metadata),
         )
-        await self.repo.upsert_memory(ctx, item, embedding)
+        saved_source, created = await self.repo.save_source(ctx, source)
+        if created:
+            await self.worker.notify_new_source(ctx, space_id, subject)
 
         return RetainResponse(
-            operation_id=f"op_{uuid.uuid4().hex[:12]}",
-            source_id=source.id,
+            operation_id=saved_source.operation_id or operation_id,
+            source_id=saved_source.id,
             status="accepted",
             pii_redacted=guarded.redacted,
+            deduplicated=not created,
+            matched_rules=list(guarded.matched_rules),
         )
+
+    async def flush_buffer(
+        self, ctx: RequestContext, space_id: str, subject_id: str | None = None
+    ) -> int:
+        """Synchronously flush all pending L0 sources for the subject."""
+        target_subject = subject_id or ctx.user_id
+        return await self.worker.flush_subject(ctx, space_id, target_subject)
+
+    async def get_provenance(
+        self, ctx: RequestContext, memory_id: str
+    ) -> list[MemorySource]:
+        """Return L0 source records supporting a memory item (enforcing ACL)."""
+        return await self.repo.get_provenance(ctx, memory_id)
 
     async def get_profile(
         self, ctx: RequestContext, space_id: str, subject_id: str
@@ -124,4 +179,6 @@ class MemoHubEngine:
     async def erase_subject(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
-        return await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
+        counts = await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
+        self.worker.clear_subject(ctx.tenant_id, space_id, subject_id)
+        return counts

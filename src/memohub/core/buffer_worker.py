@@ -118,9 +118,10 @@ def _build_uri(
     return f"mem://team/{space_slug}/{subpath}/{memory_id}.md"
 
 
-def _merge_profile_entries(
+def merge_profile_entries(
     existing: list[str], incoming: list[str], max_items: int = 50
 ) -> list[str]:
+    """Deduplicate and merge incoming profile bullets onto existing entries."""
     cleaned_incoming = [s.strip() for s in incoming if s and s.strip()]
     incoming_set = set(cleaned_incoming)
     merged: list[str] = []
@@ -135,18 +136,6 @@ def _merge_profile_entries(
             seen.add(item)
             merged.append(item)
     return merged[-max_items:]
-
-
-def _render_profile_md(profile: UserProfile) -> str:
-    static_md = "\n".join(f"- {s}" for s in profile.static_facts) or "- (暂无)"
-    dynamic_md = "\n".join(f"- {d}" for d in profile.dynamic_context) or "- (暂无)"
-    return (
-        f"---\nsubject_id: {profile.subject_id}\nspace_id: {profile.space_id}\n"
-        f"updated_at: {profile.updated_at.isoformat()}\nsource_of_truth: memohub_db\n---\n\n"
-        f"# User Profile ({profile.subject_id})\n\n"
-        f"## Static Facts\n{static_md}\n\n"
-        f"## Dynamic Context\n{dynamic_md}\n"
-    )
 
 
 class ExtractionBufferWorker:
@@ -680,14 +669,14 @@ class ExtractionBufferWorker:
                     space_id=space_id,
                     subject_id=subject_id,
                 )
-                profile.static_facts = _merge_profile_entries(
+                profile.static_facts = merge_profile_entries(
                     profile.static_facts, result.profile_static
                 )
-                profile.dynamic_context = _merge_profile_entries(
+                profile.dynamic_context = merge_profile_entries(
                     profile.dynamic_context, result.profile_dynamic
                 )
                 profile.updated_at = utc_now()
-                profile.rendered_md = _render_profile_md(profile)
+                profile.rendered_md = self.projector.render_profile_md(profile)
                 try:
                     saved_profile = await self.repo.save_profile(actor_ctx, profile)
                 except PermissionError:

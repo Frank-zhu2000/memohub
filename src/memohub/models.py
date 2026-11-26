@@ -2,7 +2,7 @@
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -209,6 +209,42 @@ class RetainResponse(BaseModel):
     matched_rules: list[str] = Field(default_factory=list)
 
 
+class RecallFilters(BaseModel):
+    fact_types: list[FactType] | None = None
+    visibilities: list[Visibility] | None = None
+    min_confidence: float | None = None
+
+
+class UriNode(BaseModel):
+    uri: str
+    name: str
+    kind: Literal["dir", "file"]
+    item_count: int = 0
+    abstract_l0: str = ""
+    memory_id: str | None = None
+
+
+class ProfileUpdateRequest(BaseModel):
+    static_facts: list[str] = Field(default_factory=list)
+    dynamic_context: list[str] = Field(default_factory=list)
+    merge: bool = False
+
+
+class AclGrantRequest(BaseModel):
+    principal_id: str
+    resource_uri_prefix: str = "mem://"
+    role: str = "member"
+    permission: AclPermission = AclPermission.READ
+
+
+class MdSyncResponse(BaseModel):
+    profile: UserProfile
+    source_id: str
+    pii_redacted: bool = False
+    matched_rules: list[str] = Field(default_factory=list)
+    synced_files: list[str] = Field(default_factory=list)
+
+
 class RecallRequest(BaseModel):
     query: str
     subject_id: str | None = None
@@ -217,6 +253,7 @@ class RecallRequest(BaseModel):
     top_k: int = 10
     include_profile: bool = True
     uri_prefix: str | None = None
+    filters: RecallFilters | None = None
 
 
 class RecallResponse(BaseModel):
@@ -224,3 +261,5 @@ class RecallResponse(BaseModel):
     items: list[MemoryItem] = Field(default_factory=list)
     used_tokens_estimate: int = 0
     degraded: bool = False
+    truncated_count: int = 0
+    latency_ms: float = 0.0

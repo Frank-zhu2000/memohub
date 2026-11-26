@@ -18,7 +18,11 @@ from memohub.core.llm_router import ModelRouter
 from memohub.core.uri_projector import UriProjector
 from memohub.exceptions import ConfigurationError, WriteBlockedError
 from memohub.models import (
+    AclEntry,
+    AclGrantRequest,
+    MemoryRevision,
     MemorySource,
+    ProfileUpdateRequest,
     RecallRequest,
     RecallResponse,
     RequestContext,
@@ -48,10 +52,13 @@ def _create_engine() -> MemoHubEngine:
     )
 
 
-_engine = _create_engine()
+_engine: MemoHubEngine | None = None
 
 
 def get_engine() -> MemoHubEngine:
+    global _engine
+    if _engine is None:
+        _engine = _create_engine()
     return _engine
 
 
@@ -69,14 +76,21 @@ def get_request_context(
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
-    await _engine.repo.init_schema()
-    await _engine.start()
+async def lifespan(app: FastAPI):
+    if get_engine in app.dependency_overrides:
+        yield
+        return
+    engine = get_engine()
+    await engine.repo.init_schema()
+    await engine.start()
     try:
         yield
     finally:
-        await _engine.stop()
-        await _engine.repo.close()
+        await engine.stop()
+        await engine.repo.close()
+        global _engine
+        if _engine is engine:
+            _engine = None
 
 
 app = FastAPI(title="MemoHub Core API", version=__version__, lifespan=lifespan)
@@ -135,6 +149,36 @@ async def get_profile(
     return await engine.get_profile(ctx, space_id, subject_id)
 
 
+@app.put("/v1/spaces/{space_id}/profile/{subject_id}", response_model=UserProfile)
+async def update_profile(
+    space_id: str,
+    subject_id: str,
+    req: ProfileUpdateRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> UserProfile:
+    return await engine.update_profile(ctx, space_id, subject_id, req)
+
+
+@app.post("/v1/spaces/{space_id}/acl", response_model=AclEntry)
+async def grant_acl(
+    space_id: str,
+    req: AclGrantRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> AclEntry:
+    return await engine.grant_acl(ctx, space_id, req)
+
+
+@app.get("/v1/spaces/{space_id}/acl", response_model=list[AclEntry])
+async def list_acl(
+    space_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> list[AclEntry]:
+    return await engine.list_acl(ctx, space_id)
+
+
 @app.post("/v1/spaces/{space_id}/recall", response_model=RecallResponse)
 async def recall(
     space_id: str,
@@ -164,6 +208,15 @@ async def get_memory_provenance(
     ctx: ContextDep,
 ) -> list[MemorySource]:
     return await engine.get_provenance(ctx, memory_id)
+
+
+@app.get("/v1/memories/{memory_id}/revisions", response_model=list[MemoryRevision])
+async def get_memory_revisions(
+    memory_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> list[MemoryRevision]:
+    return await engine.get_revisions(ctx, memory_id)
 
 
 @app.post("/v1/memories/{memory_id}:invalidate")

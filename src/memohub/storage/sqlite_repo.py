@@ -35,6 +35,7 @@ from memohub.models import (
 )
 from memohub.storage.base import (
     StorageRepository,
+    eval_acl_manage_access,
     eval_profile_write_access,
     eval_space_write_access,
 )
@@ -235,8 +236,20 @@ class SqliteRepository(StorageRepository):
         self.db_path = Path(db_path)
         self.embedding_dim = int(embedding_dim)
         self._conn: sqlite3.Connection | None = None
-        self._async_lock = asyncio.Lock()
+        self._async_lock: tuple[asyncio.AbstractEventLoop, asyncio.Lock] | None = None
         self._thread_lock = threading.RLock()
+
+    def _get_async_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if (
+            self._async_lock is None
+            or self._async_lock[0] is not loop
+            or self._async_lock[0].is_closed()
+        ):
+            lock = asyncio.Lock()
+            self._async_lock = (loop, lock)
+            return lock
+        return self._async_lock[1]
 
     def _require_conn(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -298,7 +311,7 @@ class SqliteRepository(StorageRepository):
         return [_row_to_item(r, prov_map.get(r["id"], [])) for r in rows]
 
     async def init_schema(self) -> None:
-        async with self._async_lock:
+        async with self._get_async_lock():
             with self._thread_lock:
                 if self._conn is not None:
                     return
@@ -332,7 +345,7 @@ class SqliteRepository(StorageRepository):
                 self._conn = conn
 
     async def close(self) -> None:
-        async with self._async_lock:
+        async with self._get_async_lock():
             with self._thread_lock:
                 if self._conn is not None:
                     self._conn.close()
@@ -341,7 +354,7 @@ class SqliteRepository(StorageRepository):
     async def ensure_space(self, ctx: RequestContext, space: SpaceRecord) -> SpaceRecord:
         if space.tenant_id != ctx.tenant_id:
             raise PermissionError("Cross-tenant space operation denied")
-        async with self._async_lock:
+        async with self._get_async_lock():
             with self._tx() as conn:
                 conn.execute(
                     """
@@ -399,8 +412,14 @@ class SqliteRepository(StorageRepository):
     async def grant_acl(self, ctx: RequestContext, entry: AclEntry) -> AclEntry:
         if entry.tenant_id != ctx.tenant_id:
             raise PermissionError("Cross-tenant ACL grant denied")
-        async with self._async_lock:
+        async with self._get_async_lock():
             with self._tx() as conn:
+                space_row = conn.execute(
+                    "SELECT kind, owner_id FROM spaces WHERE tenant_id = ? AND id = ? LIMIT 1",
+                    (ctx.tenant_id, entry.space_id),
+                ).fetchone()
+                if not eval_acl_manage_access(ctx, entry.space_id, space_row):
+                    raise PermissionError(f"ACL grant denied for space {entry.space_id!r}")
                 conn.execute(
                     """
                     INSERT INTO memory_acl (
@@ -437,12 +456,30 @@ class SqliteRepository(StorageRepository):
                 assert row is not None
                 return _row_to_acl(row)
 
+    async def list_acl(self, ctx: RequestContext, space_id: str) -> list[AclEntry]:
+        with self._read_conn() as conn:
+            space_row = conn.execute(
+                "SELECT kind, owner_id FROM spaces WHERE tenant_id = ? AND id = ? LIMIT 1",
+                (ctx.tenant_id, space_id),
+            ).fetchone()
+            if not eval_acl_manage_access(ctx, space_id, space_row):
+                raise PermissionError(f"ACL list denied for space {space_id!r}")
+            rows = conn.execute(
+                """
+                SELECT * FROM memory_acl
+                WHERE tenant_id = ? AND space_id = ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (ctx.tenant_id, space_id),
+            ).fetchall()
+            return [_row_to_acl(r) for r in rows]
+
     async def save_source(
         self, ctx: RequestContext, source: MemorySource
     ) -> tuple[MemorySource, bool]:
         if source.tenant_id != ctx.tenant_id:
             raise PermissionError("Cross-tenant source write denied")
-        async with self._async_lock:
+        async with self._get_async_lock():
             with self._tx() as conn:
                 existing = conn.execute(
                     """
@@ -495,7 +532,7 @@ class SqliteRepository(StorageRepository):
     ) -> list[MemorySource]:
         if limit <= 0:
             return []
-        async with self._async_lock:
+        async with self._get_async_lock():
             with self._tx() as conn:
                 rows = conn.execute(
                     """
@@ -534,7 +571,7 @@ class SqliteRepository(StorageRepository):
     ) -> None:
         if not source_ids:
             return None
-        async with self._async_lock:
+        async with self._get_async_lock():
             with self._tx() as conn:
                 placeholders = ",".join("?" for _ in source_ids)
                 if tenant_id is not None:
@@ -605,7 +642,7 @@ class SqliteRepository(StorageRepository):
     ) -> MemoryItem | None:
         acl_sql, acl_params = _acl_clause(ctx, write=True)
         now_iso = _iso(utc_now())
-        async with self._async_lock:
+        async with self._get_async_lock():
             with self._tx() as conn:
                 row = conn.execute(
                     f"""
@@ -678,7 +715,7 @@ class SqliteRepository(StorageRepository):
         now_iso = _iso(utc_now())
         serialized_vec = sqlite_vec.serialize_float32(embedding)
 
-        async with self._async_lock:
+        async with self._get_async_lock():
             with self._tx() as conn:
                 existing = conn.execute(
                     "SELECT * FROM memory_items WHERE id = ?",
@@ -850,7 +887,7 @@ class SqliteRepository(StorageRepository):
         acl_sql, acl_params = _acl_clause(ctx, write=True)
         valid_to_iso = _iso(valid_to)
         expired_iso = _iso(utc_now())
-        async with self._async_lock:
+        async with self._get_async_lock():
             with self._tx() as conn:
                 row = conn.execute(
                     f"""
@@ -1037,7 +1074,7 @@ class SqliteRepository(StorageRepository):
         if profile.tenant_id != ctx.tenant_id:
             raise PermissionError("Cross-tenant profile write denied")
         updated_iso = _iso(profile.updated_at)
-        async with self._async_lock:
+        async with self._get_async_lock():
             with self._tx() as conn:
                 space_row = conn.execute(
                     """
@@ -1229,7 +1266,7 @@ class SqliteRepository(StorageRepository):
             else [ctx.tenant_id, subject_id]
         )
 
-        async with self._async_lock:
+        async with self._get_async_lock():
             with self._tx() as conn:
                 prov_cur = conn.execute(
                     f"""

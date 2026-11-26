@@ -56,6 +56,22 @@ def eval_profile_write_access(
     return ctx.user_id == profile.subject_id or ("admin" in ctx.roles)
 
 
+def eval_acl_manage_access(
+    ctx: RequestContext, space_id: str, space_row: Any | None
+) -> bool:
+    """Evaluate ACL management (grant/list) authorization from SQL-fetched space row."""
+    is_admin = "admin" in ctx.roles
+    if space_row is None:
+        if space_id == "personal" or space_id.startswith("personal:"):
+            return space_id == f"personal:{ctx.user_id}" or (
+                space_id == "personal" and is_admin
+            )
+        return is_admin
+    if space_row["kind"] == SpaceKind.PERSONAL.value:
+        return bool(space_row["owner_id"] == ctx.user_id)
+    return is_admin or bool(space_row["owner_id"] == ctx.user_id)
+
+
 class StorageRepository(ABC):
     """Unified DB-as-Source-of-Truth interface shared by SQLite (Personal) & PG (Team/Infra)."""
 
@@ -82,6 +98,10 @@ class StorageRepository(ABC):
     @abstractmethod
     async def grant_acl(self, ctx: RequestContext, entry: AclEntry) -> AclEntry:
         """Insert or update an explicit ACL grant for a space/URI prefix."""
+
+    @abstractmethod
+    async def list_acl(self, ctx: RequestContext, space_id: str) -> list[AclEntry]:
+        """List explicit ACL grants for a space (enforcing admin or space-owner access)."""
 
     @abstractmethod
     async def save_source(

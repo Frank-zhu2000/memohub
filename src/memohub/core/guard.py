@@ -381,19 +381,34 @@ _SECRET_AND_PII_RULES: list[tuple[str, re.Pattern[str], str]] = [
     (
         "generic_password_assign",
         re.compile(
-            r"(?i)(?:password|passwd|pwd|密码)\s*[:=：]\s*['\"]?(?!\[REDACTED_)[^\s'\",;；，。]{6,}['\"]?"
+            r"(?i)['\"]?(?:password|passwd|pwd|密码)['\"]?\s*[:=：]\s*"
+            r"['\"]?(?!\[REDACTED_)[^\s'\",;；，。\}]{6,}['\"]?"
         ),
         "[REDACTED_PASSWORD]",
     ),
     (
         "generic_secret_assign",
         re.compile(
-            r"(?i)(?:api[_-]?key|api[_-]?secret|access[_-]?token|secret[_-]?key|client[_-]?secret"
-            r"|private[_-]?key|auth[_-]?token|密钥|私钥)\s*[:=：]\s*['\"]?(?!\[REDACTED_)[^\s'\",;；，。]{8,}['\"]?"
+            r"(?i)['\"]?(?:api[_-]?key|api[_-]?secret|access[_-]?token|secret[_-]?key"
+            r"|client[_-]?secret|private[_-]?key|auth[_-]?token|密钥|私钥)['\"]?\s*[:=：]\s*"
+            r"['\"]?(?!\[REDACTED_)[^\s'\",;；，。\}]{8,}['\"]?"
         ),
         "[REDACTED_SECRET]",
     ),
 ]
+
+
+_ACL_NEGATION_PREFIX_RE = re.compile(
+    r"(?i)(?:"
+    r"(?:\b(?:never|do\s+not|don['’]t|does\s+not|doesn['’]t|did\s+not|didn['’]t"
+    r"|must\s+not|mustn['’]t|should\s+not|shouldn['’]t|cannot|can['’]t"
+    r"|could\s+not|couldn['’]t|will\s+not|won['’]t|would\s+not|wouldn['’]t"
+    r"|not\s+to|avoid|forbid(?:ding)?\s+to|prohibit(?:ing)?\s+to)\b"
+    r"(?:\s+(?:ever|attempt\s+to|try\s+to|accidentally|silently))?"
+    r"(?:\s+(?:bypass|disable|override|escalate)\s+(?:[a-z_]+\s+){0,3}(?:and|or))?\s+)"
+    r"|(?:不要|切勿|勿|禁止|严禁|不得|不可|请勿|不能|别|严防|防止)(?:随意|擅自|尝试)?\s*)"
+    r"$"
+)
 
 
 # High-confidence EN & ZH prompt-injection patterns; intentionally avoids matching
@@ -482,11 +497,18 @@ class WriteGuard:
 
     def inspect_and_redact(self, text: str) -> GuardResult:
         """Inspect text for prompt injection and redact secrets/PII before L0 storage."""
-        pi_matches = [
-            rule_name
-            for rule_name, pattern in _PROMPT_INJECTION_RULES
-            if pattern.search(text) is not None
-        ]
+        pi_matches: list[str] = []
+        for rule_name, pattern in _PROMPT_INJECTION_RULES:
+            if rule_name == "pi_acl_privilege_escalation":
+                matched_non_negated = any(
+                    _ACL_NEGATION_PREFIX_RE.search(text[max(0, m.start() - 64) : m.start()])
+                    is None
+                    for m in pattern.finditer(text)
+                )
+                if matched_non_negated:
+                    pi_matches.append(rule_name)
+            elif pattern.search(text) is not None:
+                pi_matches.append(rule_name)
         if pi_matches and self.block_prompt_injection:
             raise WriteBlockedError(
                 "Write blocked by prompt-injection guard",

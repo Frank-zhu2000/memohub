@@ -200,13 +200,13 @@ def test_docker_compose_uses_named_volume_and_no_host_bind_mount() -> None:
 
 
 async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -> None:
-    # All 21 abstract methods of StorageRepository must be concrete on PostgresRepository
+    # All 22 abstract methods of StorageRepository must be concrete on PostgresRepository
     abstract_methods = {
         name
         for name, val in inspect.getmembers(StorageRepository)
         if getattr(val, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 21
+    assert len(abstract_methods) == 22
     for method_name in abstract_methods:
         impl = getattr(PostgresRepository, method_name)
         assert impl is not getattr(StorageRepository, method_name)
@@ -379,17 +379,20 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     ensured = await repo.ensure_space(ctx, space)
     assert ensured.id == "team:eng"
 
-    pool.fetchone_queue.append(
-        {
-            "id": "acl_1",
-            "tenant_id": "tenant_rls",
-            "space_id": "team:eng",
-            "resource_uri_prefix": "mem://team/eng/inc_1/",
-            "principal_id": "bob",
-            "role": "member",
-            "permission": "read",
-            "created_at": datetime.now(UTC),
-        }
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "alice"},
+            {
+                "id": "acl_1",
+                "tenant_id": "tenant_rls",
+                "space_id": "team:eng",
+                "resource_uri_prefix": "mem://team/eng/inc_1/",
+                "principal_id": "bob",
+                "role": "member",
+                "permission": "read",
+                "created_at": datetime.now(UTC),
+            },
+        ]
     )
     acl = await repo.grant_acl(
         ctx,
@@ -561,6 +564,119 @@ async def test_postgres_profile_acl_and_can_write_space_sql_pushdown() -> None:
     assert await repo.can_write_space(bob, "team:eng") is True
     pool.fetchone_queue.append({"kind": "personal", "owner_id": "alice", "has_write_acl": True})
     assert await repo.can_write_space(admin_ctx, "personal:alice") is False
+
+
+async def test_postgres_acl_management_and_init_schema_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    alice = RequestContext(tenant_id="t_acl", user_id="alice", agent_id="claude", roles=["member"])
+    bob = RequestContext(tenant_id="t_acl", user_id="bob", agent_id="claude", roles=["member"])
+    admin_ctx = RequestContext(
+        tenant_id="t_acl", user_id="boss", agent_id="claude", roles=["admin"]
+    )
+
+    # Non-owner member cannot grant_acl or list_acl on team space
+    pool.fetchone_queue.append({"kind": "team", "owner_id": "alice"})
+    with pytest.raises(PermissionError):
+        await repo.grant_acl(
+            bob,
+            AclEntry(
+                id="acl_bad",
+                tenant_id="t_acl",
+                space_id="team:eng",
+                principal_id="bob",
+                permission=AclPermission.WRITE,
+            ),
+        )
+    assert not any("INSERT INTO memory_acl" in sql for sql, _ in pool.executed)
+
+    pool.executed.clear()
+    pool.fetchone_queue.append({"kind": "team", "owner_id": "alice"})
+    with pytest.raises(PermissionError):
+        await repo.list_acl(bob, "team:eng")
+    assert not any("FROM memory_acl" in sql for sql, _ in pool.executed)
+
+    # Space owner and admin CAN list_acl
+    pool.executed.clear()
+    pool.fetchone_queue.append({"kind": "team", "owner_id": "alice"})
+    pool.fetchall_queue.append(
+        [
+            {
+                "id": "acl_1",
+                "tenant_id": "t_acl",
+                "space_id": "team:eng",
+                "resource_uri_prefix": "mem://team/eng/",
+                "principal_id": "bob",
+                "role": "member",
+                "permission": "read",
+                "created_at": datetime.now(UTC),
+            }
+        ]
+    )
+    entries = await repo.list_acl(alice, "team:eng")
+    assert len(entries) == 1 and entries[0].principal_id == "bob"
+
+    pool.fetchone_queue.append({"kind": "team", "owner_id": "alice"})
+    pool.fetchall_queue.append([])
+    assert await repo.list_acl(admin_ctx, "team:eng") == []
+
+    # Concurrent init_schema() when self._pool is None acquires pool lock & runs bootstrap once
+    bootstrap_calls = 0
+    pool_open_calls = 0
+    fresh_pool = _FakePool()
+
+    class _FakeBootstrapConn:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def execute(self, sql: str) -> None:
+            nonlocal bootstrap_calls
+            bootstrap_calls += 1
+            await asyncio.sleep(0.01)
+            assert "CREATE EXTENSION IF NOT EXISTS vector" in sql
+
+    async def fake_connect(*_args: Any, **_kwargs: Any) -> _FakeBootstrapConn:
+        return _FakeBootstrapConn()
+
+    class _FakeAsyncPool:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def open(self) -> None:
+            nonlocal pool_open_calls
+            pool_open_calls += 1
+
+        @asynccontextmanager
+        async def connection(self):
+            async with fresh_pool.connection() as conn:
+                yield conn
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", fake_connect)
+    monkeypatch.setattr("memohub.storage.postgres_repo.AsyncConnectionPool", _FakeAsyncPool)
+
+    fresh_repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+    )
+    await asyncio.gather(fresh_repo.init_schema(), fresh_repo.init_schema())
+    assert bootstrap_calls == 1
+    assert pool_open_calls == 1
+    assert fresh_repo._pool is not None
+    await fresh_repo.close()
 
 
 @pytest.mark.postgres

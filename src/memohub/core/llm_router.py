@@ -69,10 +69,15 @@ def _normalize_extraction_payload(payload: Any) -> dict[str, Any]:
         fact = dict(raw_fact)
         if fact.get("summary_l0") is None:
             fact["summary_l0"] = ""
-        if isinstance(fact.get("fact_type"), str):
+        if fact.get("fact_type") is None:
+            fact["fact_type"] = "world"
+        elif isinstance(fact.get("fact_type"), str):
             fact["fact_type"] = fact["fact_type"].strip().lower()
-        if isinstance(fact.get("uri_subpath"), str) and not fact["uri_subpath"].strip():
+        uri_subpath = fact.get("uri_subpath")
+        if uri_subpath is None or (isinstance(uri_subpath, str) and not uri_subpath.strip()):
             fact["uri_subpath"] = "experiences"
+        if fact.get("confidence") is None:
+            fact["confidence"] = 0.85
         vf = fact.get("valid_from")
         if isinstance(vf, str):
             vf_stripped = vf.strip()
@@ -134,7 +139,9 @@ class ModelRouter:
                 enumerate(raw_rows),
                 key=lambda pair: (
                     pair[1]["index"]
-                    if isinstance(pair[1], dict) and isinstance(pair[1].get("index"), int)
+                    if isinstance(pair[1], dict)
+                    and isinstance(pair[1].get("index"), int)
+                    and not isinstance(pair[1].get("index"), bool)
                     else pair[0]
                 ),
             )
@@ -146,7 +153,14 @@ class ModelRouter:
 
         vectors: list[list[float]] = []
         for row in ordered_rows:
-            vec = [float(v) for v in row["embedding"]]
+            if not isinstance(row, dict) or not isinstance(row.get("embedding"), list):
+                raise ValueError("Invalid /embeddings response: row missing 'embedding' list")
+            try:
+                vec = [float(v) for v in row["embedding"]]
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "Invalid /embeddings response: 'embedding' must contain numbers"
+                ) from exc
             if len(vec) != self.cfg.embedding_dim:
                 raise EmbeddingDimensionError(
                     f"Expected embedding dimension {self.cfg.embedding_dim}, got {len(vec)}"
@@ -206,9 +220,12 @@ class ModelRouter:
             body = resp.json()
 
         choices = body.get("choices") or []
-        if not choices:
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise ValueError("Invalid /chat/completions response: missing choices")
-        content = choices[0].get("message", {}).get("content")
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            raise ValueError("LLM returned empty choice message")
+        content = message.get("content")
         if not isinstance(content, str) or not content.strip():
             raise ValueError("Invalid /chat/completions response: empty message content")
 

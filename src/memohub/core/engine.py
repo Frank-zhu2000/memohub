@@ -7,13 +7,17 @@ import uuid
 from datetime import UTC, datetime
 
 from memohub.config import Settings
-from memohub.core.buffer_worker import ExtractionBufferWorker
+from memohub.core.buffer_worker import ExtractionBufferWorker, merge_profile_entries
 from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
 from memohub.core.uri_projector import UriProjector
 from memohub.models import (
+    AclEntry,
+    AclGrantRequest,
     ExtractStatus,
+    MemoryRevision,
     MemorySource,
+    ProfileUpdateRequest,
     RecallRequest,
     RecallResponse,
     RequestContext,
@@ -147,6 +151,31 @@ class MemoHubEngine:
         """Return L0 source records supporting a memory item (enforcing ACL)."""
         return await self.repo.get_provenance(ctx, memory_id)
 
+    async def get_revisions(
+        self, ctx: RequestContext, memory_id: str
+    ) -> list[MemoryRevision]:
+        """Return revision audit history for a memory item (enforcing ACL)."""
+        return await self.repo.get_revisions(ctx, memory_id)
+
+    async def grant_acl(
+        self, ctx: RequestContext, space_id: str, req: AclGrantRequest
+    ) -> AclEntry:
+        """Insert or update an ACL grant on space_id (requires admin or space owner)."""
+        entry = AclEntry(
+            id=f"acl_{uuid.uuid4().hex[:12]}",
+            tenant_id=ctx.tenant_id,
+            space_id=space_id,
+            resource_uri_prefix=req.resource_uri_prefix,
+            principal_id=req.principal_id,
+            role=req.role,
+            permission=req.permission,
+        )
+        return await self.repo.grant_acl(ctx, entry)
+
+    async def list_acl(self, ctx: RequestContext, space_id: str) -> list[AclEntry]:
+        """List explicit ACL grants for space_id (requires admin or space owner)."""
+        return await self.repo.list_acl(ctx, space_id)
+
     async def get_profile(
         self, ctx: RequestContext, space_id: str, subject_id: str
     ) -> UserProfile:
@@ -158,6 +187,67 @@ class MemoHubEngine:
                 subject_id=subject_id,
             )
         return profile
+
+    def _guard_profile_entries(self, raw_entries: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in raw_entries:
+            text = raw.strip()
+            if not text:
+                continue
+            guarded = self.guard.inspect_and_redact(text)
+            if guarded.trust_level == "untrusted":
+                continue
+            sanitized = guarded.sanitized_text.strip()
+            if sanitized and sanitized not in seen:
+                seen.add(sanitized)
+                cleaned.append(sanitized)
+        return cleaned
+
+    async def update_profile(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        subject_id: str,
+        req: ProfileUpdateRequest,
+    ) -> UserProfile:
+        """Guard, merge/replace, persist dual-layer UserProfile, and sync Personal .md."""
+        cleaned_static = self._guard_profile_entries(req.static_facts)
+        cleaned_dynamic = self._guard_profile_entries(req.dynamic_context)
+
+        if req.merge:
+            existing = await self.repo.get_profile(ctx, space_id, subject_id)
+            static_facts = merge_profile_entries(
+                existing.static_facts if existing is not None else [],
+                cleaned_static,
+            )
+            dynamic_context = merge_profile_entries(
+                existing.dynamic_context if existing is not None else [],
+                cleaned_dynamic,
+            )
+        else:
+            static_facts = merge_profile_entries([], cleaned_static)
+            dynamic_context = merge_profile_entries([], cleaned_dynamic)
+
+        space = await self.repo.get_space(ctx, space_id)
+        if space is not None:
+            is_personal = space.kind == SpaceKind.PERSONAL
+        else:
+            is_personal = space_id == "personal" or space_id.startswith("personal:")
+
+        profile = UserProfile(
+            tenant_id=ctx.tenant_id,
+            space_id=space_id,
+            subject_id=subject_id,
+            static_facts=static_facts,
+            dynamic_context=dynamic_context,
+            updated_at=utc_now(),
+        )
+        profile.rendered_md = self.projector.render_profile_md(profile)
+        saved = await self.repo.save_profile(ctx, profile)
+        if self.cfg.mode == "personal" and is_personal:
+            self.projector.sync_personal_profile_md(saved)
+        return saved
 
     async def recall(
         self, ctx: RequestContext, space_id: str, req: RecallRequest

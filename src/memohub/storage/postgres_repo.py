@@ -38,6 +38,7 @@ from memohub.models import (
 )
 from memohub.storage.base import (
     StorageRepository,
+    eval_acl_manage_access,
     eval_profile_write_access,
     eval_space_write_access,
 )
@@ -276,19 +277,22 @@ class PostgresRepository(StorageRepository):
             return lock
         return self._pool_lock[1]
 
+    async def _open_pool_unlocked(self) -> Any:
+        if self._pool is None:
+            pool = AsyncConnectionPool(
+                conninfo=self.dsn,
+                open=False,
+                configure=register_vector_async,
+            )
+            await pool.open()
+            self._pool = pool
+        return self._pool
+
     async def _ensure_pool(self) -> Any:
         if self._pool is not None:
             return self._pool
         async with self._get_pool_lock():
-            if self._pool is None:
-                pool = AsyncConnectionPool(
-                    conninfo=self.dsn,
-                    open=False,
-                    configure=register_vector_async,
-                )
-                await pool.open()
-                self._pool = pool
-            return self._pool
+            return await self._open_pool_unlocked()
 
     @asynccontextmanager
     async def _tenant_tx(self, tenant_id: str) -> AsyncIterator[Any]:
@@ -345,17 +349,21 @@ class PostgresRepository(StorageRepository):
 
     async def init_schema(self) -> None:
         ddl = render_postgres_migration_sql(self.embedding_dim)
-        if self._pool is not None:
-            async with self._pool.connection() as conn:
-                async with conn.transaction():
-                    async with conn.cursor(row_factory=dict_row) as cur:
-                        await cur.execute(ddl)
-            return
+        if self._pool is None:
+            async with self._get_pool_lock():
+                if self._pool is None:
+                    # Bootstrap extension vector before pool runs register_vector_async.
+                    async with await psycopg.AsyncConnection.connect(
+                        self.dsn, autocommit=True
+                    ) as conn:
+                        await conn.execute(ddl)
+                    await self._open_pool_unlocked()
+                    return
 
-        # Bootstrap CREATE EXTENSION vector before AsyncConnectionPool runs register_vector_async.
-        async with await psycopg.AsyncConnection.connect(self.dsn, autocommit=True) as conn:
-            await conn.execute(ddl)
-        await self._ensure_pool()
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute(ddl)
 
     async def close(self) -> None:
         if self._pool is not None and self._owns_pool:
@@ -428,6 +436,13 @@ class PostgresRepository(StorageRepository):
             raise PermissionError("Cross-tenant ACL grant denied")
         async with self._tenant_tx(ctx.tenant_id) as cur:
             await cur.execute(
+                "SELECT kind, owner_id FROM spaces WHERE tenant_id = %s AND id = %s LIMIT 1",
+                (ctx.tenant_id, entry.space_id),
+            )
+            space_row = await cur.fetchone()
+            if not eval_acl_manage_access(ctx, entry.space_id, space_row):
+                raise PermissionError(f"ACL grant denied for space {entry.space_id!r}")
+            await cur.execute(
                 """
                 INSERT INTO memory_acl (
                     id, tenant_id, space_id, resource_uri_prefix,
@@ -451,6 +466,26 @@ class PostgresRepository(StorageRepository):
             row = await cur.fetchone()
             assert row is not None
             return _row_to_acl(row)
+
+    async def list_acl(self, ctx: RequestContext, space_id: str) -> list[AclEntry]:
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                "SELECT kind, owner_id FROM spaces WHERE tenant_id = %s AND id = %s LIMIT 1",
+                (ctx.tenant_id, space_id),
+            )
+            space_row = await cur.fetchone()
+            if not eval_acl_manage_access(ctx, space_id, space_row):
+                raise PermissionError(f"ACL list denied for space {space_id!r}")
+            await cur.execute(
+                """
+                SELECT * FROM memory_acl
+                WHERE tenant_id = %s AND space_id = %s
+                ORDER BY created_at ASC, id ASC
+                """,
+                (ctx.tenant_id, space_id),
+            )
+            rows = await cur.fetchall()
+            return [_row_to_acl(r) for r in rows]
 
     async def save_source(
         self, ctx: RequestContext, source: MemorySource

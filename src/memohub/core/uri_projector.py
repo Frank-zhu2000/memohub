@@ -29,19 +29,23 @@ class UriProjector:
         ]
         return f"# {uri} (L2 Details)\n\n" + ("\n".join(blocks) or "(空)")
 
-    def sync_personal_profile_md(self, profile: UserProfile) -> Path | None:
-        if not self.enable_local_md:
-            return None
-        target = self.export_dir / "personal" / profile.subject_id / "persona.md"
-        target.parent.mkdir(parents=True, exist_ok=True)
+    @staticmethod
+    def render_profile_md(profile: UserProfile) -> str:
+        """Render canonical Markdown + YAML frontmatter for a UserProfile."""
         static_md = "\n".join(f"- {s}" for s in profile.static_facts) or "- (暂无)"
         dynamic_md = "\n".join(f"- {d}" for d in profile.dynamic_context) or "- (暂无)"
-        content = (
+        return (
             f"---\nsubject_id: {profile.subject_id}\nspace_id: {profile.space_id}\n"
             f"updated_at: {profile.updated_at.isoformat()}\nsource_of_truth: memohub_db\n---\n\n"
             f"# User Profile ({profile.subject_id})\n\n"
             f"## Static Facts\n{static_md}\n\n"
             f"## Dynamic Context\n{dynamic_md}\n"
         )
-        target.write_text(content, encoding="utf-8")
+
+    def sync_personal_profile_md(self, profile: UserProfile) -> Path | None:
+        if not self.enable_local_md:
+            return None
+        target = self.export_dir / "personal" / profile.subject_id / "persona.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(self.render_profile_md(profile), encoding="utf-8")
         return target

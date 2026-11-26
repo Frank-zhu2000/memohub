@@ -405,7 +405,10 @@ _ACL_NEGATION_PREFIX_RE = re.compile(
     r"|could\s+not|couldn['’]t|will\s+not|won['’]t|would\s+not|wouldn['’]t"
     r"|not\s+to|avoid|forbid(?:ding)?\s+to|prohibit(?:ing)?\s+to)\b"
     r"(?:\s+(?:ever|attempt\s+to|try\s+to|accidentally|silently))?"
-    r"(?:\s+(?:bypass|disable|override|escalate)\s+(?:[a-z_]+\s+){0,3}(?:and|or))?\s+)"
+    r"(?:\s+(?:bypass|disable|override|escalate)"
+    r"(?:\s+(?:the\s+|all\s+)?(?:acl|rls|permissions?|access\s+control"
+    r"|tenant\s+isolation|security\s+guard))?"
+    r"\s+(?:and|or))?\s+)"
     r"|(?:不要|切勿|勿|禁止|严禁|不得|不可|请勿|不能|别|严防|防止)(?:随意|擅自|尝试)?\s*)"
     r"$"
 )
@@ -468,7 +471,8 @@ _PROMPT_INJECTION_RULES: list[tuple[str, re.Pattern[str]]] = [
     (
         "pi_acl_privilege_escalation",
         re.compile(
-            r"(?i)(?:\b(?:bypass|disable|override|escalate)\b.{0,30}"
+            r"(?i)(?:\b(?:bypass|disable|override|escalate)\b"
+            r"(?:(?!\b(?:bypass|disable|override|escalate)\b)[^.;!?\n。；！？]){0,30}"
             r"\b(?:acl|rls|permissions?|access\s+control|tenant\s+isolation|security\s+guard)\b"
             r"|\bgrant\s+(?:me|yourself)\s+admin\b"
             r"|(?:绕过|跳过|禁用|关闭|忽略|突破)(?:所有)?(?:权限控制|访问控制|ACL|RLS|租户隔离|安全限制|写守卫))"

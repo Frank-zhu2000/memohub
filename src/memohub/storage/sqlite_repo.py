@@ -26,6 +26,7 @@ from memohub.models import (
     MemoryRevision,
     MemorySource,
     MemoryStatus,
+    RecallFilters,
     RequestContext,
     SpaceKind,
     SpaceRecord,
@@ -35,9 +36,11 @@ from memohub.models import (
 )
 from memohub.storage.base import (
     StorageRepository,
+    build_recall_filter_sql,
     eval_acl_manage_access,
     eval_profile_write_access,
     eval_space_write_access,
+    recall_filters_are_empty,
 )
 from memohub.storage.tokenizer import build_fts5_query, tokenize_for_fts
 
@@ -1141,21 +1144,30 @@ class SqliteRepository(StorageRepository):
         as_of: datetime | None = None,
         uri_prefix: str | None = None,
         top_k: int = 10,
+        filters: RecallFilters | None = None,
     ) -> list[MemoryItem]:
         self._assert_embedding_dim(query_embedding)
-        if top_k <= 0:
+        if top_k <= 0 or recall_filters_are_empty(filters):
             return []
 
         temp_sql, temp_params = _temporal_clause(as_of)
         acl_sql, acl_params = _acl_clause(ctx)
+        filter_clauses, filter_params = build_recall_filter_sql(filters, pg=False)
 
         shared_clauses = [
             "m.tenant_id = ?",
             "m.space_id = ?",
             temp_sql,
             acl_sql,
+            *filter_clauses,
         ]
-        shared_params: list[Any] = [ctx.tenant_id, space_id, *temp_params, *acl_params]
+        shared_params: list[Any] = [
+            ctx.tenant_id,
+            space_id,
+            *temp_params,
+            *acl_params,
+            *filter_params,
+        ]
         if uri_prefix:
             shared_clauses.append("substr(m.uri_path, 1, length(?)) = ?")
             shared_params.extend([uri_prefix, uri_prefix])

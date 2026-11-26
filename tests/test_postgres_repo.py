@@ -22,6 +22,7 @@ from memohub.models import (
     FactType,
     MemoryItem,
     MemorySource,
+    RecallFilters,
     RequestContext,
     SpaceKind,
     SpaceRecord,
@@ -677,6 +678,79 @@ async def test_postgres_acl_management_and_init_schema_lock(
     assert pool_open_calls == 1
     assert fresh_repo._pool is not None
     await fresh_repo.close()
+
+
+async def test_postgres_hybrid_search_pushes_recall_filters_to_sql() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    ctx = RequestContext(
+        tenant_id="tenant_flt", user_id="alice", agent_id="claude", roles=["member"]
+    )
+    filters = RecallFilters(
+        fact_types=[FactType.PREFERENCE, FactType.PROCEDURE],
+        visibilities=[Visibility.PRIVATE, Visibility.TEAM],
+        min_confidence=0.8,
+    )
+
+    pool.fetchall_queue.extend([[], []])
+    hits = await repo.hybrid_search(
+        ctx=ctx,
+        space_id="team:eng",
+        query="深色主题",
+        query_embedding=[1.0, 0.0, 0.0, 0.0],
+        top_k=5,
+        filters=filters,
+    )
+    assert hits == []
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_flt",))
+    vec_sql, vec_params = pool.executed[1]
+    fts_sql, fts_params = pool.executed[2]
+
+    for sql, params in ((vec_sql, vec_params), (fts_sql, fts_params)):
+        assert "m.fact_type = ANY(%s)" in sql
+        assert "m.visibility = ANY(%s)" in sql
+        assert "m.confidence >= %s" in sql
+        assert "(m.visibility = 'private' AND m.user_id = %s)" in sql
+        assert ["preference", "procedure"] in params
+        assert ["private", "team"] in params
+        assert 0.8 in params
+
+    # Explicit empty filter lists short-circuit after embedding dimension check without SQL
+    pool.executed.clear()
+    assert (
+        await repo.hybrid_search(
+            ctx,
+            "team:eng",
+            "深色主题",
+            [1.0, 0.0, 0.0, 0.0],
+            filters=RecallFilters(fact_types=[]),
+        )
+        == []
+    )
+    assert (
+        await repo.hybrid_search(
+            ctx,
+            "team:eng",
+            "深色主题",
+            [1.0, 0.0, 0.0, 0.0],
+            filters=RecallFilters(visibilities=[]),
+        )
+        == []
+    )
+    assert pool.executed == []
+
+    with pytest.raises(EmbeddingDimensionError):
+        await repo.hybrid_search(
+            ctx,
+            "team:eng",
+            "深色主题",
+            [1.0, 0.0],
+            filters=RecallFilters(fact_types=[]),
+        )
 
 
 @pytest.mark.postgres

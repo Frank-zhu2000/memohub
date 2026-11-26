@@ -15,6 +15,7 @@ from memohub.models import (
     MemoryItem,
     MemorySource,
     MemoryStatus,
+    RecallFilters,
     RequestContext,
     SpaceKind,
     SpaceRecord,
@@ -602,9 +603,188 @@ async def assert_fts_partial_token_or_parity(repo: StorageRepository, dim: int) 
     assert [m.id for m in hits] == ["mem_fts_target"]
 
 
+async def assert_recall_filters_sql_pushdown(repo: StorageRepository, dim: int) -> None:
+    alice = RequestContext(
+        tenant_id="tenant_flt", user_id="alice", agent_id="claude", roles=["member"]
+    )
+    bob = RequestContext(
+        tenant_id="tenant_flt", user_id="bob", agent_id="claude", roles=["member"]
+    )
+    boss = RequestContext(
+        tenant_id="tenant_flt", user_id="boss", agent_id="claude", roles=["admin"]
+    )
+    await repo.ensure_space(
+        alice,
+        SpaceRecord(
+            id="team:filters", tenant_id="tenant_flt", kind=SpaceKind.TEAM, owner_id="alice"
+        ),
+    )
+    await repo.grant_acl(
+        alice,
+        AclEntry(
+            id="acl_flt_bob",
+            tenant_id="tenant_flt",
+            space_id="team:filters",
+            resource_uri_prefix="mem://team/filters/shared/",
+            principal_id="bob",
+            permission=AclPermission.READ,
+        ),
+    )
+
+    q_vec = [1.0] + [0.0] * (dim - 1)
+    ortho_vec = [0.0, 1.0] + [0.0] * (dim - 2)
+
+    # Seed 55 high-similarity WORLD distractors (exceeding vec_k=30 and candidate_limit=50)
+    # so only SQL-pushed RecallFilters prevent starvation of target preference items.
+    for i in range(55):
+        distractor = MemoryItem(
+            id=f"flt_world_{i}",
+            tenant_id="tenant_flt",
+            space_id="team:filters",
+            user_id="alice",
+            agent_id="claude",
+            visibility=Visibility.TEAM,
+            uri_path=f"mem://team/filters/shared/world_{i}.md",
+            fact_type=FactType.WORLD,
+            text=f"过滤测试干扰事实 {i}",
+            content_hash=f"hf_w_{i}",
+            confidence=0.35,
+        )
+        await repo.upsert_memory(alice, distractor, q_vec)
+
+    pref_private = MemoryItem(
+        id="flt_pref_priv",
+        tenant_id="tenant_flt",
+        space_id="team:filters",
+        user_id="alice",
+        agent_id="claude",
+        visibility=Visibility.PRIVATE,
+        uri_path="mem://team/filters/private/pref.md",
+        fact_type=FactType.PREFERENCE,
+        text="过滤测试：Alice 私有偏好使用 uv",
+        content_hash="hf_pref",
+        confidence=0.92,
+    )
+    proc_team = MemoryItem(
+        id="flt_proc_team",
+        tenant_id="tenant_flt",
+        space_id="team:filters",
+        user_id="alice",
+        agent_id="claude",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/filters/shared/proc.md",
+        fact_type=FactType.PROCEDURE,
+        text="过滤测试：团队发布流程规范",
+        content_hash="hf_proc",
+        confidence=0.75,
+    )
+    exp_team_low = MemoryItem(
+        id="flt_exp_low",
+        tenant_id="tenant_flt",
+        space_id="team:filters",
+        user_id="alice",
+        agent_id="claude",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/filters/shared/exp.md",
+        fact_type=FactType.EXPERIENCE,
+        text="过滤测试：低置信度历史经验",
+        content_hash="hf_exp",
+        confidence=0.50,
+    )
+    restricted_world = MemoryItem(
+        id="flt_restricted",
+        tenant_id="tenant_flt",
+        space_id="team:filters",
+        user_id="boss",
+        agent_id="claude",
+        visibility=Visibility.RESTRICTED,
+        uri_path="mem://team/filters/secret/incident.md",
+        fact_type=FactType.WORLD,
+        text="过滤测试：受限高置信事故结论",
+        content_hash="hf_rest",
+        confidence=0.95,
+    )
+    await repo.upsert_memory(alice, pref_private, ortho_vec)
+    await repo.upsert_memory(alice, proc_team, q_vec)
+    await repo.upsert_memory(alice, exp_team_low, q_vec)
+    await repo.upsert_memory(boss, restricted_world, q_vec)
+
+    # 1. fact_type filter pushed to SQL prevents starvation by 55 closer WORLD items
+    pref_hits = await repo.hybrid_search(
+        alice,
+        "team:filters",
+        "过滤测试",
+        q_vec,
+        top_k=1,
+        filters=RecallFilters(fact_types=[FactType.PREFERENCE]),
+    )
+    assert [m.id for m in pref_hits] == ["flt_pref_priv"]
+
+    # 2. Explicit empty filter lists short-circuit to []
+    assert (
+        await repo.hybrid_search(
+            alice,
+            "team:filters",
+            "过滤测试",
+            q_vec,
+            top_k=10,
+            filters=RecallFilters(fact_types=[]),
+        )
+        == []
+    )
+    assert (
+        await repo.hybrid_search(
+            alice,
+            "team:filters",
+            "过滤测试",
+            q_vec,
+            top_k=10,
+            filters=RecallFilters(visibilities=[]),
+        )
+        == []
+    )
+
+    # 3. visibility filter NEVER bypasses 4-tier ACL (Bob cannot read Alice's PRIVATE or RESTRICTED)
+    bob_priv_attempt = await repo.hybrid_search(
+        bob,
+        "team:filters",
+        "过滤测试",
+        q_vec,
+        top_k=10,
+        filters=RecallFilters(visibilities=[Visibility.PRIVATE]),
+    )
+    assert bob_priv_attempt == []
+
+    bob_rest_attempt = await repo.hybrid_search(
+        bob,
+        "team:filters",
+        "过滤测试",
+        q_vec,
+        top_k=10,
+        filters=RecallFilters(visibilities=[Visibility.RESTRICTED]),
+    )
+    assert bob_rest_attempt == []
+
+    # 4. Combined fact_types + visibilities + min_confidence (>= boundary)
+    combo_hits = await repo.hybrid_search(
+        bob,
+        "team:filters",
+        "过滤测试",
+        q_vec,
+        top_k=10,
+        filters=RecallFilters(
+            fact_types=[FactType.PROCEDURE, FactType.EXPERIENCE, FactType.PREFERENCE],
+            visibilities=[Visibility.TEAM, Visibility.PRIVATE],
+            min_confidence=0.75,
+        ),
+    )
+    assert [m.id for m in combo_hits] == ["flt_proc_team"]
+
+
 async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_bitemporal_and_hybrid_search(repo, dim)
     await assert_zero_acl_and_cross_tenant_leakage(repo, dim)
     await assert_zero_cascade_erasure_residue(repo, dim)
     await assert_profile_acl_isolation(repo, dim)
     await assert_fts_partial_token_or_parity(repo, dim)
+    await assert_recall_filters_sql_pushdown(repo, dim)

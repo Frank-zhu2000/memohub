@@ -10,6 +10,7 @@ from memohub.models import (
     MemoryItem,
     MemoryRevision,
     MemorySource,
+    RecallFilters,
     RequestContext,
     SpaceKind,
     SpaceRecord,
@@ -70,6 +71,46 @@ def eval_acl_manage_access(
     if space_row["kind"] == SpaceKind.PERSONAL.value:
         return bool(space_row["owner_id"] == ctx.user_id)
     return is_admin or bool(space_row["owner_id"] == ctx.user_id)
+
+
+def recall_filters_are_empty(filters: RecallFilters | None) -> bool:
+    """Return True if RecallFilters specifies an empty fact_types or visibilities allowlist."""
+    if filters is None:
+        return False
+    return (filters.fact_types is not None and not filters.fact_types) or (
+        filters.visibilities is not None and not filters.visibilities
+    )
+
+
+def build_recall_filter_sql(
+    filters: RecallFilters | None, *, pg: bool
+) -> tuple[list[str], list[Any]]:
+    """Build SQL-pushed WHERE predicates and parameters for RecallFilters."""
+    if filters is None:
+        return [], []
+    clauses: list[str] = []
+    params: list[Any] = []
+    for col, enums in (
+        ("m.fact_type", filters.fact_types),
+        ("m.visibility", filters.visibilities),
+    ):
+        if enums is None:
+            continue
+        vals = list(dict.fromkeys(e.value for e in enums))
+        if not vals:
+            clauses.append("1 = 0")
+            continue
+        if pg:
+            clauses.append(f"{col} = ANY(%s)")
+            params.append(vals)
+        else:
+            placeholders = ",".join("?" for _ in vals)
+            clauses.append(f"{col} IN ({placeholders})")
+            params.extend(vals)
+    if filters.min_confidence is not None:
+        clauses.append(f"m.confidence >= {'%s' if pg else '?'}")
+        params.append(float(filters.min_confidence))
+    return clauses, params
 
 
 class StorageRepository(ABC):
@@ -186,8 +227,9 @@ class StorageRepository(ABC):
         as_of: datetime | None = None,
         uri_prefix: str | None = None,
         top_k: int = 10,
+        filters: RecallFilters | None = None,
     ) -> list[MemoryItem]:
-        """SQL-pushed ACL & bi-temporal Vector + Chinese BM25 RRF retrieval."""
+        """SQL-pushed ACL, RecallFilters & bi-temporal Vector + Chinese BM25 RRF retrieval."""
 
     @abstractmethod
     async def list_by_uri(

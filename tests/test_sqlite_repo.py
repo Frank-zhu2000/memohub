@@ -27,6 +27,7 @@ from tests.storage_contract import (
     assert_bitemporal_and_hybrid_search,
     assert_fts_partial_token_or_parity,
     assert_profile_acl_isolation,
+    assert_recall_filters_sql_pushdown,
     assert_zero_acl_and_cross_tenant_leakage,
     assert_zero_cascade_erasure_residue,
 )
@@ -41,6 +42,7 @@ async def test_sqlite_contract_bitemporal_acl_and_erasure(tmp_path: Path) -> Non
         await assert_zero_cascade_erasure_residue(repo, dim=16)
         await assert_profile_acl_isolation(repo, dim=16)
         await assert_fts_partial_token_or_parity(repo, dim=16)
+        await assert_recall_filters_sql_pushdown(repo, dim=16)
 
         # Verify SQLite vec0 and FTS5 tables have strictly 0 residue for erased tenant
         assert repo._conn is not None

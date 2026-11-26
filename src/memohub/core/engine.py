@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import logging
+import time
 import uuid
 from datetime import UTC, datetime
+
+import httpx
 
 from memohub.config import Settings
 from memohub.core.buffer_worker import ExtractionBufferWorker, merge_profile_entries
 from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
+from memohub.core.recall_assembler import assemble_recall_budget, estimate_profile_tokens
 from memohub.core.uri_projector import UriProjector
 from memohub.models import (
     AclEntry,
     AclGrantRequest,
     ExtractStatus,
+    MemoryItem,
     MemoryRevision,
     MemorySource,
     ProfileUpdateRequest,
@@ -31,6 +38,8 @@ from memohub.models import (
     utc_now,
 )
 from memohub.storage.base import StorageRepository
+
+logger = logging.getLogger(__name__)
 
 
 def _infer_space_defaults(space_id: str) -> tuple[SpaceKind, Visibility]:
@@ -252,20 +261,58 @@ class MemoHubEngine:
     async def recall(
         self, ctx: RequestContext, space_id: str, req: RecallRequest
     ) -> RecallResponse:
+        t0 = time.perf_counter()
         subject = req.subject_id or ctx.user_id
         profile = await self.get_profile(ctx, space_id, subject) if req.include_profile else None
-        query_vec = (await self.router.embed([req.query]))[0]
-        items = await self.repo.hybrid_search(
-            ctx=ctx,
-            space_id=space_id,
-            query=req.query,
-            query_embedding=query_vec,
-            as_of=req.as_of,
-            uri_prefix=req.uri_prefix,
-            top_k=req.top_k,
+        budget = (
+            req.budget_tokens if req.budget_tokens > 0 else self.cfg.default_recall_budget_tokens
         )
-        est_tokens = sum(max(1, len(m.text) // 2) for m in items)
-        return RecallResponse(profile=profile, items=items, used_tokens_estimate=est_tokens)
+        timeout_s = max(self.cfg.recall_timeout_ms, 1) / 1000.0
+
+        async def _search() -> list[MemoryItem]:
+            query_vec = (await self.router.embed([req.query]))[0]
+            return await self.repo.hybrid_search(
+                ctx=ctx,
+                space_id=space_id,
+                query=req.query,
+                query_embedding=query_vec,
+                as_of=req.as_of,
+                uri_prefix=req.uri_prefix,
+                top_k=req.top_k,
+                filters=req.filters,
+            )
+
+        try:
+            raw_items = await asyncio.wait_for(_search(), timeout=timeout_s)
+        except (TimeoutError, httpx.TimeoutException):
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            logger.warning(
+                "Recall timed out after %.2fms (timeout_ms=%d) for space=%s subject=%s; "
+                "returning degraded profile-only response",
+                latency_ms,
+                self.cfg.recall_timeout_ms,
+                space_id,
+                subject,
+            )
+            return RecallResponse(
+                profile=profile,
+                items=[],
+                used_tokens_estimate=estimate_profile_tokens(profile),
+                truncated_count=0,
+                latency_ms=latency_ms,
+                degraded=True,
+            )
+
+        selected, used, truncated = assemble_recall_budget(profile, raw_items, budget)
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return RecallResponse(
+            profile=profile,
+            items=selected,
+            used_tokens_estimate=used,
+            truncated_count=truncated,
+            latency_ms=latency_ms,
+            degraded=False,
+        )
 
     async def browse_uri(
         self, ctx: RequestContext, space_id: str, uri: str, tier: UriTier = UriTier.L1

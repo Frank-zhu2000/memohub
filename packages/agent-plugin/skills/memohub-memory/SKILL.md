@@ -37,7 +37,7 @@ description: Use MemoHub MCP tools for persistent personal and team memory: fast
 - `top_k` (`int`, 默认 `10`): 返回候选条目上限。
 - `include_profile` (`bool`, 默认 `true`): 是否在召回结果中附带主体画像摘要。
 - `uri_prefix` (`str | None`): 仅检索指定 `mem://` 虚拟路径前缀下的记忆。
-- `fact_types` (`list[str] | None`): 按事实类型过滤（如 `preference`、`world`、`experience`）。
+- `fact_types` (`list[str] | None`): 按事实类型过滤，枚举值包括 `world`、`experience`、`preference`、`procedure`。
 - `visibilities` (`list[str] | None`): 限定可见性范围列表（如 `["private", "team"]`）。
 - `min_confidence` (`float | None`): 最低置信度阈值（`0.0 ~ 1.0`）。
 
@@ -47,13 +47,13 @@ description: Use MemoHub MCP tools for persistent personal and team memory: fast
 - `space_id` (`str | None`): 目标空间 ID。
 - `visibility` (`str`, 默认 `"private"`): 四档 ACL 可见性，可选 `private` / `team` / `restricted` / `agent`。
 - `occurred_at` (`str | None`): 事实真实发生时间（ISO-8601），用于双时间轴事件时间（`valid_from`）锚定。
-- `uri_hint` (`str | None`): 建议归档的 `mem://` 子路径提示（如 `preferences`、`decisions/arch`）。
+- `uri_hint` (`str | None`): 目标空间下的**完整且唯一** `mem://` 路径（例如 `mem://personal/owner/memories/decisions/arch-2026.md` 或 `mem://team/alpha/conventions/uv-policy.md`）；若留空则由 MemoHub 自动生成 `mem://personal/{subject_id}/memories/{subpath}/{memory_id}.md` 或 `mem://team/{space_slug}/{subpath}/{memory_id}.md`（避免传入不带空间前缀或缺少唯一 `.md` 文件名的短路径以免发生 URI 冲突）。
 - `kind` (`str`, 默认 `"conversation"`): 源记录类型（如 `conversation`、`note`、`decision`）。
 - `subject_id` (`str | None`): 归属主体 ID。
 
 ### 2.4 `memory_browse` — `mem://` 虚拟目录渐进读取
 按 `L0 -> L1 -> L2` 三层渐进式浏览记忆树，大幅降低无关上下文的 Token 消耗。
-- `uri` (`str`, 默认 `"mem://"`): 目标虚拟路径（如 `mem://personal/owner/preferences`）。
+- `uri` (`str`, 默认 `"mem://"`): 目标虚拟路径（例如记忆条目目录 `mem://personal/owner/memories/preferences` 或画像视图 `mem://personal/owner/profile/static.md`、`mem://personal/owner/profile/dynamic.md`）。
 - `tier` (`str`, 默认 `"L1"`): 读取层级，可选 `"L0"`（极简目录/标题摘要）、`"L1"`（结构化概览）、`"L2"`（原文全文与溯源细节）。
 - `space_id` (`str | None`): 目标空间 ID。
 - `as_of` (`str | None`): 按指定历史时间点查看目录或内容快照。
@@ -63,7 +63,7 @@ description: Use MemoHub MCP tools for persistent personal and team memory: fast
 **注意：`memory_id` 与 `subject_id` 必须且只能二选一。**
 - `memory_id` (`str | None`): 指定单条事实 ID 进行软失效（保留历史版本以支持 `as_of` 回溯）。
 - `subject_id` (`str | None`): 指定主体 ID 执行 GDPR/合规级联彻底擦除（物理清理 L0 / L1 / 向量 / FTS / 溯源 / 修订 / 画像）。
-- `space_id` (`str | None`): 配合 `subject_id` 限定擦除范围，未传则擦除当前可见范围下该主体的全部记忆。
+- `space_id` (`str | None`): 配合 `subject_id` 限定擦除范围；未传（`space_id=None`）时由主体本人调用会擦除当前租户下该主体所属全部空间的数据，而由 `admin` 调用则仅擦除当前租户下的非个人空间（`personal` 空间仍受个人隐私边界保护）。
 - `reason` (`str`, 默认 `"user_requested"`): 失效或擦除原因审计备注。
 - `valid_to` (`str | None`): 仅单条失效时可选指定事件结束时间（ISO-8601）。
 

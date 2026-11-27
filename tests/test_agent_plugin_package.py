@@ -122,6 +122,30 @@ async def test_agent_plugin_manifests_and_mcp_configs() -> None:
     assert auth_header.startswith("Bearer ") and len(auth_header) > len("Bearer ")
 
 
+def _extract_tool_sections(markdown_text: str) -> dict[str, str]:
+    """Split SKILL.md '### ' subsections keyed by tool name."""
+    sections: dict[str, str] = {}
+    current_tool: str | None = None
+    buffer: list[str] = []
+    for line in markdown_text.splitlines():
+        if line.startswith("### "):
+            if current_tool is not None:
+                sections[current_tool] = "\n".join(buffer)
+            match = re.search(r"`(memory_[a-z_]+)`", line)
+            current_tool = match.group(1) if match else None
+            buffer = [line]
+        elif current_tool is not None:
+            if line.startswith("## ") or line.strip() == "---":
+                sections[current_tool] = "\n".join(buffer)
+                current_tool = None
+                buffer = []
+            else:
+                buffer.append(line)
+    if current_tool is not None:
+        sections[current_tool] = "\n".join(buffer)
+    return sections
+
+
 async def test_skill_md_matches_registered_mcp_tools_without_drift() -> None:
     """Assert SKILL.md YAML frontmatter and tool/parameter docs match create_mcp_server()."""
     skill_path = PLUGIN_DIR / "skills" / "memohub-memory" / "SKILL.md"
@@ -142,12 +166,18 @@ async def test_skill_md_matches_registered_mcp_tools_without_drift() -> None:
         "memory_forget",
     }
 
+    tool_sections = _extract_tool_sections(content)
+    assert set(tool_sections) == live_tool_names, (
+        f"Expected ### tool sections for {sorted(live_tool_names)}, got {sorted(tool_sections)}"
+    )
+
     for tool in live_tools:
-        assert tool.name in content, f"Registered MCP tool {tool.name!r} missing from SKILL.md"
+        section = tool_sections[tool.name]
+        assert tool.name in section
         props = tool.input_schema.get("properties", {})
         for param_name in props:
-            assert param_name in content, (
-                f"Parameter {param_name!r} of tool {tool.name!r} missing from SKILL.md"
+            assert f"`{param_name}`" in section, (
+                f"Parameter {param_name!r} of tool {tool.name!r} missing from its ### section"
             )
 
     key_params = (
@@ -162,6 +192,27 @@ async def test_skill_md_matches_registered_mcp_tools_without_drift() -> None:
     )
     for param in key_params:
         assert param in content, f"Key parameter {param!r} missing from SKILL.md"
+
+    # FactType enum values documented in memory_recall
+    recall_section = tool_sections["memory_recall"]
+    for fact_type in ("world", "experience", "preference", "procedure"):
+        assert f"`{fact_type}`" in recall_section, (
+            f"FactType {fact_type!r} missing from memory_recall section"
+        )
+
+    # Canonical mem:// paths (never broken mem://personal/owner/preferences)
+    assert "mem://personal/owner/preferences" not in content
+    assert "mem://personal/owner/memories/" in content
+    assert "mem://personal/owner/profile/static.md" in content
+
+    # uri_hint must clarify full unique mem:// URI semantics
+    retain_section = tool_sections["memory_retain"]
+    assert "mem://personal/owner/memories/" in retain_section
+    assert "mem://team/" in retain_section
+
+    # memory_forget space_id=None semantics must mention admin non-personal restriction
+    forget_section = tool_sections["memory_forget"]
+    assert "admin" in forget_section and "个人空间" in forget_section
 
     # 4-tier visibility, L0/L1/L2 progressive browsing, shared space_id, and PII safety
     for vis in ("private", "team", "restricted", "agent"):

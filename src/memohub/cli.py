@@ -391,6 +391,8 @@ def _cmd_up(args: argparse.Namespace) -> int:
     report = collect_doctor_report(cfg)
     mcp_cfg = _build_mcp_config(cfg, args) if args.with_mcp else None
     _print_startup_banner(cfg, mcp_cfg=mcp_cfg, check_only=args.check_only)
+    for warning in report["warnings"]:
+        print(f"Warning: {warning}", file=sys.stderr)
 
     if args.docker_up:
         if cfg.mode != "team":
@@ -421,10 +423,14 @@ def _cmd_up(args: argparse.Namespace) -> int:
         return 0
 
     if args.docker_up and cfg.mode == "team":
-        proc = subprocess.run(["docker", "compose", "up", "-d", "postgres"], check=False)
+        proc = subprocess.run(
+            ["docker", "compose", "up", "-d", "--wait", "postgres"],
+            check=False,
+        )
         if proc.returncode != 0:
             print(
-                f"Error: 'docker compose up -d postgres' failed with exit code {proc.returncode}.",
+                "Error: 'docker compose up -d --wait postgres' failed with exit code "
+                f"{proc.returncode}.",
                 file=sys.stderr,
             )
             return 2

@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -364,7 +365,7 @@ def test_cli_up_launch_applies_overrides_and_optional_mcp(
         ]
     )
     assert rc_team == 0
-    assert docker_cmds == [["docker", "compose", "up", "-d", "postgres"]]
+    assert docker_cmds == [["docker", "compose", "up", "-d", "--wait", "postgres"]]
     assert uvicorn_runs == [("memohub.api.app:app", "0.0.0.0", 8777, False)]
     assert len(captured_mcp_cfgs) == 1
     assert captured_mcp_cfgs[0].base_url == "http://127.0.0.1:8777"
@@ -565,3 +566,42 @@ def test_cli_openapi_exports_valid_utf8_json_and_entry_point(
     assert "doctor" in proc.stdout
     assert "openapi" in proc.stdout
     assert "eval" in proc.stdout
+
+
+def test_cli_up_emits_doctor_warnings_to_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify `memohub up` surfaces all doctor warnings (missing MEMOHUB_API_KEY / PYTHONUTF8)."""
+    _isolate_env(monkeypatch, tmp_path, api_key="   ")
+    specs = {"psycopg", "pgvector", "jieba", "mcp", "sqlite_vec"}
+    monkeypatch.setattr(
+        cli.importlib.util,
+        "find_spec",
+        lambda name: object() if name in specs else None,
+    )
+    monkeypatch.setattr(cli.uvicorn, "run", lambda *_a, **_kw: None)
+
+    # 1. Team mode without MEMOHUB_API_KEY surfaces warning in --check-only and normal startup
+    rc_check = cli.main(["up", "--mode", "team", "--check-only"])
+    assert rc_check == 0
+    err_check = capsys.readouterr().err
+    assert "Warning: MEMOHUB_API_KEY is not set; team Bearer auth is disabled." in err_check
+
+    rc_up = cli.main(["up", "--mode", "team"])
+    assert rc_up == 0
+    err_up = capsys.readouterr().err
+    assert "Warning: MEMOHUB_API_KEY is not set; team Bearer auth is disabled." in err_up
+
+    # 2. Missing PYTHONUTF8=1 / utf8_mode surfaces UTF-8 warning to stderr
+    monkeypatch.delenv("PYTHONUTF8", raising=False)
+    with monkeypatch.context() as mp:
+        mp.setattr(cli.sys, "flags", SimpleNamespace(utf8_mode=0))
+        rc_utf8 = cli.main(["up", "--mode", "personal", "--check-only"])
+    assert rc_utf8 == 0
+    err_utf8 = capsys.readouterr().err
+    assert (
+        "Warning: PYTHONUTF8=1 is recommended on Windows for UTF-8 path and stdio safety."
+        in err_utf8
+    )

@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 from fastapi.testclient import TestClient
 
+import memohub.api.app as app_module
 from memohub import __version__
 from memohub.api.app import app, get_engine, get_request_context
 from memohub.cli import export_openapi_schema
@@ -214,6 +219,7 @@ def test_docker_compose_uses_named_volume_only_and_team_stack() -> None:
     pg = services["postgres"]
     assert pg["image"] == "pgvector/pgvector:pg16"
     assert pg["volumes"] == ["memohub_pgdata:/var/lib/postgresql/data"]
+    assert "127.0.0.1:${MEMOHUB_PG_PORT:-5432}:5432" in pg["ports"]
     assert "pg_isready" in " ".join(pg["healthcheck"]["test"])
     assert "POSTGRES_USER" in pg["environment"]
     assert "POSTGRES_PASSWORD" in pg["environment"]
@@ -240,7 +246,11 @@ def test_docker_compose_uses_named_volume_only_and_team_stack() -> None:
         "MEMOHUB_EMBEDDING_DIM",
     ):
         assert env_key in api_env, f"Missing {env_key} in memohub-api environment"
-    assert "${MEMOHUB_PORT:-8765}:8765" in api["ports"]
+    assert (
+        api_env["MEMOHUB_API_KEY"]
+        == "${MEMOHUB_API_KEY:?Set MEMOHUB_API_KEY in .env before starting team Compose stack}"
+    )
+    assert "127.0.0.1:${MEMOHUB_PORT:-8765}:8765" in api["ports"]
     assert "127.0.0.1:8765/health" in " ".join(api["healthcheck"]["test"])
 
     mcp = services["memohub-mcp"]
@@ -259,6 +269,10 @@ def test_docker_compose_uses_named_volume_only_and_team_stack() -> None:
     assert mcp_env["MEMOHUB_URL"] == "http://memohub-api:8765"
     for env_key in ("MEMOHUB_API_KEY", "MEMOHUB_TENANT_ID", "MEMOHUB_SPACE_ID", "MEMOHUB_USER_ID"):
         assert env_key in mcp_env, f"Missing {env_key} in memohub-mcp environment"
+    assert (
+        mcp_env["MEMOHUB_API_KEY"]
+        == "${MEMOHUB_API_KEY:?Set MEMOHUB_API_KEY in .env before starting team Compose stack}"
+    )
     assert "127.0.0.1:${MEMOHUB_MCP_PORT:-8766}:8766" in mcp["ports"]
 
     # Strictly zero host bind mounts anywhere
@@ -427,3 +441,161 @@ def test_mem0_pagination_clamps_previous_on_empty_out_of_range_page(tmp_path: Pa
     finally:
         app.dependency_overrides.clear()
         asyncio.run(repo.close())
+
+
+def _run_isolated_extra_probe(
+    tmp_path: Path,
+    *,
+    blocked_roots: tuple[str, ...],
+    mode: str,
+    expected_repo_cls: str,
+    blocked_repo_attr: str,
+    blocked_repo_module: str,
+) -> None:
+    """Spawn a fresh UTF-8 Python process with optional driver imports blocked at sys.meta_path."""
+    script = f"""
+import importlib.abc
+import sys
+
+BLOCKED = set({list(blocked_roots)!r})
+
+class _DriverBlocker(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        root = fullname.split(".", 1)[0]
+        if root in BLOCKED:
+            raise ModuleNotFoundError(f"Blocked optional driver {{fullname!r}}", name=fullname)
+        return None
+
+sys.meta_path.insert(0, _DriverBlocker())
+
+import memohub.api.app as app_module
+schema = app_module.app.openapi()
+assert "/health" in schema["paths"]
+assert "/v1/spaces/{{space_id}}/retain" in schema["paths"]
+assert {blocked_repo_module!r} not in sys.modules
+
+engine = app_module._create_engine()
+assert type(engine.repo).__name__ == {expected_repo_cls!r}
+assert {blocked_repo_module!r} not in sys.modules
+for pkg in BLOCKED:
+    assert not any(m == pkg or m.startswith(pkg + ".") for m in sys.modules), pkg
+
+import memohub.storage as storage_pkg
+from memohub.storage import StorageRepository
+assert StorageRepository is not None
+assert getattr(storage_pkg, {expected_repo_cls!r}).__name__ == {expected_repo_cls!r}
+assert {blocked_repo_module!r} not in sys.modules
+
+try:
+    getattr(storage_pkg, "NonExistentRepository")
+except AttributeError:
+    pass
+else:
+    raise AssertionError("Expected AttributeError for unknown storage attribute")
+
+try:
+    getattr(storage_pkg, {blocked_repo_attr!r})
+except ModuleNotFoundError:
+    pass
+else:
+    raise AssertionError("Expected ModuleNotFoundError when lazily importing blocked repo")
+"""
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith("MEMOHUB_"):
+            del env[key]
+    env["PYTHONUTF8"] = "1"
+    env["MEMOHUB_MODE"] = mode
+    env["MEMOHUB_POSTGRES_DSN"] = "postgresql://memohub:memohub@127.0.0.1:5432/memohub"
+    env["MEMOHUB_SQLITE_PATH"] = str(tmp_path / "isolated.db")
+    env["MEMOHUB_MD_EXPORT_DIR"] = str(tmp_path / "md")
+
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", "-c", script],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Isolated {mode} boot failed (rc={proc.returncode}):\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def test_team_mode_boots_without_sqlite_vec_via_lazy_storage_imports(tmp_path: Path) -> None:
+    """Simulate `--extra team` Docker container (sqlite_vec absent): app & engine boot cleanly."""
+    _run_isolated_extra_probe(
+        tmp_path,
+        blocked_roots=("sqlite_vec",),
+        mode="team",
+        expected_repo_cls="PostgresRepository",
+        blocked_repo_attr="SqliteRepository",
+        blocked_repo_module="memohub.storage.sqlite_repo",
+    )
+
+
+def test_personal_mode_boots_without_psycopg_or_pgvector_via_lazy_storage_imports(
+    tmp_path: Path,
+) -> None:
+    """Simulate `--extra personal`-only install (psycopg/pgvector absent): clean app boot."""
+    _run_isolated_extra_probe(
+        tmp_path,
+        blocked_roots=("psycopg", "psycopg_pool", "pgvector"),
+        mode="personal",
+        expected_repo_cls="SqliteRepository",
+        blocked_repo_attr="PostgresRepository",
+        blocked_repo_module="memohub.storage.postgres_repo",
+    )
+
+
+def test_team_mode_get_request_context_normalizes_whitespace_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Whitespace-only MEMOHUB_API_KEY disables Bearer auth; padded keys compare stripped."""
+    from memohub.models import UserProfile
+
+    class _DummyEngine:
+        async def get_profile(
+            self, ctx: RequestContext, space_id: str, subject_id: str
+        ) -> UserProfile:
+            return UserProfile(tenant_id=ctx.tenant_id, space_id=space_id, subject_id=subject_id)
+
+    monkeypatch.setattr(app_module.settings, "mode", "team")
+    app.dependency_overrides[get_engine] = lambda: _DummyEngine()
+    try:
+        with TestClient(app, follow_redirects=False) as client:
+            monkeypatch.setattr(app_module.settings, "api_key", "   \t ")
+            assert client.get("/compat/mem0/v1/ping").status_code == 200
+            assert client.get("/v1/spaces/personal:owner/profile/owner").status_code == 200
+
+            monkeypatch.setattr(app_module.settings, "api_key", "  secret-team-key \n")
+            assert client.get("/compat/mem0/v1/ping").status_code == 401
+            assert client.get("/v1/spaces/personal:owner/profile/owner").status_code == 401
+            assert (
+                client.get(
+                    "/compat/mem0/v1/ping",
+                    headers={"Authorization": "Bearer   secret-team-key \n"},
+                ).status_code
+                == 401
+            )
+            assert (
+                client.get(
+                    "/v1/spaces/personal:owner/profile/owner",
+                    headers={"Authorization": "Bearer secret-team-key"},
+                ).status_code
+                == 200
+            )
+            assert (
+                client.get(
+                    "/compat/mem0/v1/ping",
+                    headers={"Authorization": "Token secret-team-key"},
+                ).status_code
+                == 200
+            )
+    finally:
+        app.dependency_overrides.clear()

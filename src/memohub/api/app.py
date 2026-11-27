@@ -36,7 +36,7 @@ from memohub.models import (
     UriTier,
     UserProfile,
 )
-from memohub.storage import PostgresRepository, SqliteRepository
+from memohub.storage.base import StorageRepository
 
 OPENAPI_TAGS: list[dict[str, Any]] = [
     {
@@ -87,11 +87,18 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
 
 
 def _create_engine() -> MemoHubEngine:
-    repo = (
-        PostgresRepository(settings.postgres_dsn, embedding_dim=settings.embedding_dim)
-        if settings.mode == "team"
-        else SqliteRepository(settings.sqlite_path, embedding_dim=settings.embedding_dim)
-    )
+    if settings.mode == "team":
+        from memohub.storage.postgres_repo import PostgresRepository
+
+        repo: StorageRepository = PostgresRepository(
+            settings.postgres_dsn, embedding_dim=settings.embedding_dim
+        )
+    else:
+        from memohub.storage.sqlite_repo import SqliteRepository
+
+        repo = SqliteRepository(
+            settings.sqlite_path, embedding_dim=settings.embedding_dim
+        )
     return MemoHubEngine(
         cfg=settings,
         repo=repo,
@@ -122,10 +129,11 @@ def get_request_context(
     x_agent_id: str = Header(default="default"),
 ) -> RequestContext:
     """Zero-trust identity extraction: team mode requires valid Bearer (or mem0 Token) API key."""
-    if settings.mode == "team" and settings.api_key:
-        allowed = {f"Bearer {settings.api_key}"}
+    configured_key = settings.api_key.strip()
+    if settings.mode == "team" and configured_key:
+        allowed = {f"Bearer {configured_key}"}
         if request.url.path.startswith("/compat/mem0/"):
-            allowed.add(f"Token {settings.api_key}")
+            allowed.add(f"Token {configured_key}")
         if authorization not in allowed:
             raise HTTPException(status_code=401, detail="Invalid or missing API key")
     return RequestContext(tenant_id=x_tenant_id, user_id=x_user_id, agent_id=x_agent_id)

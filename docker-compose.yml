@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: ${MEMOHUB_PG_PASSWORD:-memohub}
       POSTGRES_DB: ${MEMOHUB_PG_DB:-memohub}
     ports:
-      - "${MEMOHUB_PG_PORT:-5432}:5432"
+      - "127.0.0.1:${MEMOHUB_PG_PORT:-5432}:5432"
     volumes:
       - memohub_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -28,7 +28,7 @@ services:
       MEMOHUB_HOST: 0.0.0.0
       MEMOHUB_PORT: "8765"
       MEMOHUB_POSTGRES_DSN: postgresql://${MEMOHUB_PG_USER:-memohub}:${MEMOHUB_PG_PASSWORD:-memohub}@postgres:5432/${MEMOHUB_PG_DB:-memohub}
-      MEMOHUB_API_KEY: ${MEMOHUB_API_KEY:-}
+      MEMOHUB_API_KEY: ${MEMOHUB_API_KEY:?Set MEMOHUB_API_KEY in .env before starting team Compose stack}
       MEMOHUB_LLM_BASE_URL: ${MEMOHUB_LLM_BASE_URL:-https://api.deepseek.com/v1}
       MEMOHUB_LLM_API_KEY: ${MEMOHUB_LLM_API_KEY:-}
       MEMOHUB_LLM_MODEL: ${MEMOHUB_LLM_MODEL:-deepseek-chat}
@@ -37,7 +37,7 @@ services:
       MEMOHUB_EMBEDDING_MODEL: ${MEMOHUB_EMBEDDING_MODEL:-BAAI/bge-m3}
       MEMOHUB_EMBEDDING_DIM: ${MEMOHUB_EMBEDDING_DIM:-1024}
     ports:
-      - "${MEMOHUB_PORT:-8765}:8765"
+      - "127.0.0.1:${MEMOHUB_PORT:-8765}:8765"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=3)"]
       interval: 10s
@@ -56,7 +56,7 @@ services:
     environment:
       PYTHONUTF8: "1"
       MEMOHUB_URL: http://memohub-api:8765
-      MEMOHUB_API_KEY: ${MEMOHUB_API_KEY:-}
+      MEMOHUB_API_KEY: ${MEMOHUB_API_KEY:?Set MEMOHUB_API_KEY in .env before starting team Compose stack}
       MEMOHUB_TENANT_ID: ${MEMOHUB_TENANT_ID:-local}
       MEMOHUB_SPACE_ID: ${MEMOHUB_SPACE_ID:-personal:owner}
       MEMOHUB_USER_ID: ${MEMOHUB_USER_ID:-owner}

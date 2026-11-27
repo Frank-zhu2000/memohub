@@ -84,9 +84,9 @@ MemoHub MVP v0.1 已按架构规范完成全部实线能力交付与工程化封
    - Alice 写入编码偏好与当前任务并 flush，磁盘生成 `personal/alice/persona.md` 与 `memories/preference.md`。
    - 模拟用户在 `persona.md` 手工新增“编码风格”与手机号 `13900139000`，调用 `POST /v1/personal/md/sync` 后，系统经 `WriteGuard` 自动脱敏为 `139****9000`（`pii_redacted=True`, `matched_rules=["cn_mobile"]`）并回写数据库与渲染文件，明文手机号零落库。
 4. **Team 共享空间 `team:eng` 四档 ACL 与 `/compat/mem0` 兼容协议**：
-   - `boss` 在 `team:eng` 写入 `team` 级规范与 `restricted` 级 P0 事故（`mem://team/eng/incidents/p0-2026.md`），仅授予 `alice` 两个前缀读权限、授予 `bob` `mem://team/eng/conventions/` 读权限。
-   - 实测 `bob` 可召回团队规范，但在 `recall`、`GET /v1/memories/{id}`（返回 `404`）与 `GET /v1/uri/read`（L2 事故目录）均**严格无法窥见** `restricted` 事故或 `alice` 的 `private` 条目。
-   - 通过 `/compat/mem0/v3/memories/search/` 验证 `RecallFilters(user_id, agent_id)` SQL `WHERE` 下推：在 `bob` 存在 10 条高相似度条目的 `team:eng` 空间中，指定 `filters={"user_id": "alice"}, top_k=2` 准确返回 `alice` 的 2 条记录而不被 `top_k` 饥饿截断。
+   - `boss` 在 `team:eng` 写入 `team` 级规范与 `restricted` 级 P0 事故（`mem://team/eng/incidents/p0-2026.md`），仅授予 `alice` 两个前缀读权限、授予 `bob` `mem://team/eng/conventions/` 读权限（`test_personal_and_team_end_to_end_pilot_workflow`）。
+   - 实测 `bob` 可召回团队规范，但在 `recall`、`GET /v1/memories/{id}`（返回 `404`）与 `GET /v1/uri/read`（L2 事故目录）均**严格无法窥见** `restricted` 事故（`test_personal_and_team_end_to_end_pilot_workflow`）；此外，`alice` 在 `team:eng` 内的 `private` 条目对 `bob` 的隔离亦由 `test_shared_space_mem0_search_pushes_user_and_agent_filters_before_top_k` 验证（即使 `bob` 显式指定 `filters={"user_id": "alice"}, top_k=10` 也绝不召回 `alice` 的 `private` 记忆）。
+   - 通过 `/compat/mem0/v3/memories/search/`（`test_shared_space_mem0_search_pushes_user_and_agent_filters_before_top_k`）验证 `RecallFilters(user_id, agent_id)` SQL `WHERE` 下推：在 `bob` 存在 10 条高相似度条目的 `team:eng` 空间中，指定 `filters={"user_id": "alice"}, top_k=2` 准确返回 `alice` 的 2 条记录而不被 `top_k` 饥饿截断。
 5. **Subject GDPR 级联擦除与隔离保留**：
    - Alice 调用 `DELETE /v1/subjects/alice/erasure` 后，返还擦除计数（`items == 3`、`profiles >= 1`、`md_files >= 4`），`personal/alice` 本地目录彻底删除，SQLite `memory_vec` 与 `memory_fts` 残留严格为 `0`；同时 `boss` 在 `team:eng` 的受限事故记录保持完好（`200 OK`）。
 
@@ -117,7 +117,7 @@ MemoHub MVP v0.1 已按架构规范完成全部实线能力交付与工程化封
 
 ### 全量测试与代码质量门禁实测
 
-- `uv run pytest -v -W error`：**`171 passed, 2 skipped`**（0 warnings；2 个跳过用例分别为受环境条件保护的 `@pytest.mark.live` 与 `@pytest.mark.postgres`，详见第 6 节说明）。
+- `uv run pytest -v -W error`：**`175 passed, 2 skipped`**（0 warnings；2 个跳过用例分别为受环境条件保护的 `@pytest.mark.live` 与 `@pytest.mark.postgres`，详见第 6 节说明）。
 - `uv run ruff check src tests plugins/claude-code/scripts`：**`All checks passed!`**（0 errors）。
 
 ---
@@ -129,8 +129,8 @@ MemoHub MVP v0.1 已按架构规范完成全部实线能力交付与工程化封
 为确保验收结论 100% 基于真实观测证据，特此明确披露当前构建主机的运行环境边界：
 
 1. **离线 SQLite + 确定性路由替代真机云端 API**：本机未配置真实的 `MEMOHUB_LLM_API_KEY` 与 `MEMOHUB_EMBEDDING_API_KEY`（`.env` 不存在，`memohub doctor --json` 报告 `ready_for_mode = false`），因此 `memohub eval` 与自动化测试使用确定性离线测试替身 **`FakeModelRouter`** / **`BenchmarkRouter`** 与 `httpx.MockTransport` 驱动真实 `MemoHubEngine` + `SQLite` + `sqlite-vec` (`v0.1.9`) + `jieba` FTS5 执行。`tests/test_guard_and_router.py::test_model_router_live_smoke`（`@pytest.mark.live`）在本次运行中按预期 **SKIPPED**，**未捏造任何云端实测响应或延迟数据**。
-2. **PostgreSQL 契约由 `_FakePool` 与 DDL 静态校验替代真机 Docker 实例**：本机未安装 Docker CLI（`docker_available = false`）且未提供运行中的 PostgreSQL 实例（`MEMOHUB_TEST_POSTGRES_DSN` 未设置），因此 `tests/test_postgres_repo.py` 中的 `PostgresRepository` 查询构造、SQL 参数下推、`SET LOCAL app.tenant_id` 事务注入与错误映射均通过内存模拟连接池 **`_FakePool`** 检验，迁移脚本 `001_init.sql`（含 `ENABLE/FORCE ROW LEVEL SECURITY`）通过静态 SQL 断言检验；`tests/test_postgres_repo.py::test_postgres_live_contract_suite`（`@pytest.mark.postgres`）按预期 **SKIPPED**。
-3. **Windows 中文路径兼容实证**：全部 171 个通过用例与 40 题 `memohub eval` 均直接运行于 Windows 中文路径工作区并显式启用 `PYTHONUTF8=1`，所有文件读写均显式指定 `encoding="utf-8"`。
+2. **PostgreSQL 契约由 `_FakePool` 与 DDL 静态校验替代真机 Docker 实例**：本机未安装 Docker CLI（`docker_available = false`）且未提供运行中的 PostgreSQL 实例（`MEMOHUB_TEST_POSTGRES_DSN` 未设置），因此 `tests/test_postgres_repo.py` 中的 `PostgresRepository` 查询构造、SQL 参数下推、`SELECT set_config('app.tenant_id', %s, true)` 事务注入与错误映射均通过内存模拟连接池 **`_FakePool`** 检验，迁移脚本 `src/memohub/storage/migrations/postgres/001_init.sql`（含 `ENABLE/FORCE ROW LEVEL SECURITY`）通过静态 SQL 断言检验；`tests/test_postgres_repo.py::test_postgres_live_contract_suite`（`@pytest.mark.postgres`）按预期 **SKIPPED**。
+3. **Windows 中文路径兼容实证**：全部 175 个通过用例与 40 题 `memohub eval` 均直接运行于 Windows 中文路径工作区并显式启用 `PYTHONUTF8=1`，所有文件读写均显式指定 `encoding="utf-8"`。
 
 ### 6.2 真机 PostgreSQL 与云端模型联调 Runbook
 

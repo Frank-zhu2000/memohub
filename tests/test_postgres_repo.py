@@ -193,7 +193,12 @@ def test_docker_compose_uses_named_volume_and_no_host_bind_mount() -> None:
     content = _COMPOSE_PATH.read_text(encoding="utf-8")
     assert "pgvector/pgvector:pg16" in content
     assert "memohub_pgdata:/var/lib/postgresql/data" in content
-    assert "${MEMOHUB_PG_PORT:-5432}:5432" in content
+    assert "127.0.0.1:${MEMOHUB_PG_PORT:-5432}:5432" in content
+    expected_api_key_line = (
+        "MEMOHUB_API_KEY: ${MEMOHUB_API_KEY:?"
+        "Set MEMOHUB_API_KEY in .env before starting team Compose stack}"
+    )
+    assert expected_api_key_line in content
     assert "pg_isready" in content
     assert re.search(r"(?m)^volumes:\s*\n\s+memohub_pgdata:", content)
     assert "./data:" not in content

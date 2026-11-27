@@ -78,10 +78,10 @@ $env:PYTHONUTF8=1; uv run memohub up --mode team --docker-up --with-mcp
 
 ### 3. Team / Infra 单栈 Docker Compose 部署
 
-`docker-compose.yml` 编排了 `postgres`（`pgvector/pgvector:pg16`）、`memohub-api`（`MEMOHUB_MODE=team`）与可选 `memohub-mcp`（`profiles: ["mcp"]`），且严格使用 Docker **named volume**（`memohub_pgdata`）持久化数据，**零宿主机 bind mount**（避免 Windows 中文路径挂载问题）。
+`docker-compose.yml` 编排了 `postgres`（`pgvector/pgvector:pg16`）、`memohub-api`（`MEMOHUB_MODE=team`）与可选 `memohub-mcp`（`profiles: ["mcp"]`），且严格使用 Docker **named volume**（`memohub_pgdata`）持久化数据，**零宿主机 bind mount**（避免 Windows 中文路径挂载问题）。出于最小暴露面安全基线，Compose 默认将全部宿主机端口绑定到回环地址 `127.0.0.1`（`5432` / `8765` / `8766`），并在 `.env` 中强制要求非空 `MEMOHUB_API_KEY`。
 
 ```powershell
-# 1) 在 .env 中设置 MEMOHUB_LLM_API_KEY / MEMOHUB_EMBEDDING_API_KEY / MEMOHUB_API_KEY 后启动 Team 核心栈
+# 1) 在 .env 中设置 MEMOHUB_LLM_API_KEY / MEMOHUB_EMBEDDING_API_KEY / MEMOHUB_API_KEY（必填）后启动 Team 核心栈
 docker compose up -d
 
 # 2) 若需同时启用容器内 Streamable HTTP MCP 网关（默认仅绑定 127.0.0.1:8766）

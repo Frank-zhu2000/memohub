@@ -545,3 +545,106 @@ async def test_recall_p95_latency_under_500ms_on_local_sqlite(tmp_path: Path) ->
     finally:
         await engine.stop()
         await repo.close()
+
+
+async def test_sqlite_vec_vector_only_recall_under_recall_filters_zero_fts_overlap(
+    tmp_path: Path,
+) -> None:
+    repo = SqliteRepository(str(tmp_path / "vec_only_filters.db"), embedding_dim=4)
+    await repo.init_schema()
+    alice = RequestContext(tenant_id="t_vec", user_id="alice", agent_id="claude", roles=["member"])
+    bob = RequestContext(tenant_id="t_vec", user_id="bob", agent_id="claude", roles=["member"])
+    try:
+        await repo.ensure_space(
+            alice,
+            SpaceRecord(id="team:vec", tenant_id="t_vec", kind=SpaceKind.TEAM, owner_id="alice"),
+        )
+        close_vec = [1.0, 0.0, 0.0, 0.0]
+        target_vec = [0.6, 0.8, 0.0, 0.0]
+
+        # 60 closer WORLD distractors (distance = 0.0 to close_vec)
+        for i in range(60):
+            distractor = _make_item(
+                f"world_dist_{i}",
+                f"世界背景噪音条目编号 {i} 用于验证向量过滤",
+                uri_path=f"mem://team/vec/world/{i}.md",
+                fact_type=FactType.WORLD,
+                visibility=Visibility.TEAM,
+                confidence=0.95,
+                user_id="alice",
+                tenant_id="t_vec",
+                space_id="team:vec",
+            )
+            await repo.upsert_memory(alice, distractor, close_vec)
+
+        # 1 slightly farther PREFERENCE target sharing ZERO FTS tokens with the query string
+        target = _make_item(
+            "pref_target_1",
+            "偏好深色极简界面与无糖冰美式",
+            uri_path="mem://team/vec/pref/target.md",
+            fact_type=FactType.PREFERENCE,
+            visibility=Visibility.TEAM,
+            confidence=0.92,
+            user_id="alice",
+            tenant_id="t_vec",
+            space_id="team:vec",
+        )
+        await repo.upsert_memory(alice, target, target_vec)
+
+        # Pure vector-only query (zero FTS token overlap across all seeded items)
+        zero_overlap_query = "xyzzy_quantum_nonexistent_token"
+        assert repo._conn is not None
+        from memohub.storage.tokenizer import build_fts5_query
+
+        fts_cnt = repo._conn.execute(
+            "SELECT COUNT(*) FROM memory_fts WHERE memory_fts MATCH ? AND tenant_id = ?",
+            (build_fts5_query(zero_overlap_query), "t_vec"),
+        ).fetchone()[0]
+        assert fts_cnt == 0
+
+        # Case A: 60 closer WORLD distractors + 1 farther PREFERENCE target;
+        # RecallFilters(fact_types=[FactType.PREFERENCE]) with top_k=1 (vec_k=30 < 60)
+        # MUST push down filter before k and return pref_target_1.
+        hits_pref_only = await repo.hybrid_search(
+            alice,
+            "team:vec",
+            zero_overlap_query,
+            close_vec,
+            top_k=1,
+            filters=RecallFilters(fact_types=[FactType.PREFERENCE]),
+        )
+        assert [m.id for m in hits_pref_only] == ["pref_target_1"]
+
+        # 40 additional closer PREFERENCE distractors excluded by visibility or min_confidence
+        for i in range(40):
+            is_low_conf = i % 2 == 0
+            pref_dist = _make_item(
+                f"pref_dist_{i}",
+                f"低置信或他人私有偏好干扰 {i}",
+                uri_path=f"mem://team/vec/pref_dist/{i}.md",
+                fact_type=FactType.PREFERENCE,
+                visibility=Visibility.TEAM if is_low_conf else Visibility.PRIVATE,
+                confidence=0.40 if is_low_conf else 0.99,
+                user_id="alice" if is_low_conf else "bob",
+                tenant_id="t_vec",
+                space_id="team:vec",
+            )
+            await repo.upsert_memory(alice if is_low_conf else bob, pref_dist, close_vec)
+
+        # Case B: Combined RecallFilters (fact_types + visibilities + min_confidence)
+        # excludes all 100 closer distractors; only pref_target_1 survives.
+        hits_combined = await repo.hybrid_search(
+            alice,
+            "team:vec",
+            zero_overlap_query,
+            close_vec,
+            top_k=1,
+            filters=RecallFilters(
+                fact_types=[FactType.PREFERENCE],
+                visibilities=[Visibility.TEAM],
+                min_confidence=0.85,
+            ),
+        )
+        assert [m.id for m in hits_combined] == ["pref_target_1"]
+    finally:
+        await repo.close()

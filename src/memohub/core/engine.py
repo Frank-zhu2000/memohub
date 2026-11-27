@@ -16,7 +16,8 @@ from memohub.core.buffer_worker import ExtractionBufferWorker, merge_profile_ent
 from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
 from memohub.core.recall_assembler import assemble_recall_budget, estimate_profile_tokens
-from memohub.core.uri_projector import UriProjector
+from memohub.core.uri_projector import UriProjector, _is_canonical_personal_space
+from memohub.exceptions import InvalidInputError
 from memohub.models import (
     AclEntry,
     AclGrantRequest,
@@ -270,7 +271,11 @@ class MemoHubEngine:
             )
             profile.rendered_md = self.projector.render_profile_md(profile)
             saved = await self.repo.save_profile(ctx, profile)
-            if self.cfg.mode == "personal" and is_personal:
+            if (
+                self.cfg.mode == "personal"
+                and is_personal
+                and _is_canonical_personal_space(space_id, subject_id)
+            ):
                 self.projector.sync_personal_profile_md(saved)
             return saved
 
@@ -430,16 +435,24 @@ class MemoHubEngine:
             return
         try:
             personal_dir = self.projector._safe_personal_dir(ctx.user_id)
-        except ValueError:
+        except InvalidInputError:
             return
         primary_space_id = f"personal:{ctx.user_id}"
         fallback_to_legacy = False
         async with self.worker.subject_sync_guard(ctx.tenant_id, primary_space_id, ctx.user_id):
             if not personal_dir.exists():
                 return
+            primary_sp = await self.repo.get_space(ctx, primary_space_id)
+            legacy_sp = (
+                await self.repo.get_space(ctx, "personal")
+                if primary_sp is None
+                else None
+            )
             if (
-                await self.repo.get_space(ctx, primary_space_id) is None
-                and await self.repo.get_space(ctx, "personal") is not None
+                primary_sp is None
+                and legacy_sp is not None
+                and legacy_sp.kind == SpaceKind.PERSONAL
+                and legacy_sp.owner_id == ctx.user_id
             ):
                 fallback_to_legacy = True
             else:
@@ -471,17 +484,21 @@ class MemoHubEngine:
             )
 
         async with self.worker.subject_sync_guard(ctx.tenant_id, space_id, subject_id):
-            fm, raw_static, raw_dynamic = self.projector.parse_personal_profile_md(subject_id)
-            if fm.get("subject_id") != subject_id or fm.get("space_id") != space_id:
-                raise ValueError(
-                    "Frontmatter subject_id or space_id does not match request target"
-                )
-
             existing_space = await self.repo.get_space(ctx, space_id)
             inferred_kind, default_vis = _infer_space_defaults(space_id)
             effective_kind = existing_space.kind if existing_space is not None else inferred_kind
-            if effective_kind != SpaceKind.PERSONAL:
-                raise ValueError("Personal Markdown sync only supports personal spaces")
+            if effective_kind != SpaceKind.PERSONAL or not _is_canonical_personal_space(
+                space_id, subject_id
+            ):
+                raise InvalidInputError(
+                    "Personal Markdown sync only supports canonical personal spaces"
+                )
+
+            fm, raw_static, raw_dynamic = self.projector.parse_personal_profile_md(subject_id)
+            if fm.get("subject_id") != subject_id or fm.get("space_id") != space_id:
+                raise InvalidInputError(
+                    "Frontmatter subject_id or space_id does not match request target"
+                )
 
             sanitized_static, static_redacted, static_rules = self._guard_bullets_with_audit(
                 raw_static
@@ -568,11 +585,7 @@ class MemoHubEngine:
             ctx.user_id == subject_id
             and self.cfg.mode == "personal"
             and self.projector.enable_local_md
-            and (
-                space_id is None
-                or space_id == f"personal:{subject_id}"
-                or space_id == "personal"
-            )
+            and (space_id is None or _is_canonical_personal_space(space_id, subject_id))
         )
         if should_erase_md:
             self.projector._safe_personal_dir(subject_id)
@@ -587,9 +600,13 @@ class MemoHubEngine:
                 )
                 for sp_id in candidates:
                     sp = await self.repo.get_space(ctx, sp_id)
+                    if sp is not None:
+                        if sp.kind == SpaceKind.PERSONAL and sp.owner_id == subject_id:
+                            has_personal_in_tenant = True
+                            break
+                        continue
                     if (
-                        (sp is not None and sp.owner_id == subject_id)
-                        or await self.repo.get_profile(ctx, sp_id, subject_id) is not None
+                        await self.repo.get_profile(ctx, sp_id, subject_id) is not None
                         or bool(await self.repo.list_by_uri(ctx, sp_id, "mem://"))
                     ):
                         has_personal_in_tenant = True
@@ -599,7 +616,8 @@ class MemoHubEngine:
             if (
                 should_erase_md
                 and not has_personal_in_tenant
-                and space_id in {f"personal:{subject_id}", "personal"}
+                and space_id is not None
+                and _is_canonical_personal_space(space_id, subject_id)
                 and (counts["items"] + counts["sources"] + counts["profiles"]) > 0
             ):
                 has_personal_in_tenant = True

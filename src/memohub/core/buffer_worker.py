@@ -14,7 +14,7 @@ from typing import Any
 
 from memohub.config import Settings
 from memohub.core.llm_router import ModelRouter
-from memohub.core.uri_projector import UriProjector
+from memohub.core.uri_projector import UriProjector, _is_canonical_personal_space
 from memohub.models import (
     ExtractedFact,
     ExtractStatus,
@@ -701,6 +701,7 @@ class ExtractionBufferWorker:
             if (
                 self.cfg.mode == "personal"
                 and is_personal
+                and _is_canonical_personal_space(space_id, subject_id)
                 and self.projector.enable_local_md
                 and actor_ctx.user_id == subject_id
             ):

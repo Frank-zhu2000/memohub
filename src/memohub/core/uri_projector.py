@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from urllib.parse import unquote
 
+from memohub.exceptions import InvalidInputError
 from memohub.models import (
     FactType,
     MemoryItem,
@@ -18,6 +19,11 @@ from memohub.models import (
     UriTier,
     UserProfile,
 )
+
+
+def _is_canonical_personal_space(space_id: str, subject_id: str) -> bool:
+    """Return True only for canonical personal spaces mapped to personal/{subject_id}/."""
+    return space_id in {f"personal:{subject_id}", "personal"}
 
 
 class UriProjector:
@@ -31,10 +37,10 @@ class UriProjector:
     def normalize_uri(uri: str) -> str:
         """Normalize a mem:// virtual URI and reject path-traversal attempts."""
         if not isinstance(uri, str):
-            raise ValueError("URI must be a string")
+            raise InvalidInputError("URI must be a string")
         raw = uri.strip()
         if "\x00" in raw:
-            raise ValueError("Invalid null byte in URI")
+            raise InvalidInputError("Invalid null byte in URI")
 
         decoded = raw
         for _ in range(4):
@@ -43,14 +49,14 @@ class UriProjector:
                 break
             decoded = next_decoded
         if "\x00" in decoded:
-            raise ValueError("Invalid null byte in URI")
+            raise InvalidInputError("Invalid null byte in URI")
 
         normalized_input = decoded.replace("\\", "/")
         lowered = normalized_input.lower()
         if lowered.startswith("mem://"):
             rest = normalized_input[6:]
         elif "://" in normalized_input:
-            raise ValueError(f"Unsupported URI scheme in {uri!r}; expected mem://")
+            raise InvalidInputError(f"Unsupported URI scheme in {uri!r}; expected mem://")
         elif lowered.startswith("mem:"):
             rest = normalized_input[4:]
         else:
@@ -62,7 +68,7 @@ class UriProjector:
             if not seg or seg == ".":
                 continue
             if seg == "..":
-                raise ValueError(f"Path traversal '..' is not allowed in URI: {uri!r}")
+                raise InvalidInputError(f"Path traversal '..' is not allowed in URI: {uri!r}")
             segments.append(seg)
 
         if not segments:
@@ -98,7 +104,7 @@ class UriProjector:
         for item in items:
             try:
                 norm_item = cls.normalize_uri(item.uri_path)
-            except ValueError:
+            except InvalidInputError:
                 continue
             if cls._match_scope(norm_target, norm_item):
                 matched.append(item)
@@ -135,7 +141,7 @@ class UriProjector:
         for item in items:
             try:
                 norm_item = self.normalize_uri(item.uri_path)
-            except ValueError:
+            except InvalidInputError:
                 continue
             if not norm_item.startswith(dir_prefix):
                 continue
@@ -392,7 +398,7 @@ class UriProjector:
     def _safe_personal_dir(self, subject_id: str) -> Path:
         """Validate subject_id against path traversal and return safe personal projection dir."""
         if not isinstance(subject_id, str) or not subject_id or not subject_id.strip():
-            raise ValueError("Invalid subject_id: must be a non-empty string")
+            raise InvalidInputError("Invalid subject_id: must be a non-empty string")
         if (
             subject_id in {".", ".."}
             or ".." in subject_id
@@ -400,11 +406,11 @@ class UriProjector:
             or subject_id.endswith((".", " "))
             or subject_id.startswith(" ")
         ):
-            raise ValueError(f"Unsafe subject_id for local filesystem path: {subject_id!r}")
+            raise InvalidInputError(f"Unsafe subject_id for local filesystem path: {subject_id!r}")
         base_dir = (self.export_dir / "personal").resolve()
         candidate = (base_dir / subject_id).resolve()
         if candidate == base_dir or candidate.parent != base_dir:
-            raise ValueError(f"Resolved path escapes personal export root: {subject_id!r}")
+            raise InvalidInputError(f"Resolved path escapes personal export root: {subject_id!r}")
         return candidate
 
     @staticmethod
@@ -517,12 +523,16 @@ class UriProjector:
         personal_dir = self._safe_personal_dir(subject_id)
         persona_path = personal_dir / "persona.md"
         if not persona_path.is_file():
-            raise ValueError(f"Personal profile Markdown not found for subject {subject_id!r}")
+            raise InvalidInputError(
+                f"Personal profile Markdown not found for subject {subject_id!r}"
+            )
 
         raw_text = persona_path.read_text(encoding="utf-8").lstrip("\ufeff").replace("\r\n", "\n")
         lines = raw_text.split("\n")
         if not lines or lines[0].strip() != "---":
-            raise ValueError("Missing YAML frontmatter opening delimiter '---' in persona.md")
+            raise InvalidInputError(
+                "Missing YAML frontmatter opening delimiter '---' in persona.md"
+            )
 
         close_idx: int | None = None
         for idx in range(1, len(lines)):
@@ -530,7 +540,9 @@ class UriProjector:
                 close_idx = idx
                 break
         if close_idx is None:
-            raise ValueError("Missing YAML frontmatter closing delimiter '---' in persona.md")
+            raise InvalidInputError(
+                "Missing YAML frontmatter closing delimiter '---' in persona.md"
+            )
 
         frontmatter: dict[str, str] = {}
         for line in lines[1:close_idx]:
@@ -539,7 +551,7 @@ class UriProjector:
                 continue
             key, sep, val = stripped.partition(":")
             if not sep:
-                raise ValueError(f"Invalid YAML frontmatter line: {line!r}")
+                raise InvalidInputError(f"Invalid YAML frontmatter line: {line!r}")
             k = key.strip()
             v = val.strip()
             if len(v) >= 2 and ((v[0] == v[-1] == '"') or (v[0] == v[-1] == "'")):
@@ -547,9 +559,11 @@ class UriProjector:
             frontmatter[k] = v
 
         if frontmatter.get("source_of_truth") != "memohub_db":
-            raise ValueError("Frontmatter must declare 'source_of_truth: memohub_db'")
+            raise InvalidInputError("Frontmatter must declare 'source_of_truth: memohub_db'")
         if not frontmatter.get("subject_id") or not frontmatter.get("space_id"):
-            raise ValueError("Frontmatter must declare non-empty 'subject_id' and 'space_id'")
+            raise InvalidInputError(
+                "Frontmatter must declare non-empty 'subject_id' and 'space_id'"
+            )
 
         static_facts: list[str] = []
         dynamic_context: list[str] = []
@@ -561,13 +575,13 @@ class UriProjector:
             stripped = line.strip()
             if stripped == "## Static Facts":
                 if seen_static:
-                    raise ValueError("Duplicate '## Static Facts' heading in persona.md")
+                    raise InvalidInputError("Duplicate '## Static Facts' heading in persona.md")
                 seen_static = True
                 current_section = "static"
                 continue
             if stripped == "## Dynamic Context":
                 if seen_dynamic:
-                    raise ValueError("Duplicate '## Dynamic Context' heading in persona.md")
+                    raise InvalidInputError("Duplicate '## Dynamic Context' heading in persona.md")
                 seen_dynamic = True
                 current_section = "dynamic"
                 continue
@@ -585,7 +599,7 @@ class UriProjector:
                         dynamic_context.append(bullet)
 
         if not seen_static or not seen_dynamic:
-            raise ValueError(
+            raise InvalidInputError(
                 "persona.md must contain both '## Static Facts' and '## Dynamic Context' headings"
             )
         return frontmatter, static_facts, dynamic_context

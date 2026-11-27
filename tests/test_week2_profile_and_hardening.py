@@ -23,7 +23,7 @@ from memohub.core.engine import MemoHubEngine
 from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
 from memohub.core.uri_projector import UriProjector
-from memohub.exceptions import WriteBlockedError
+from memohub.exceptions import InvalidInputError, MemoHubError, WriteBlockedError
 from memohub.models import (
     AclEntry,
     AclGrantRequest,
@@ -615,3 +615,87 @@ def test_app_lifespan_with_override_does_not_create_default_sqlite_db(
         if repo is not None:
             asyncio.run(repo.close())
         shutil.rmtree(temp_dir, ignore_errors=False)
+
+
+def test_invalid_input_returns_422_while_upstream_value_error_returns_500(
+    tmp_path: Path,
+) -> None:
+    assert issubclass(InvalidInputError, MemoHubError)
+    assert issubclass(InvalidInputError, ValueError)
+
+    cfg = Settings(
+        _env_file=None,
+        mode="personal",
+        embedding_dim=16,
+        llm_api_key="test-llm-key",
+        embedding_api_key="test-embed-key",
+    )
+    repo = SqliteRepository(str(tmp_path / "err_boundary.db"), embedding_dim=16)
+    asyncio.run(repo.init_schema())
+    export_dir = tmp_path / "md_err"
+    projector = UriProjector(str(export_dir), enable_local_md=True)
+
+    # Router that returns malformed JSON for /embeddings -> raises bare ValueError
+    malformed_embed_router = ModelRouter(
+        cfg,
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"data": [{"index": 0, "embedding": "bad"}]})
+        ),
+    )
+    engine = MemoHubEngine(cfg, repo, WriteGuard(), malformed_embed_router, projector)
+    alice = RequestContext(tenant_id="t_err", user_id="alice", agent_id="claude", roles=["owner"])
+    asyncio.run(
+        engine.update_profile(
+            alice,
+            "personal:alice",
+            "alice",
+            ProfileUpdateRequest(static_facts=["测试"], dynamic_context=[], merge=False),
+        )
+    )
+    persona_md = export_dir / "personal" / "alice" / "persona.md"
+    assert persona_md.is_file()
+
+    app.dependency_overrides[get_engine] = lambda: engine
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            client.portal.call(engine.start)
+            headers = {"X-Tenant-Id": "t_err", "X-User-Id": "alice"}
+
+            # 1. Client path-traversal URI -> HTTP 422
+            bad_uri = client.get(
+                "/v1/uri/ls",
+                headers=headers,
+                params={"space_id": "personal:alice", "uri": "mem://personal/alice/../../etc"},
+            )
+            assert bad_uri.status_code == 422
+
+            # 2. Client malformed persona.md frontmatter -> HTTP 422
+            persona_md.write_text(
+                "---\nsubject_id: alice\n---\n## Static Facts\n- x\n",
+                encoding="utf-8",
+            )
+            bad_md = client.post(
+                "/v1/personal/md/sync",
+                headers=headers,
+                json={"space_id": "personal:alice", "subject_id": "alice"},
+            )
+            assert bad_md.status_code == 422
+
+            # 3. Upstream ModelRouter.embed() ValueError during recall -> MUST NOT be HTTP 422
+            recall_resp = client.post(
+                "/v1/spaces/personal:alice/recall",
+                headers=headers,
+                json={"query": "测试"},
+            )
+            assert recall_resp.status_code == 500
+
+            mem0_resp = client.post(
+                "/compat/mem0/v1/memories/search",
+                headers=headers,
+                json={"query": "测试", "user_id": "alice"},
+            )
+            assert mem0_resp.status_code == 500
+            client.portal.call(engine.stop)
+    finally:
+        app.dependency_overrides.clear()
+        asyncio.run(repo.close())

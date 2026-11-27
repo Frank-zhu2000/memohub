@@ -14,6 +14,7 @@ from memohub.config import Settings
 from memohub.core.engine import MemoHubEngine
 from memohub.core.guard import WriteGuard
 from memohub.core.uri_projector import UriProjector
+from memohub.exceptions import InvalidInputError
 from memohub.models import (
     ExtractedFact,
     ExtractionResult,
@@ -24,6 +25,7 @@ from memohub.models import (
     RetainRequest,
     SpaceKind,
     SpaceRecord,
+    Visibility,
 )
 from memohub.storage.sqlite_repo import SqliteRepository
 from tests.conftest import FakeModelRouter
@@ -824,6 +826,161 @@ async def test_erase_subject_verifies_personal_space_owner_before_md_cleanup(
         res = await engine.erase_subject(alice_t2, None, "alice")
         assert res["md_files"] == 0
         assert alice_persona.is_file()
+    finally:
+        await engine.stop()
+        await repo.close()
+
+
+async def test_custom_personal_space_does_not_clobber_canonical_md_or_leave_residue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine, repo, export_dir = _build_engine(tmp_path, db_name="custom_personal.db")
+    await repo.init_schema()
+    alice = RequestContext(tenant_id="t_cust", user_id="alice", agent_id="claude", roles=["owner"])
+    bob = RequestContext(tenant_id="t_cust", user_id="bob", agent_id="claude", roles=["owner"])
+    try:
+        # 1. Seed canonical personal:alice workspace on disk
+        await engine.retain(
+            alice,
+            "personal:alice",
+            RetainRequest(content="我常驻北京海淀区", visibility=Visibility.PRIVATE),
+        )
+        assert await engine.flush_buffer(alice, "personal:alice", "alice") == 1
+
+        alice_dir = export_dir / "personal" / "alice"
+        persona_md = alice_dir / "persona.md"
+        world_md = alice_dir / "memories" / "world.md"
+        pref_md = alice_dir / "memories" / "preference.md"
+        assert persona_md.is_file()
+        assert world_md.is_file()
+        assert not pref_md.exists()
+
+        canonical_persona_before = persona_md.read_text(encoding="utf-8")
+        canonical_files_before = sorted(
+            p.relative_to(export_dir) for p in export_dir.rglob("*") if p.is_file()
+        )
+        assert "space_id: personal:alice" in canonical_persona_before
+
+        # 2. Retain & flush into custom SpaceKind.PERSONAL space "alice_diary"
+        await repo.ensure_space(
+            alice,
+            SpaceRecord(
+                id="alice_diary",
+                tenant_id="t_cust",
+                kind=SpaceKind.PERSONAL,
+                owner_id="alice",
+                default_visibility=Visibility.PRIVATE,
+            ),
+        )
+        await engine.retain(
+            alice,
+            "alice_diary",
+            RetainRequest(content="我每天喝无糖冰美式咖啡", visibility=Visibility.PRIVATE),
+        )
+        assert await engine.flush_buffer(alice, "alice_diary", "alice") == 1
+
+        # DB truth for alice_diary exists, while personal/alice/*.md is NOT clobbered
+        diary_prof = await engine.get_profile(alice, "alice_diary", "alice")
+        assert "近期饮品偏好：无糖冰美式" in diary_prof.dynamic_context
+        assert persona_md.read_text(encoding="utf-8") == canonical_persona_before
+        assert not pref_md.exists()
+        assert not (export_dir / "personal" / "alice_diary").exists()
+        assert (
+            sorted(p.relative_to(export_dir) for p in export_dir.rglob("*") if p.is_file())
+            == canonical_files_before
+        )
+
+        # 3. Direct update_profile on custom personal space does NOT overwrite persona.md
+        await engine.update_profile(
+            alice,
+            "alice_diary",
+            "alice",
+            ProfileUpdateRequest(
+                static_facts=["日记专属特征"],
+                dynamic_context=["日记专属动态"],
+                merge=True,
+            ),
+        )
+        updated_diary_prof = await engine.get_profile(alice, "alice_diary", "alice")
+        assert "日记专属特征" in updated_diary_prof.static_facts
+        assert persona_md.read_text(encoding="utf-8") == canonical_persona_before
+
+        # 4. Standalone custom personal space (bob_diary) with no canonical personal:bob
+        #    creates ZERO .md files on disk during retain/flush/update_profile/erase
+        await engine.retain(
+            bob,
+            "bob_diary",
+            RetainRequest(content="Bob 每天喝无糖冰美式咖啡", visibility=Visibility.PRIVATE),
+        )
+        assert await engine.flush_buffer(bob, "bob_diary", "bob") == 1
+        await engine.update_profile(
+            bob,
+            "bob_diary",
+            "bob",
+            ProfileUpdateRequest(static_facts=["Bob 日记画像"], merge=False),
+        )
+        assert not (export_dir / "personal" / "bob").exists()
+        bob_erased = await engine.erase_subject(bob, "bob_diary", "bob")
+        assert bob_erased["items"] == 1
+        assert bob_erased["profiles"] == 1
+        assert bob_erased["md_files"] == 0
+        assert not (export_dir / "personal" / "bob").exists()
+
+        # 5. Erasing alice_diary leaves personal:alice DB + .md completely intact & 0 md residue
+        alice_diary_erased = await engine.erase_subject(alice, "alice_diary", "alice")
+        assert alice_diary_erased["items"] == 1
+        assert alice_diary_erased["sources"] == 1
+        assert alice_diary_erased["profiles"] == 1
+        assert alice_diary_erased["md_files"] == 0
+        assert persona_md.read_text(encoding="utf-8") == canonical_persona_before
+        assert (
+            sorted(p.relative_to(export_dir) for p in export_dir.rglob("*") if p.is_file())
+            == canonical_files_before
+        )
+        pers_items = await repo.list_active_memories_for_subject(alice, "personal:alice", "alice")
+        assert len(pers_items) == 1
+
+        # 6. sync_from_personal_md rejects non-canonical custom personal space even with matching fm
+        persona_md.write_text(
+            canonical_persona_before.replace("space_id: personal:alice", "space_id: alice_diary"),
+            encoding="utf-8",
+        )
+        with pytest.raises(InvalidInputError):
+            await engine.sync_from_personal_md(alice, "alice_diary", "alice")
+        persona_md.write_text(canonical_persona_before, encoding="utf-8")
+
+        # 7. erase_subject global loop skips get_profile/list_by_uri when candidate space
+        #    exists and is NOT (SpaceKind.PERSONAL and owner_id == subject_id)
+        alice_skip = RequestContext(
+            tenant_id="t_skip", user_id="alice", agent_id="claude", roles=["owner"]
+        )
+        bob_skip = RequestContext(
+            tenant_id="t_skip", user_id="bob", agent_id="claude", roles=["owner"]
+        )
+        await repo.ensure_space(
+            bob_skip,
+            SpaceRecord(id="personal", tenant_id="t_skip", kind=SpaceKind.PERSONAL, owner_id="bob"),
+        )
+        profile_calls: list[str] = []
+        uri_calls: list[str] = []
+        orig_get_profile = repo.get_profile
+        orig_list_by_uri = repo.list_by_uri
+
+        async def spy_get_profile(ctx: RequestContext, sp_id: str, subj: str):
+            profile_calls.append(sp_id)
+            return await orig_get_profile(ctx, sp_id, subj)
+
+        async def spy_list_by_uri(ctx: RequestContext, sp_id: str, prefix: str, as_of=None):
+            uri_calls.append(sp_id)
+            return await orig_list_by_uri(ctx, sp_id, prefix, as_of=as_of)
+
+        monkeypatch.setattr(repo, "get_profile", spy_get_profile)
+        monkeypatch.setattr(repo, "list_by_uri", spy_list_by_uri)
+        skip_erased = await engine.erase_subject(alice_skip, None, "alice")
+        assert skip_erased["md_files"] == 0
+        assert "personal" not in profile_calls
+        assert "personal" not in uri_calls
+        assert persona_md.read_text(encoding="utf-8") == canonical_persona_before
     finally:
         await engine.stop()
         await repo.close()

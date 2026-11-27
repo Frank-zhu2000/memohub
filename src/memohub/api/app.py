@@ -16,7 +16,7 @@ from memohub.core.engine import MemoHubEngine
 from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
 from memohub.core.uri_projector import UriProjector
-from memohub.exceptions import ConfigurationError, WriteBlockedError
+from memohub.exceptions import ConfigurationError, InvalidInputError, WriteBlockedError
 from memohub.models import (
     AclEntry,
     AclGrantRequest,
@@ -117,8 +117,8 @@ async def handle_permission_error(_request: Request, exc: PermissionError) -> JS
     return JSONResponse(status_code=403, content={"detail": str(exc)})
 
 
-@app.exception_handler(ValueError)
-async def handle_value_error(_request: Request, exc: ValueError) -> JSONResponse:
+@app.exception_handler(InvalidInputError)
+async def handle_invalid_input_error(_request: Request, exc: InvalidInputError) -> JSONResponse:
     return JSONResponse(status_code=422, content={"detail": str(exc)})
 
 

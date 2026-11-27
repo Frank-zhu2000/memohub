@@ -19,3 +19,7 @@ class WriteBlockedError(MemoHubError):
 
 class EmbeddingDimensionError(MemoHubError):
     """Raised when an embedding vector dimension does not match configured embedding_dim."""
+
+
+class InvalidInputError(MemoHubError, ValueError):
+    """Raised when client-supplied input (URI, subject path, or Markdown) is invalid."""

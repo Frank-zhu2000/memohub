@@ -483,9 +483,21 @@ async def test_model_router_client_handles_malformed_cidr_no_proxy_and_loopback(
     async with _create_async_client("http://127.0.0.1:8788/v1/embeddings", timeout=10.0) as c1:
         assert c1._mounts == {}
 
-    # 2. Remote URL matched by NO_PROXY bypasses proxy cleanly without crashing on ::1/128
+    # 2. Remote URL matched by NO_PROXY (exact IP and IPv4/IPv6 CIDR) bypasses proxy cleanly
+    monkeypatch.setenv(
+        "NO_PROXY",
+        "localhost,127.0.0.1,::1,198.51.100.10,10.0.0.0/8,127.0.0.0/8,::1/128,2001:db8::/32",
+    )
+    monkeypatch.setenv(
+        "no_proxy",
+        "localhost,127.0.0.1,::1,198.51.100.10,10.0.0.0/8,127.0.0.0/8,::1/128,2001:db8::/32",
+    )
     async with _create_async_client("http://198.51.100.10:8765/v1/embeddings", timeout=10.0) as c2:
         assert c2._mounts == {}
+    async with _create_async_client("http://10.42.0.5:8765/v1/embeddings", timeout=10.0) as c2_v4:
+        assert c2_v4._mounts == {}
+    async with _create_async_client("http://[2001:db8::42]:8765/v1/embeddings", timeout=10.0) as c6:
+        assert c6._mounts == {}
 
     # 3. External HTTPS cloud endpoint falls back cleanly and preserves HTTPS_PROXY
     async with _create_async_client(
@@ -498,16 +510,39 @@ async def test_model_router_client_handles_malformed_cidr_no_proxy_and_loopback(
         assert selected._pool._proxy_url.port == 7897
 
 
-async def test_model_router_language_rule_and_optional_reasoning_effort() -> None:
+async def test_model_router_language_rule_and_optional_reasoning_effort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pydantic import ValidationError
+
+    from memohub.core import llm_router as router_mod
     from memohub.core.llm_router import _EXTRACTION_SYSTEM_PROMPT
 
     assert "Preserve the original language" in _EXTRACTION_SYSTEM_PROMPT
     assert "never translate Chinese input into English" in _EXTRACTION_SYSTEM_PROMPT
 
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, llm_timeout_s=0)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, embedding_timeout_s=-5.0)
+
     seen_payloads: list[dict] = []
+    seen_timeouts: list[tuple[str, float]] = []
+    orig_create = router_mod._create_async_client
+
+    def spy_create(url: str, *, timeout: float, transport: httpx.AsyncBaseTransport | None = None):
+        seen_timeouts.append((url, timeout))
+        return orig_create(url, timeout=timeout, transport=transport)
+
+    monkeypatch.setattr(router_mod, "_create_async_client", spy_create)
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen_payloads.append(json.loads(request.content.decode("utf-8")))
+        if request.url.path.endswith("/embeddings"):
+            return httpx.Response(
+                200,
+                json={"data": [{"index": 0, "embedding": [1.0, 0.0, 0.0, 0.0]}]},
+            )
         return httpx.Response(
             200,
             json={
@@ -533,10 +568,12 @@ async def test_model_router_language_rule_and_optional_reasoning_effort() -> Non
         llm_api_key="test-key",
         embedding_api_key="test-emb",
         llm_reasoning_effort="",
+        embedding_dim=4,
     )
     router_default = ModelRouter(cfg_default, transport=httpx.MockTransport(handler))
     await router_default.extract_facts_and_profile("hello", [])
     assert "reasoning_effort" not in seen_payloads[-1]
+    assert seen_timeouts[-1][1] == 90.0
 
     cfg_low = Settings(
         _env_file=None,
@@ -544,14 +581,20 @@ async def test_model_router_language_rule_and_optional_reasoning_effort() -> Non
         embedding_api_key="test-emb",
         llm_reasoning_effort="low",
         llm_timeout_s=120.0,
+        embedding_timeout_s=18.5,
+        embedding_dim=4,
     )
     router_low = ModelRouter(cfg_low, transport=httpx.MockTransport(handler))
+    await router_low.embed(["ping"])
+    assert seen_timeouts[-1][1] == 18.5
     await router_low.extract_facts_and_profile("hello", [])
     assert seen_payloads[-1]["reasoning_effort"] == "low"
-    assert cfg_low.llm_timeout_s == 120.0
+    assert seen_timeouts[-1][1] == 120.0
 
 
-async def test_model_router_normalizes_llm_fact_type_aliases_and_indices() -> None:
+async def test_model_router_normalizes_llm_fact_type_aliases_and_indices(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     def handler(_request: httpx.Request) -> httpx.Response:
         raw = json.dumps(
             {
@@ -577,6 +620,12 @@ async def test_model_router_normalizes_llm_fact_type_aliases_and_indices() -> No
                         "fact_type": "workflow",
                         "uri_subpath": "procedures",
                     },
+                    {
+                        "text": "Unexpected category fact",
+                        "summary_l0": "Unexpected category",
+                        "fact_type": "completely_unknown_type",
+                        "uri_subpath": "experiences",
+                    },
                 ],
                 "invalidate_indices": ["2", -1, "bad"],
                 "profile_static": ["  常驻上海  ", ""],
@@ -588,12 +637,15 @@ async def test_model_router_normalizes_llm_fact_type_aliases_and_indices() -> No
 
     cfg = Settings(_env_file=None, llm_api_key="k", embedding_api_key="e")
     router = ModelRouter(cfg, transport=httpx.MockTransport(handler))
-    res = await router.extract_facts_and_profile("test", [(1, "old"), (2, "old2")])
+    with caplog.at_level("WARNING", logger="memohub.core.llm_router"):
+        res = await router.extract_facts_and_profile("test", [(1, "old"), (2, "old2")])
     assert [f.fact_type for f in res.add] == [
         FactType.WORLD,
         FactType.PREFERENCE,
         FactType.PROCEDURE,
+        FactType.WORLD,
     ]
+    assert "completely_unknown_type" in caplog.text
     assert res.add[0].confidence == 1.0
     assert res.add[0].supersedes_indices == [1]
     assert res.add[1].confidence == 0.9

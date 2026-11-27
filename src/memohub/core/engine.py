@@ -40,7 +40,11 @@ from memohub.models import (
     Visibility,
     utc_now,
 )
-from memohub.storage.base import StorageRepository, eval_subject_erase_access
+from memohub.storage.base import (
+    StorageRepository,
+    eval_subject_erase_access,
+    recall_filters_are_empty,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -156,6 +160,20 @@ class MemoHubEngine:
         """Synchronously flush all pending L0 sources for the subject."""
         target_subject = subject_id or ctx.user_id
         return await self.worker.flush_subject(ctx, space_id, target_subject)
+
+    async def get_memory(self, ctx: RequestContext, memory_id: str) -> MemoryItem | None:
+        """Fetch a single non-deleted memory item by ID (enforcing tenant isolation and ACL)."""
+        return await self.repo.get_memory(ctx, memory_id)
+
+    async def list_memories(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        uri_prefix: str = "mem://",
+        as_of: datetime | None = None,
+    ) -> list[MemoryItem]:
+        """List memories under a mem:// prefix (enforcing tenant isolation, ACL & bi-temporal)."""
+        return await self.repo.list_by_uri(ctx, space_id, uri_prefix, as_of=as_of)
 
     async def get_provenance(
         self, ctx: RequestContext, memory_id: str
@@ -285,6 +303,16 @@ class MemoHubEngine:
         t0 = time.perf_counter()
         subject = req.subject_id or ctx.user_id
         profile = await self.get_profile(ctx, space_id, subject) if req.include_profile else None
+        if req.top_k <= 0 or recall_filters_are_empty(req.filters):
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return RecallResponse(
+                profile=profile,
+                items=[],
+                used_tokens_estimate=estimate_profile_tokens(profile),
+                truncated_count=0,
+                latency_ms=latency_ms,
+                degraded=False,
+            )
         budget = (
             req.budget_tokens if req.budget_tokens > 0 else self.cfg.default_recall_budget_tokens
         )

@@ -22,6 +22,7 @@ from memohub.models import (
     AclGrantRequest,
     MdSyncRequest,
     MdSyncResponse,
+    MemoryItem,
     MemoryRevision,
     MemorySource,
     ProfileUpdateRequest,
@@ -65,14 +66,18 @@ def get_engine() -> MemoHubEngine:
 
 
 def get_request_context(
+    request: Request,
     authorization: str | None = Header(default=None),
     x_tenant_id: str = Header(default="local"),
     x_user_id: str = Header(default="owner"),
     x_agent_id: str = Header(default="default"),
 ) -> RequestContext:
-    """Zero-trust identity extraction: team mode requires valid Bearer API key."""
+    """Zero-trust identity extraction: team mode requires valid Bearer (or mem0 Token) API key."""
     if settings.mode == "team" and settings.api_key:
-        if authorization != f"Bearer {settings.api_key}":
+        allowed = {f"Bearer {settings.api_key}"}
+        if request.url.path.startswith("/compat/mem0/"):
+            allowed.add(f"Token {settings.api_key}")
+        if authorization not in allowed:
             raise HTTPException(status_code=401, detail="Invalid or missing API key")
     return RequestContext(tenant_id=x_tenant_id, user_id=x_user_id, agent_id=x_agent_id)
 
@@ -229,6 +234,18 @@ async def read_uri(
 ) -> dict[str, str]:
     content = await engine.browse_uri(ctx, space_id, uri, tier, as_of=as_of)
     return {"uri": uri, "tier": tier.value, "content": content}
+
+
+@app.get("/v1/memories/{memory_id}", response_model=MemoryItem)
+async def get_memory(
+    memory_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> MemoryItem:
+    item = await engine.get_memory(ctx, memory_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return item
 
 
 @app.get("/v1/memories/{memory_id}/provenance", response_model=list[MemorySource])

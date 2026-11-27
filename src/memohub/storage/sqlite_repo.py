@@ -950,6 +950,25 @@ class SqliteRepository(StorageRepository):
                 )
                 return True
 
+    async def get_memory(self, ctx: RequestContext, memory_id: str) -> MemoryItem | None:
+        acl_sql, acl_params = _acl_clause(ctx, write=False)
+        with self._read_conn() as conn:
+            row = conn.execute(
+                f"""
+                SELECT m.*
+                FROM memory_items m
+                WHERE m.id = ?
+                  AND m.tenant_id = ?
+                  AND m.status != 'deleted'
+                  AND ({acl_sql})
+                LIMIT 1
+                """,
+                (memory_id, ctx.tenant_id, *acl_params),
+            ).fetchone()
+            if row is None:
+                return None
+            return self._hydrate_items(conn, ctx.tenant_id, [row])[0]
+
     async def get_provenance(
         self, ctx: RequestContext, memory_id: str
     ) -> list[MemorySource]:

@@ -898,6 +898,119 @@ async def assert_recall_filters_sql_pushdown(repo: StorageRepository, dim: int) 
     assert [m.id for m in combo_hits] == ["flt_proc_team"]
 
 
+async def assert_get_memory_acl_contract(repo: StorageRepository, dim: int) -> None:
+    alice = RequestContext(
+        tenant_id="tenant_gm", user_id="alice", agent_id="agent_a", roles=["member"]
+    )
+    bob = RequestContext(
+        tenant_id="tenant_gm", user_id="bob", agent_id="agent_b", roles=["member"]
+    )
+    charlie = RequestContext(
+        tenant_id="tenant_gm", user_id="charlie", agent_id="agent_c", roles=["member"]
+    )
+    admin_same = RequestContext(
+        tenant_id="tenant_gm", user_id="boss", agent_id="agent_admin", roles=["admin"]
+    )
+    other_tenant_admin = RequestContext(
+        tenant_id="tenant_gm_other", user_id="alice", agent_id="agent_a", roles=["admin"]
+    )
+
+    await repo.ensure_space(
+        alice,
+        SpaceRecord(
+            id="personal:alice",
+            tenant_id="tenant_gm",
+            kind=SpaceKind.PERSONAL,
+            owner_id="alice",
+        ),
+    )
+    await repo.ensure_space(
+        admin_same,
+        SpaceRecord(
+            id="team:gm",
+            tenant_id="tenant_gm",
+            kind=SpaceKind.TEAM,
+            owner_id="boss",
+        ),
+    )
+    await repo.grant_acl(
+        admin_same,
+        AclEntry(
+            id="acl_gm_bob_read",
+            tenant_id="tenant_gm",
+            space_id="team:gm",
+            resource_uri_prefix="mem://team/gm/",
+            principal_id="bob",
+            permission=AclPermission.READ,
+        ),
+    )
+
+    priv_item = MemoryItem(
+        id="gm_priv",
+        tenant_id="tenant_gm",
+        space_id="personal:alice",
+        user_id="alice",
+        agent_id="agent_a",
+        visibility=Visibility.PRIVATE,
+        uri_path="mem://personal/alice/memories/priv.md",
+        text="Alice 私有记忆",
+        content_hash="h_gm_priv",
+    )
+    team_item = MemoryItem(
+        id="gm_team",
+        tenant_id="tenant_gm",
+        space_id="team:gm",
+        user_id="alice",
+        agent_id="agent_a",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/gm/shared.md",
+        text="团队共享记忆",
+        content_hash="h_gm_team",
+    )
+    agent_item = MemoryItem(
+        id="gm_agent",
+        tenant_id="tenant_gm",
+        space_id="team:gm",
+        user_id="alice",
+        agent_id="agent_a",
+        visibility=Visibility.AGENT,
+        uri_path="mem://team/gm/agent.md",
+        text="Agent A 专属记忆",
+        content_hash="h_gm_agent",
+    )
+    for it in (priv_item, team_item, agent_item):
+        await repo.upsert_memory(alice, it, deterministic_embed(it.text, dim))
+
+    # 1. Owner reads own private memory; non-owner (even admin) and cross-tenant get None
+    got_priv = await repo.get_memory(alice, "gm_priv")
+    assert got_priv is not None and got_priv.id == "gm_priv"
+    assert await repo.get_memory(bob, "gm_priv") is None
+    assert await repo.get_memory(admin_same, "gm_priv") is None
+    assert await repo.get_memory(other_tenant_admin, "gm_priv") is None
+
+    # 2. Team member with READ ACL reads team memory; unauthorized user gets None
+    got_team_bob = await repo.get_memory(bob, "gm_team")
+    assert got_team_bob is not None and got_team_bob.id == "gm_team"
+    assert await repo.get_memory(charlie, "gm_team") is None
+    assert await repo.get_memory(other_tenant_admin, "gm_team") is None
+
+    # 3. Agent-visible memory returns only to matching agent_id
+    got_agent = await repo.get_memory(alice, "gm_agent")
+    assert got_agent is not None and got_agent.id == "gm_agent"
+    alice_other_agent = alice.model_copy(update={"agent_id": "agent_other"})
+    assert await repo.get_memory(alice_other_agent, "gm_agent") is None
+    assert await repo.get_memory(admin_same, "gm_agent") is None
+
+    # 4. Soft-invalidated memory remains readable by authorized caller; hard-erased returns None
+    assert await repo.invalidate_memory(alice, "gm_priv", datetime.now(UTC), "audit_check") is True
+    got_inv = await repo.get_memory(alice, "gm_priv")
+    assert got_inv is not None and got_inv.status == MemoryStatus.INVALIDATED
+    assert await repo.get_memory(bob, "gm_priv") is None
+
+    await repo.cascade_erase_subject(alice, "personal:alice", "alice")
+    assert await repo.get_memory(alice, "gm_priv") is None
+
+
 async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_bitemporal_and_hybrid_search(repo, dim)
     await assert_zero_acl_and_cross_tenant_leakage(repo, dim)
@@ -905,3 +1018,4 @@ async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_profile_acl_isolation(repo, dim)
     await assert_fts_partial_token_or_parity(repo, dim)
     await assert_recall_filters_sql_pushdown(repo, dim)
+    await assert_get_memory_acl_contract(repo, dim)

@@ -20,6 +20,18 @@ from memohub.models import (
     UserProfile,
 )
 
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_WINDOWS_INVALID_CHARS = ("/", "\\", ":", "\x00", "<", ">", '"', "|", "?", "*")
+
 
 def _is_canonical_personal_space(space_id: str, subject_id: str) -> bool:
     """Return True only for canonical personal spaces mapped to personal/{subject_id}/."""
@@ -399,12 +411,14 @@ class UriProjector:
         """Validate subject_id against path traversal and return safe personal projection dir."""
         if not isinstance(subject_id, str) or not subject_id or not subject_id.strip():
             raise InvalidInputError("Invalid subject_id: must be a non-empty string")
+        stem = subject_id.split(".", 1)[0].upper()
         if (
             subject_id in {".", ".."}
             or ".." in subject_id
-            or any(ch in subject_id for ch in ("/", "\\", ":", "\x00"))
+            or any(ch in subject_id for ch in _WINDOWS_INVALID_CHARS)
             or subject_id.endswith((".", " "))
             or subject_id.startswith(" ")
+            or stem in _WINDOWS_RESERVED_NAMES
         ):
             raise InvalidInputError(f"Unsafe subject_id for local filesystem path: {subject_id!r}")
         base_dir = (self.export_dir / "personal").resolve()

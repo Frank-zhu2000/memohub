@@ -201,13 +201,13 @@ def test_docker_compose_uses_named_volume_and_no_host_bind_mount() -> None:
 
 
 async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -> None:
-    # All 22 abstract methods of StorageRepository must be concrete on PostgresRepository
+    # All 23 abstract methods of StorageRepository must be concrete on PostgresRepository
     abstract_methods = {
         name
         for name, val in inspect.getmembers(StorageRepository)
         if getattr(val, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 22
+    assert len(abstract_methods) == 23
     for method_name in abstract_methods:
         impl = getattr(PostgresRepository, method_name)
         assert impl is not getattr(StorageRepository, method_name)
@@ -771,6 +771,47 @@ async def test_postgres_hybrid_search_pushes_recall_filters_to_sql() -> None:
             [1.0, 0.0],
             filters=RecallFilters(fact_types=[]),
         )
+
+
+async def test_postgres_get_memory_pushes_tenant_rls_and_acl_sql() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    ctx = RequestContext(
+        tenant_id="tenant_gm", user_id="alice", agent_id="claude", roles=["member"]
+    )
+    item = MemoryItem(
+        id="mem_pg_1",
+        tenant_id="tenant_gm",
+        space_id="personal:alice",
+        user_id="alice",
+        agent_id="claude",
+        visibility=Visibility.PRIVATE,
+        uri_path="mem://personal/alice/memories/note.md",
+        text="PG 单条查询测试",
+        content_hash="h_pg_1",
+        source_ids=["src_pg_1"],
+    )
+
+    pool.fetchone_queue.append(_fake_item_row(item))
+    pool.fetchall_queue.append([{"memory_id": "mem_pg_1", "source_id": "src_pg_1"}])
+    got = await repo.get_memory(ctx, "mem_pg_1")
+    assert got is not None and got.id == "mem_pg_1"
+    assert got.source_ids == ["src_pg_1"]
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_gm",))
+    get_sql, get_params = pool.executed[1]
+    assert "m.status != 'deleted'" in get_sql
+    assert "m.tenant_id = %s" in get_sql
+    assert "(m.visibility = 'private' AND m.user_id = %s)" in get_sql
+    assert get_params[0] == "mem_pg_1"
+    assert get_params[1] == "tenant_gm"
+
+    pool.executed.clear()
+    pool.fetchone_queue.append(None)
+    assert await repo.get_memory(ctx, "missing_id") is None
 
 
 @pytest.mark.postgres

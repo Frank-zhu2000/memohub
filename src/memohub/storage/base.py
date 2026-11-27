@@ -242,6 +242,10 @@ class StorageRepository(ABC):
         """Bi-temporal soft invalidation (sets valid_to & expired_at without hard deletion)."""
 
     @abstractmethod
+    async def get_memory(self, ctx: RequestContext, memory_id: str) -> MemoryItem | None:
+        """Fetch a non-deleted memory item by ID (enforcing tenant isolation and 4-tier ACL)."""
+
+    @abstractmethod
     async def get_provenance(
         self, ctx: RequestContext, memory_id: str
     ) -> list[MemorySource]:

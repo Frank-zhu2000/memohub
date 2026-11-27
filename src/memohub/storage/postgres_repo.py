@@ -997,6 +997,26 @@ class PostgresRepository(StorageRepository):
             )
             return True
 
+    async def get_memory(self, ctx: RequestContext, memory_id: str) -> MemoryItem | None:
+        acl_sql, acl_params = _acl_clause(ctx, write=False)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT m.*
+                FROM memory_items m
+                WHERE m.id = %s
+                  AND m.tenant_id = %s
+                  AND m.status != 'deleted'
+                  AND ({acl_sql})
+                LIMIT 1
+                """,
+                (memory_id, ctx.tenant_id, *acl_params),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            return (await self._hydrate_items(cur, ctx.tenant_id, [row]))[0]
+
     async def get_provenance(
         self, ctx: RequestContext, memory_id: str
     ) -> list[MemorySource]:

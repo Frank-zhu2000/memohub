@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -15,6 +17,72 @@ from memohub.models import ExtractionResult, utc_now
 
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*([\s\S]*)```", re.IGNORECASE)
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_loopback_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return host in _LOOPBACK_HOSTS
+
+
+def _host_matches_no_proxy(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    if not host:
+        return False
+    raw = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    for raw_entry in raw.split(","):
+        entry = raw_entry.strip().lower()
+        if not entry:
+            continue
+        if entry == "*":
+            return True
+        # Strip optional bracketed IPv6 or :port, ignore CIDR suffixes for simple host match
+        if "/" in entry:
+            continue
+        if entry.startswith("[") and "]" in entry:
+            entry = entry[1 : entry.index("]")]
+        elif ":" in entry and entry.count(":") == 1:
+            entry = entry.split(":", 1)[0]
+        if entry.startswith("."):
+            if host == entry[1:] or host.endswith(entry):
+                return True
+        elif host == entry or host.endswith(f".{entry}"):
+            return True
+    return False
+
+
+def _create_async_client(
+    url: str,
+    *,
+    timeout: float,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> httpx.AsyncClient:
+    """Build an httpx.AsyncClient resilient to loopback proxies and malformed CIDR NO_PROXY."""
+    if transport is not None:
+        return httpx.AsyncClient(timeout=timeout, transport=transport, trust_env=False)
+    if _is_loopback_url(url):
+        return httpx.AsyncClient(timeout=timeout, trust_env=False)
+    try:
+        return httpx.AsyncClient(timeout=timeout, trust_env=True)
+    except httpx.InvalidURL:
+        # Windows proxy tools often set CIDR entries like `::1/128` in NO_PROXY which httpx rejects.
+        if _host_matches_no_proxy(url):
+            return httpx.AsyncClient(timeout=timeout, trust_env=False)
+        scheme = urlsplit(url).scheme.lower()
+        proxy_url = (
+            os.environ.get("HTTPS_PROXY")
+            or os.environ.get("https_proxy")
+            or os.environ.get("ALL_PROXY")
+            or os.environ.get("all_proxy")
+            if scheme == "https"
+            else os.environ.get("HTTP_PROXY")
+            or os.environ.get("http_proxy")
+            or os.environ.get("ALL_PROXY")
+            or os.environ.get("all_proxy")
+        )
+        if proxy_url and proxy_url.strip():
+            return httpx.AsyncClient(timeout=timeout, proxy=proxy_url.strip(), trust_env=False)
+        return httpx.AsyncClient(timeout=timeout, trust_env=False)
 
 _EXTRACTION_SYSTEM_PROMPT = """\
 You are a precision memory extraction engine for MemoHub.
@@ -120,7 +188,9 @@ class ModelRouter:
             return []
 
         url = f"{self.cfg.embedding_base_url.rstrip('/')}/embeddings"
-        async with httpx.AsyncClient(timeout=30.0, transport=self._transport) as client:
+        async with _create_async_client(
+            url, timeout=30.0, transport=self._transport
+        ) as client:
             resp = await client.post(
                 url,
                 headers={"Authorization": f"Bearer {api_key}"},
@@ -210,7 +280,9 @@ class ModelRouter:
                 {"role": "user", "content": user_prompt},
             ],
         }
-        async with httpx.AsyncClient(timeout=45.0, transport=self._transport) as client:
+        async with _create_async_client(
+            url, timeout=45.0, transport=self._transport
+        ) as client:
             resp = await client.post(
                 url,
                 headers={"Authorization": f"Bearer {api_key}"},

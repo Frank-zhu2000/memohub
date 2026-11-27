@@ -1,0 +1,109 @@
+name: MemoHub CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-unit-eval:
+    name: Lint, Unit/Integration Tests & Q1-Q5 Eval
+    runs-on: ubuntu-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync dependencies (personal + team + dev)
+        run: uv sync --frozen --extra personal --extra team --extra dev
+
+      - name: Ruff lint
+        run: uv run ruff check src tests plugins/claude-code/scripts
+
+      - name: Pytest full suite (-W error)
+        run: uv run pytest -v -W error
+
+      - name: 40-case Q1-Q5 benchmark eval gate
+        run: uv run memohub eval --json
+
+  postgres-rls-contract:
+    name: PostgreSQL + pgvector + FORCE RLS Contract
+    runs-on: ubuntu-latest
+    env:
+      PYTHONUTF8: "1"
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: memohub_admin
+          POSTGRES_PASSWORD: memohub_admin_pw
+          POSTGRES_DB: memohub
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U memohub_admin -d memohub"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync team + dev dependencies
+        run: uv sync --frozen --extra team --extra dev
+
+      - name: Initialize pgvector extension and non-superuser RLS role
+        run: |
+          uv run python -c "
+          import psycopg
+          with psycopg.connect('postgresql://memohub_admin:memohub_admin_pw@127.0.0.1:5432/memohub', autocommit=True) as conn:
+              conn.execute('CREATE EXTENSION IF NOT EXISTS vector')
+              conn.execute(\"CREATE ROLE memohub_app LOGIN PASSWORD 'memohub_app_pw' NOSUPERUSER NOBYPASSRLS\")
+              conn.execute('GRANT ALL ON SCHEMA public TO memohub_app')
+              conn.execute('GRANT ALL ON DATABASE memohub TO memohub_app')
+          "
+
+      - name: Run PostgreSQL + pgvector + FORCE RLS live contract suite
+        env:
+          MEMOHUB_TEST_POSTGRES_DSN: postgresql://memohub_app:memohub_app_pw@127.0.0.1:5432/memohub
+        run: uv run pytest tests/test_postgres_repo.py -v -W error -m postgres
+
+  docker-team-image:
+    name: Team Docker Image Build & Isolated Boot Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Team image (--extra team without sqlite_vec)
+        run: docker build -t memohub-team:ci .
+
+      - name: Verify Team container boots OpenAPI and PostgresRepository without sqlite_vec
+        run: |
+          docker run --rm \
+            -e MEMOHUB_MODE=team \
+            -e MEMOHUB_API_KEY=ci-test-key \
+            -e MEMOHUB_POSTGRES_DSN=postgresql://memohub:memohub@127.0.0.1:5432/memohub \
+            memohub-team:ci \
+            python -c "import sys, memohub.api.app as a; assert 'sqlite_vec' not in sys.modules; assert a.app.openapi()['openapi'].startswith('3.'); eng = a._create_engine(); assert type(eng.repo).__name__ == 'PostgresRepository'; print('DOCKER_TEAM_BOOT_OK')"

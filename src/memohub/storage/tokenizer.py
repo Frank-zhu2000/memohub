@@ -4,8 +4,14 @@ from __future__ import annotations
 
 import logging
 import re
+import warnings
 
-import jieba
+# Upstream jieba==0.42.1 contains legacy unescaped regex strings that emit
+# SyntaxWarning on Python 3.12+ during fresh bytecode compilation.
+with warnings.catch_warnings():
+    warnings.filterwarnings("ignore", message=r"invalid escape sequence", category=SyntaxWarning)
+    import jieba
+    import jieba.finalseg  # noqa: F401 — pre-compile lazy HMM submodule cleanly
 
 jieba.setLogLevel(logging.WARNING)
 

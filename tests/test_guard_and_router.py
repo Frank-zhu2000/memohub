@@ -463,6 +463,41 @@ async def test_model_router_preserves_embedded_markdown_fences_in_json() -> None
     assert res_fenced.add[0].fact_type == FactType.PROCEDURE
 
 
+async def test_model_router_client_handles_malformed_cidr_no_proxy_and_loopback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from memohub.core.llm_router import _create_async_client
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7897")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7897")
+    monkeypatch.setenv(
+        "NO_PROXY",
+        "localhost,127.0.0.1,::1,198.51.100.10,127.0.0.0/8,::1/128",
+    )
+    monkeypatch.setenv(
+        "no_proxy",
+        "localhost,127.0.0.1,::1,198.51.100.10,127.0.0.0/8,::1/128",
+    )
+
+    # 1. Loopback URL (e.g., local embedding server) bypasses proxy and never crashes on ::1/128
+    async with _create_async_client("http://127.0.0.1:8788/v1/embeddings", timeout=10.0) as c1:
+        assert c1._mounts == {}
+
+    # 2. Remote URL matched by NO_PROXY bypasses proxy cleanly without crashing on ::1/128
+    async with _create_async_client("http://198.51.100.10:8765/v1/embeddings", timeout=10.0) as c2:
+        assert c2._mounts == {}
+
+    # 3. External HTTPS cloud endpoint falls back cleanly and preserves HTTPS_PROXY
+    async with _create_async_client(
+        "https://api.example.com/v1/chat/completions", timeout=10.0
+    ) as c3:
+        selected = c3._transport_for_url(httpx.URL("https://api.example.com/v1/chat/completions"))
+        assert selected is not c3._transport
+        assert getattr(selected._pool, "_proxy_url", None) is not None
+        assert b"127.0.0.1" in selected._pool._proxy_url.host
+        assert selected._pool._proxy_url.port == 7897
+
+
 @pytest.mark.live
 async def test_model_router_live_smoke() -> None:
     cfg = Settings()

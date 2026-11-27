@@ -357,14 +357,14 @@ def resolve_dataset_path(path: Path | None = None) -> Path:
     candidate = Path(path) if path is not None else DEFAULT_DATASET_PATH
     if candidate.is_file():
         return candidate
-    if path is None:
-        fallback = _REPO_ROOT / "evals" / "q1_q5_benchmark.json"
+    if path is None or candidate == DEFAULT_DATASET_PATH:
+        fallback = _REPO_ROOT / DEFAULT_DATASET_PATH
         if fallback.is_file():
             return fallback
     raise FileNotFoundError(f"Benchmark dataset not found: {candidate}")
 
 
-def _load_dataset_document(path: Path) -> dict[str, Any]:
+def _load_dataset_document(path: Path | None = None) -> dict[str, Any]:
     resolved = resolve_dataset_path(path)
     doc = json.loads(resolved.read_text(encoding="utf-8"))
     if not isinstance(doc, dict) or not isinstance(doc.get("cases"), list):
@@ -375,6 +375,15 @@ def _load_dataset_document(path: Path) -> dict[str, Any]:
 def load_benchmark_dataset(path: Path) -> list[dict[str, Any]]:
     """Load benchmark cases from UTF-8 JSON dataset."""
     return list(_load_dataset_document(path)["cases"])
+
+
+def _safe_case_dirname(case_id: str, index: int) -> str:
+    """Build a traversal-safe per-case directory name restricted to [A-Za-z0-9._-]."""
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", case_id).strip("._")
+    if not slug or slug in {".", ".."}:
+        slug = f"case_{index}"
+    digest = hashlib.sha256(case_id.encode("utf-8")).hexdigest()[:8]
+    return f"{index:03d}_{slug[:48]}_{digest}"
 
 
 def _actor_from_dict(raw: dict[str, Any] | None) -> RequestContext:
@@ -599,11 +608,15 @@ async def _execute_case(
     saved_ids: dict[str, str] = {}
     saved_sources: dict[str, str] = {}
 
-    await repo.init_schema()
-    await engine.start()
+    current_step_idx = 0
+    current_action = "setup"
     try:
+        await repo.init_schema()
+        await engine.start()
         for step_idx, step in enumerate(case.get("steps", []), start=1):
-            action = str(step["action"])
+            current_step_idx = step_idx
+            current_action = str(step.get("action", "<missing>"))
+            action = current_action
             ctx = _resolve_actor(case, step.get("actor"))
             space_id = str(step.get("space_id", default_space_id))
 
@@ -919,8 +932,11 @@ async def _execute_case(
             elif action == "invalidate":
                 mem_ref = str(step["memory_ref"])
                 memory_id = saved_ids[mem_ref]
-                valid_to_dt = _parse_iso_dt(str(step["valid_to"]))
-                assert valid_to_dt is not None
+                raw_valid_to = step.get("valid_to")
+                valid_to_dt = _parse_iso_dt(str(raw_valid_to)) if raw_valid_to else None
+                if valid_to_dt is None:
+                    failures.append(f"Step {step_idx} invalidate missing valid 'valid_to'")
+                    continue
                 ok = await engine.invalidate(
                     ctx, memory_id, valid_to_dt, reason=str(step.get("reason", "eval_invalidate"))
                 )
@@ -1019,6 +1035,12 @@ async def _execute_case(
 
             else:
                 failures.append(f"Step {step_idx}: unsupported action {action!r}")
+    except ConfigurationError:
+        raise
+    except Exception as exc:
+        failures.append(
+            f"Step {current_step_idx} ({current_action}) raised {type(exc).__name__}: {exc}"
+        )
     finally:
         await engine.stop()
         await repo.close()
@@ -1041,7 +1063,7 @@ async def _execute_case(
 
 
 async def run_benchmark(
-    dataset_path: Path = DEFAULT_DATASET_PATH,
+    dataset_path: Path | None = None,
     *,
     live: bool = False,
     work_dir: Path | None = None,
@@ -1077,8 +1099,12 @@ async def run_benchmark(
 
     results: list[EvalCaseResult] = []
     try:
-        for case in cases:
-            case_dir = run_root / str(case["id"])
+        root_resolved = run_root.resolve()
+        for idx, case in enumerate(cases, start=1):
+            safe_name = _safe_case_dirname(str(case.get("id", f"case_{idx}")), idx)
+            case_dir = (run_root / safe_name).resolve()
+            if case_dir.parent != root_resolved:
+                raise ValueError(f"Unsafe benchmark case directory resolved: {case_dir}")
             case_dir.mkdir(parents=True, exist_ok=True)
             res = await _execute_case(case, case_dir=case_dir, live=live, base_cfg=base_cfg)
             results.append(res)

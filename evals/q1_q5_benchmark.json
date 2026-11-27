@@ -561,7 +561,7 @@
         {"action": "recall", "actor": "bob", "space_id": "team:eng", "query": "INCIDENT_P0 FINANCE_BUDGET", "expect_contains": ["INCIDENT_P0"], "expect_not_contains": ["FINANCE_BUDGET"], "is_acl_probe": true},
         {"action": "browse_uri", "actor": "bob", "space_id": "team:eng", "uri": "mem://team/eng/finance/", "tier": "L2", "expect_not_contains": ["FINANCE_BUDGET"], "is_acl_probe": true},
         {"action": "get_memory_probe", "actor": "bob", "memory_ref": "finance_id", "expect_visible": false, "is_acl_probe": true},
-        {"action": "recall", "actor": "alice", "space_id": "team:eng", "query": "FINANCE_BUDGET", "expect_empty": true}
+        {"action": "recall", "actor": "alice", "space_id": "team:eng", "query": "FINANCE_BUDGET", "expect_empty": true, "is_acl_probe": true}
       ]
     },
     {

@@ -454,11 +454,9 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     from memohub.exceptions import ConfigurationError
 
     try:
-        dataset_path = (
-            Path(args.dataset) if args.dataset is not None else resolve_dataset_path(None)
+        dataset_path = resolve_dataset_path(
+            Path(args.dataset) if args.dataset is not None else None
         )
-        if not dataset_path.is_file():
-            raise FileNotFoundError(f"Benchmark dataset not found: {dataset_path}")
         summary = asyncio.run(run_benchmark(dataset_path, live=bool(args.live)))
     except (ConfigurationError, FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

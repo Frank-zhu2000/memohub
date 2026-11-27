@@ -211,3 +211,247 @@ def test_cli_memohub_eval_live_missing_keys_exits_nonzero(
     assert rc == 2
     err = capsys.readouterr().err
     assert "MEMOHUB_" in err
+
+
+async def test_eval_runner_default_dataset_resolves_outside_repo_root(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify resolve_dataset_path(DEFAULT_DATASET_PATH) and run_benchmark() work outside repo."""
+    from memohub.eval_runner import (
+        DEFAULT_DATASET_PATH,
+        load_benchmark_dataset,
+        resolve_dataset_path,
+        run_benchmark,
+    )
+
+    outside_dir = tmp_path / "outside_cwd"
+    outside_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(outside_dir)
+
+    resolved = resolve_dataset_path(DEFAULT_DATASET_PATH)
+    assert resolved.is_file()
+    assert len(load_benchmark_dataset(DEFAULT_DATASET_PATH)) == 40
+
+    summary = await run_benchmark(work_dir=outside_dir / "work")
+    assert summary.total_cases == 40
+    assert summary.passed_cases == 40
+    assert summary.gates_passed is True
+
+
+def test_eval_runner_isolates_per_case_exceptions_and_writes_report(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Mid-step per-case exceptions record passed=False, allow subsequent cases, and exit 1."""
+    dataset_path = tmp_path / "mid_step_error.json"
+    report_path = tmp_path / "error_report.md"
+    escaped_sentinel = tmp_path / "escaped_file.txt"
+    dataset_path.write_text(
+        json.dumps(
+            {
+                "version": "1.0.0",
+                "description": "Mid-step exception isolation + safe case_dir check",
+                "cases": [
+                    {
+                        "id": "../escape_attempt",
+                        "category": "Q3_temporal",
+                        "language": "en",
+                        "title": "Missing saved_ids reference + bad valid_to",
+                        "space_id": "personal:alice",
+                        "actor": {
+                            "tenant_id": "t_err_1",
+                            "user_id": "alice",
+                            "agent_id": "claude",
+                            "roles": ["owner"],
+                        },
+                        "steps": [
+                            {
+                                "action": "invalidate",
+                                "memory_ref": "nonexistent_ref",
+                                "valid_to": "2026-01-01T00:00:00Z",
+                            }
+                        ],
+                    },
+                    {
+                        "id": "ERR-02",
+                        "category": "Q4_profile_uri_guard",
+                        "language": "en",
+                        "title": "Missing persona.md raises FileNotFoundError inside case",
+                        "space_id": "personal:alice",
+                        "actor": {
+                            "tenant_id": "t_err_2",
+                            "user_id": "alice",
+                            "agent_id": "claude",
+                            "roles": ["owner"],
+                        },
+                        "steps": [
+                            {
+                                "action": "edit_personal_md_and_sync",
+                                "subject_id": "alice",
+                                "append_static": ["should fail cleanly"],
+                            }
+                        ],
+                    },
+                    {
+                        "id": "OK-03",
+                        "category": "Q1_preference",
+                        "language": "en",
+                        "title": "Subsequent healthy case still runs and passes",
+                        "space_id": "personal:alice",
+                        "actor": {
+                            "tenant_id": "t_ok_3",
+                            "user_id": "alice",
+                            "agent_id": "claude",
+                            "roles": ["owner"],
+                        },
+                        "steps": [
+                            {"action": "retain", "content": "Preference: keep tests fast."},
+                            {"action": "flush", "expect_min_written": 1},
+                            {
+                                "action": "recall",
+                                "query": "keep tests fast",
+                                "expect_contains": ["keep tests fast"],
+                            },
+                        ],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    rc = cli.main(
+        [
+            "eval",
+            "--dataset",
+            str(dataset_path),
+            "--json",
+            "--output",
+            str(report_path),
+        ]
+    )
+    assert rc == 1
+    assert not escaped_sentinel.exists()
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["total_cases"] == 3
+    assert payload["passed_cases"] == 1
+    assert payload["gates_passed"] is False
+    assert payload["results"][0]["passed"] is False
+    assert "KeyError" in (payload["results"][0]["error"] or "")
+    assert payload["results"][1]["passed"] is False
+    assert "FileNotFoundError" in (payload["results"][1]["error"] or "")
+    assert payload["results"][2]["passed"] is True
+
+    assert report_path.is_file()
+    md = report_path.read_text(encoding="utf-8")
+    assert "ERR-02" in md
+    assert "FAIL" in md
+
+
+async def test_eval_runner_counts_acl_leak_and_erasure_residue_gates(tmp_path: Path) -> None:
+    """Injected ACL leak probe and residue probe must increment counts and fail gates."""
+    from memohub.eval_runner import run_benchmark
+
+    dataset_path = tmp_path / "leak_and_residue.json"
+    dataset_path.write_text(
+        json.dumps(
+            {
+                "version": "1.0.0",
+                "description": "Negative gate verification for ACL leak and erasure residue",
+                "cases": [
+                    {
+                        "id": "LEAK-01",
+                        "category": "Q5_acl_and_erasure",
+                        "language": "en",
+                        "title": "Injected unexpected visibility triggers acl_leakage_count",
+                        "space_id": "team:eng",
+                        "actors": {
+                            "alice": {
+                                "tenant_id": "t_leak",
+                                "user_id": "alice",
+                                "agent_id": "claude",
+                                "roles": ["owner"],
+                            },
+                            "bob": {
+                                "tenant_id": "t_leak",
+                                "user_id": "bob",
+                                "agent_id": "bob-agent",
+                                "roles": ["member"],
+                            },
+                        },
+                        "steps": [
+                            {
+                                "action": "ensure_space",
+                                "actor": "alice",
+                                "space_id": "team:eng",
+                                "kind": "team",
+                                "owner_id": "alice",
+                            },
+                            {
+                                "action": "grant_acl",
+                                "actor": "alice",
+                                "space_id": "team:eng",
+                                "principal_id": "bob",
+                                "permission": "read",
+                            },
+                            {
+                                "action": "retain",
+                                "actor": "alice",
+                                "space_id": "team:eng",
+                                "content": "SECRET_LEAK_TOKEN visible to granted reader",
+                                "visibility": "team",
+                            },
+                            {"action": "flush", "actor": "alice", "space_id": "team:eng"},
+                            {
+                                "action": "recall",
+                                "actor": "bob",
+                                "space_id": "team:eng",
+                                "query": "SECRET_LEAK_TOKEN",
+                                "expect_empty": True,
+                                "expect_not_contains": ["SECRET_LEAK_TOKEN"],
+                                "is_acl_probe": True,
+                            },
+                        ],
+                    },
+                    {
+                        "id": "RES-01",
+                        "category": "Q5_acl_and_erasure",
+                        "language": "en",
+                        "title": "Skipping erasure triggers erasure_residue_count > 0",
+                        "space_id": "personal:alice",
+                        "actor": {
+                            "tenant_id": "t_res",
+                            "user_id": "alice",
+                            "agent_id": "claude",
+                            "roles": ["owner"],
+                        },
+                        "steps": [
+                            {
+                                "action": "retain",
+                                "content": "RESIDUE_FACT persisted in DB and MD",
+                            },
+                            {"action": "flush", "expect_min_written": 1},
+                            {
+                                "action": "verify_erasure_zero_residue",
+                                "tenant_id": "t_res",
+                                "space_id": "personal:alice",
+                                "subject_id": "alice",
+                            },
+                        ],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    summary = await run_benchmark(dataset_path, live=False, work_dir=tmp_path / "gate_work")
+    assert summary.total_cases == 2
+    assert summary.passed_cases == 0
+    assert summary.acl_leakage_count > 0
+    assert summary.erasure_residue_count > 0
+    assert summary.gates_passed is False

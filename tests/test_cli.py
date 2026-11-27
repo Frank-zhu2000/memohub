@@ -516,10 +516,13 @@ def test_cli_openapi_exports_valid_utf8_json_and_entry_point(
     stdout_doc = json.loads(capsys.readouterr().out)
     assert stdout_doc["info"]["title"] == doc["info"]["title"]
 
-    # Pre-Flight Ruling #1: no dead eval stub in Task 1
+    # Week 4 Task 3 wired `eval` subcommand cleanly
     parser = cli.build_parser()
-    with pytest.raises(SystemExit):
-        parser.parse_args(["eval"])
+    eval_ns = parser.parse_args(["eval"])
+    assert eval_ns.command == "eval"
+    assert eval_ns.live is False
+    assert eval_ns.as_json is False
+    assert eval_ns.output is None
 
     # Thin-shell AST boundary check on src/memohub/cli.py
     tree = ast.parse(CLI_PATH.read_text(encoding="utf-8"), filename=str(CLI_PATH))
@@ -561,3 +564,4 @@ def test_cli_openapi_exports_valid_utf8_json_and_entry_point(
     assert "up" in proc.stdout
     assert "doctor" in proc.stdout
     assert "openapi" in proc.stdout
+    assert "eval" in proc.stdout

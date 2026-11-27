@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import importlib
 import importlib.util
 import json
@@ -448,6 +449,35 @@ def _cmd_openapi(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_eval(args: argparse.Namespace) -> int:
+    from memohub.eval_runner import render_eval_markdown, resolve_dataset_path, run_benchmark
+    from memohub.exceptions import ConfigurationError
+
+    try:
+        dataset_path = (
+            Path(args.dataset) if args.dataset is not None else resolve_dataset_path(None)
+        )
+        if not dataset_path.is_file():
+            raise FileNotFoundError(f"Benchmark dataset not found: {dataset_path}")
+        summary = asyncio.run(run_benchmark(dataset_path, live=bool(args.live)))
+    except (ConfigurationError, FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    markdown = render_eval_markdown(summary)
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(markdown, encoding="utf-8")
+
+    if args.as_json:
+        print(json.dumps(summary.model_dump(mode="json"), ensure_ascii=False, indent=2))
+    else:
+        print(markdown)
+
+    return 0 if summary.gates_passed else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the MemoHub CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -489,6 +519,19 @@ def build_parser() -> argparse.ArgumentParser:
     openapi_parser.add_argument("--output", default=None)
     openapi_parser.add_argument("--indent", type=int, default=2)
 
+    eval_parser = subparsers.add_parser(
+        "eval",
+        help="Run the 40-question Q1-Q5 MemoHub benchmark evaluation suite",
+    )
+    eval_parser.add_argument(
+        "--dataset",
+        default=None,
+        help="Path to Q1-Q5 benchmark JSON dataset (default: evals/q1_q5_benchmark.json)",
+    )
+    eval_parser.add_argument("--live", action="store_true", default=False)
+    eval_parser.add_argument("--json", action="store_true", default=False, dest="as_json")
+    eval_parser.add_argument("--output", default=None)
+
     return parser
 
 
@@ -503,6 +546,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_doctor(args)
     if args.command == "openapi":
         return _cmd_openapi(args)
+    if args.command == "eval":
+        return _cmd_eval(args)
     parser.error(f"Unknown command: {args.command}")
     return 2
 

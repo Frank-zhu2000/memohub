@@ -52,8 +52,8 @@ class McpServerConfig:
 
     @classmethod
     def from_env(cls) -> McpServerConfig:
-        raw_port = os.getenv("MEMOHUB_MCP_PORT")
-        raw_timeout = os.getenv("MEMOHUB_MCP_TIMEOUT_S")
+        raw_port = (os.getenv("MEMOHUB_MCP_PORT") or "").strip()
+        raw_timeout = (os.getenv("MEMOHUB_MCP_TIMEOUT_S") or "").strip()
         return cls(
             base_url=(os.getenv("MEMOHUB_URL") or "http://127.0.0.1:8765").rstrip("/"),
             api_key=os.getenv("MEMOHUB_API_KEY", ""),
@@ -129,7 +129,10 @@ async def _request_json(
             )
     except httpx.HTTPError as exc:
         raise MemoHubToolError(
-            f"MemoHub API transport error ({type(exc).__name__}) while calling {path}"
+            _redact_secret(
+                f"MemoHub API transport error ({type(exc).__name__}) while calling {path}",
+                config.api_key,
+            )
         ) from exc
 
     if resp.is_error:
@@ -147,7 +150,15 @@ async def _request_json(
             message = f"{message} (matched_rules={matched_rules})"
         raise MemoHubToolError(_redact_secret(message, config.api_key))
 
-    payload = resp.json()
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        raise MemoHubToolError(
+            _redact_secret(
+                f"MemoHub API returned invalid JSON ({resp.status_code}) while calling {path}",
+                config.api_key,
+            )
+        ) from exc
     if isinstance(payload, dict):
         return payload
     return {"result": payload}

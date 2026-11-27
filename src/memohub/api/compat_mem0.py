@@ -10,6 +10,7 @@ from memohub.exceptions import InvalidInputError
 from memohub.models import (
     MemoryItem,
     MemoryRevision,
+    RecallFilters,
     RecallRequest,
     RequestContext,
     RetainRequest,
@@ -352,6 +353,11 @@ def build_mem0_router(get_engine_dep, get_ctx_dep) -> APIRouter:
         )
         space_id = _resolve_space_id(ctx, target_user, payload.metadata, explicit_space)
         effective_top_k = payload.top_k if payload.top_k is not None else payload.limit
+        recall_filters = (
+            RecallFilters(user_id=target_user, agent_id=target_agent)
+            if (target_user is not None or target_agent is not None)
+            else None
+        )
         res = await engine.recall(
             ctx,
             space_id,
@@ -361,12 +367,10 @@ def build_mem0_router(get_engine_dep, get_ctx_dep) -> APIRouter:
                 top_k=effective_top_k,
                 include_profile=False,
                 as_of=payload.as_of,
+                filters=recall_filters,
             ),
         )
-        items = res.items
-        if target_agent is not None:
-            items = [item for item in items if item.agent_id == target_agent]
-        return {"results": [_format_mem0_item(item) for item in items]}
+        return {"results": [_format_mem0_item(item) for item in res.items]}
 
     async def _do_list(
         engine: Any,

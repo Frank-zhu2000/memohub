@@ -213,6 +213,8 @@ class RecallFilters(BaseModel):
     fact_types: list[FactType] | None = None
     visibilities: list[Visibility] | None = None
     min_confidence: float | None = None
+    user_id: str | None = None
+    agent_id: str | None = None
 
 
 class UriNode(BaseModel):

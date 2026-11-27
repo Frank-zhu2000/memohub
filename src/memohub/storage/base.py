@@ -136,6 +136,7 @@ def build_recall_filter_sql(
         return [], []
     clauses: list[str] = []
     params: list[Any] = []
+    placeholder = "%s" if pg else "?"
     for col, enums in (
         ("m.fact_type", filters.fact_types),
         ("m.visibility", filters.visibilities),
@@ -154,8 +155,14 @@ def build_recall_filter_sql(
             clauses.append(f"{col} IN ({placeholders})")
             params.extend(vals)
     if filters.min_confidence is not None:
-        clauses.append(f"m.confidence >= {'%s' if pg else '?'}")
+        clauses.append(f"m.confidence >= {placeholder}")
         params.append(float(filters.min_confidence))
+    if filters.user_id is not None:
+        clauses.append(f"m.user_id = {placeholder}")
+        params.append(filters.user_id)
+    if filters.agent_id is not None:
+        clauses.append(f"m.agent_id = {placeholder}")
+        params.append(filters.agent_id)
     return clauses, params
 
 

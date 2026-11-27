@@ -416,6 +416,7 @@ class UriProjector:
             subject_id in {".", ".."}
             or ".." in subject_id
             or any(ch in subject_id for ch in _WINDOWS_INVALID_CHARS)
+            or any(ord(ch) < 32 for ch in subject_id)
             or subject_id.endswith((".", " "))
             or subject_id.startswith(" ")
             or stem in _WINDOWS_RESERVED_NAMES

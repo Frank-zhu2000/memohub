@@ -9,13 +9,14 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from pathlib import Path
 from typing import Any
 
 
 def _configure_stdio() -> None:
-    """Force UTF-8 stdin/stdout handling on Windows and POSIX consoles."""
-    for stream in (sys.stdin, sys.stdout):
+    """Force UTF-8 stdin/stdout/stderr handling on Windows and POSIX consoles."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         if stream is None:
             continue
         reconfigure = getattr(stream, "reconfigure", None)
@@ -74,6 +75,9 @@ def _http_json(
     path: str,
     payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    parsed_url = urllib.parse.urlsplit(cfg["base_url"])
+    if parsed_url.scheme.lower() not in {"http", "https"} or not parsed_url.netloc:
+        raise ValueError(f"Unsupported MEMOHUB_URL scheme: {parsed_url.scheme!r}")
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
     headers = {
         "Accept": "application/json",
@@ -260,13 +264,14 @@ def _bound_recent_turns(turns: list[str], max_chars: int) -> str:
 
 
 def _read_transcript_tail(raw_path: Any, max_chars: int) -> str:
-    if not isinstance(raw_path, str) or not raw_path.strip():
+    if max_chars <= 0 or not isinstance(raw_path, str) or not raw_path.strip():
         return ""
     try:
         path = Path(raw_path.strip()).expanduser()
         if not path.is_file():
             return ""
-        turns: list[str] = []
+        turns: deque[str] = deque()
+        total_len = 0
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             for raw_line in fh:
                 line = raw_line.strip()
@@ -277,11 +282,22 @@ def _read_transcript_tail(raw_path: Any, max_chars: int) -> str:
                 except json.JSONDecodeError:
                     continue
                 turn = _extract_turn(record)
-                if turn:
-                    turns.append(turn)
+                if not turn:
+                    continue
+                if len(turn) > max_chars:
+                    turns.clear()
+                    turns.append(turn[:max_chars])
+                    total_len = max_chars
+                    continue
+                sep = 1 if turns else 0
+                turns.append(turn)
+                total_len += sep + len(turn)
+                while len(turns) > 1 and total_len > max_chars:
+                    dropped = turns.popleft()
+                    total_len -= len(dropped) + 1
     except OSError:
         return ""
-    return _bound_recent_turns(turns, max_chars)
+    return "\n".join(turns)
 
 
 def _extract_stop_content(event: dict[str, Any], max_chars: int) -> str:

@@ -714,6 +714,8 @@ async def test_postgres_hybrid_search_pushes_recall_filters_to_sql() -> None:
         fact_types=[FactType.PREFERENCE, FactType.PROCEDURE],
         visibilities=[Visibility.PRIVATE, Visibility.TEAM],
         min_confidence=0.8,
+        user_id="bob",
+        agent_id="cursor",
     )
 
     pool.fetchall_queue.extend([[], []])
@@ -735,9 +737,13 @@ async def test_postgres_hybrid_search_pushes_recall_filters_to_sql() -> None:
         assert "m.visibility = ANY(%s)" in sql
         assert "m.confidence >= %s" in sql
         assert "(m.visibility = 'private' AND m.user_id = %s)" in sql
+        assert sql.count("m.user_id = %s") == 2
+        assert sql.count("m.agent_id = %s") == 2
         assert ["preference", "procedure"] in params
         assert ["private", "team"] in params
         assert 0.8 in params
+        assert "bob" in params
+        assert "cursor" in params
 
     # Explicit empty filter lists short-circuit after embedding dimension check without SQL
     pool.executed.clear()

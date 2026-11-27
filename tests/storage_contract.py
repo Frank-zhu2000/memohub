@@ -897,6 +897,101 @@ async def assert_recall_filters_sql_pushdown(repo: StorageRepository, dim: int) 
     )
     assert [m.id for m in combo_hits] == ["flt_proc_team"]
 
+    # 5. user_id and agent_id SQL pushdown prevent starvation by 55 closer Alice/claude items
+    bob_codex_team = MemoryItem(
+        id="flt_bob_codex",
+        tenant_id="tenant_flt",
+        space_id="team:filters",
+        user_id="bob",
+        agent_id="codex",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/filters/shared/bob_codex.md",
+        fact_type=FactType.PROCEDURE,
+        text="过滤测试：Bob 使用 codex 的团队记录",
+        content_hash="hf_bob_codex",
+        confidence=0.96,
+    )
+    alice_cursor_team = MemoryItem(
+        id="flt_alice_cursor",
+        tenant_id="tenant_flt",
+        space_id="team:filters",
+        user_id="alice",
+        agent_id="cursor",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/filters/shared/alice_cursor.md",
+        fact_type=FactType.PROCEDURE,
+        text="过滤测试：Alice 使用 cursor 的团队记录",
+        content_hash="hf_alice_cursor",
+        confidence=0.96,
+    )
+    await repo.upsert_memory(bob, bob_codex_team, ortho_vec)
+    await repo.upsert_memory(alice, alice_cursor_team, ortho_vec)
+
+    bob_user_hits = await repo.hybrid_search(
+        alice,
+        "team:filters",
+        "过滤测试",
+        q_vec,
+        top_k=1,
+        filters=RecallFilters(user_id="bob"),
+    )
+    assert [m.id for m in bob_user_hits] == ["flt_bob_codex"]
+
+    cursor_agent_hits = await repo.hybrid_search(
+        alice,
+        "team:filters",
+        "过滤测试",
+        q_vec,
+        top_k=1,
+        filters=RecallFilters(agent_id="cursor"),
+    )
+    assert [m.id for m in cursor_agent_hits] == ["flt_alice_cursor"]
+
+    both_match_hits = await repo.hybrid_search(
+        alice,
+        "team:filters",
+        "过滤测试",
+        q_vec,
+        top_k=5,
+        filters=RecallFilters(user_id="alice", agent_id="cursor"),
+    )
+    assert [m.id for m in both_match_hits] == ["flt_alice_cursor"]
+
+    assert (
+        await repo.hybrid_search(
+            alice,
+            "team:filters",
+            "过滤测试",
+            q_vec,
+            top_k=5,
+            filters=RecallFilters(user_id="bob", agent_id="cursor"),
+        )
+        == []
+    )
+    # user_id filter NEVER weakens 4-tier ACL
+    assert (
+        await repo.hybrid_search(
+            bob,
+            "team:filters",
+            "过滤测试",
+            q_vec,
+            top_k=10,
+            filters=RecallFilters(user_id="alice", visibilities=[Visibility.PRIVATE]),
+        )
+        == []
+    )
+    assert (
+        await repo.hybrid_search(
+            bob,
+            "team:filters",
+            "过滤测试",
+            q_vec,
+            top_k=10,
+            filters=RecallFilters(user_id="boss"),
+        )
+        == []
+    )
+
 
 async def assert_get_memory_acl_contract(repo: StorageRepository, dim: int) -> None:
     alice = RequestContext(
@@ -907,6 +1002,9 @@ async def assert_get_memory_acl_contract(repo: StorageRepository, dim: int) -> N
     )
     charlie = RequestContext(
         tenant_id="tenant_gm", user_id="charlie", agent_id="agent_c", roles=["member"]
+    )
+    dave = RequestContext(
+        tenant_id="tenant_gm", user_id="dave", agent_id="agent_d", roles=["member"]
     )
     admin_same = RequestContext(
         tenant_id="tenant_gm", user_id="boss", agent_id="agent_admin", roles=["admin"]
@@ -944,6 +1042,17 @@ async def assert_get_memory_acl_contract(repo: StorageRepository, dim: int) -> N
             permission=AclPermission.READ,
         ),
     )
+    await repo.grant_acl(
+        admin_same,
+        AclEntry(
+            id="acl_gm_dave_restricted",
+            tenant_id="tenant_gm",
+            space_id="team:gm",
+            resource_uri_prefix="mem://team/gm_inc/",
+            principal_id="dave",
+            permission=AclPermission.READ,
+        ),
+    )
 
     priv_item = MemoryItem(
         id="gm_priv",
@@ -978,8 +1087,32 @@ async def assert_get_memory_acl_contract(repo: StorageRepository, dim: int) -> N
         text="Agent A 专属记忆",
         content_hash="h_gm_agent",
     )
+    rest_item = MemoryItem(
+        id="gm_restricted",
+        tenant_id="tenant_gm",
+        space_id="team:gm",
+        user_id="boss",
+        agent_id="agent_admin",
+        visibility=Visibility.RESTRICTED,
+        uri_path="mem://team/gm_inc/p0.md",
+        text="受限事故 P0 详情",
+        content_hash="h_gm_rest",
+    )
+    rest_trap = MemoryItem(
+        id="gm_restricted_trap",
+        tenant_id="tenant_gm",
+        space_id="team:gm",
+        user_id="boss",
+        agent_id="agent_admin",
+        visibility=Visibility.RESTRICTED,
+        uri_path="mem://team/gm_incX/p0.md",
+        text="受限事故相邻前缀干扰",
+        content_hash="h_gm_rest_trap",
+    )
     for it in (priv_item, team_item, agent_item):
         await repo.upsert_memory(alice, it, deterministic_embed(it.text, dim))
+    for it in (rest_item, rest_trap):
+        await repo.upsert_memory(admin_same, it, deterministic_embed(it.text, dim))
 
     # 1. Owner reads own private memory; non-owner (even admin) and cross-tenant get None
     got_priv = await repo.get_memory(alice, "gm_priv")
@@ -1000,6 +1133,17 @@ async def assert_get_memory_acl_contract(repo: StorageRepository, dim: int) -> N
     alice_other_agent = alice.model_copy(update={"agent_id": "agent_other"})
     assert await repo.get_memory(alice_other_agent, "gm_agent") is None
     assert await repo.get_memory(admin_same, "gm_agent") is None
+
+    # 3b. Restricted memory enforces literal URI-prefix ACL (even against other space grantees)
+    got_rest_dave = await repo.get_memory(dave, "gm_restricted")
+    assert got_rest_dave is not None and got_rest_dave.id == "gm_restricted"
+    assert await repo.get_memory(dave, "gm_restricted_trap") is None
+    assert await repo.get_memory(bob, "gm_restricted") is None
+    assert await repo.get_memory(charlie, "gm_restricted") is None
+    assert await repo.get_memory(alice, "gm_restricted") is None
+    assert await repo.get_memory(other_tenant_admin, "gm_restricted") is None
+    got_rest_admin = await repo.get_memory(admin_same, "gm_restricted")
+    assert got_rest_admin is not None and got_rest_admin.id == "gm_restricted"
 
     # 4. Soft-invalidated memory remains readable by authorized caller; hard-erased returns None
     assert await repo.invalidate_memory(alice, "gm_priv", datetime.now(UTC), "audit_check") is True

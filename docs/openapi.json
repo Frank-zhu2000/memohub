@@ -1432,6 +1432,17 @@
       },
       "RecallFilters": {
         "properties": {
+          "agent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
           "fact_types": {
             "anyOf": [
               {
@@ -1456,6 +1467,17 @@
               }
             ],
             "title": "Min Confidence"
+          },
+          "user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Id"
           },
           "visibilities": {
             "anyOf": [

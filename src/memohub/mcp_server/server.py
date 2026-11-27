@@ -8,7 +8,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 from mcp.server.mcpserver import MCPServer
@@ -81,6 +81,20 @@ def _redact_secret(text: str, secret: str) -> str:
     return text.replace(secret, "[REDACTED]")
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _default_async_client(base_url: str, timeout_s: float) -> httpx.AsyncClient:
+    """Create an AsyncClient bypassing env proxies for loopback or malformed NO_PROXY."""
+    host = (urlsplit(base_url).hostname or "").lower()
+    if host in _LOOPBACK_HOSTS:
+        return httpx.AsyncClient(timeout=timeout_s, trust_env=False)
+    try:
+        return httpx.AsyncClient(timeout=timeout_s)
+    except httpx.InvalidURL:
+        return httpx.AsyncClient(timeout=timeout_s, trust_env=False)
+
+
 async def _request_json(
     client_factory: Callable[[float], httpx.AsyncClient] | None,
     config: McpServerConfig,
@@ -92,7 +106,7 @@ async def _request_json(
     timeout_s: float | None = None,
 ) -> dict[str, Any]:
     effective_timeout = config.timeout_s if timeout_s is None else timeout_s
-    factory = client_factory or (lambda t: httpx.AsyncClient(timeout=t))
+    factory = client_factory or (lambda t: _default_async_client(config.base_url, t))
     url = f"{config.base_url}{path}"
 
     try:

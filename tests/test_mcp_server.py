@@ -751,3 +751,36 @@ def test_mcp_server_cli_arg_parsing_and_thin_shell_boundary(
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             assert not mod.startswith(forbidden_prefixes), mod
+
+
+async def test_mcp_default_async_client_handles_loopback_and_malformed_no_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loopback targets and malformed NO_PROXY (e.g., ::1/128) must not crash httpx.AsyncClient."""
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7897")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7897")
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,::1/128")
+
+    for loopback_url in (
+        "http://127.0.0.1:8765",
+        "http://localhost:8765",
+        "http://[::1]:8765",
+    ):
+        client = mcp_server_mod._default_async_client(loopback_url, 5.0)
+        try:
+            assert client._trust_env is False
+        finally:
+            await client.aclose()
+
+    remote_fallback = mcp_server_mod._default_async_client("https://team.memohub.example:8765", 5.0)
+    try:
+        assert remote_fallback._trust_env is False
+    finally:
+        await remote_fallback.aclose()
+
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
+    remote_clean = mcp_server_mod._default_async_client("https://team.memohub.example:8765", 5.0)
+    try:
+        assert remote_clean._trust_env is True
+    finally:
+        await remote_clean.aclose()

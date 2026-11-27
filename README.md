@@ -2,21 +2,32 @@
 
 > 同核双模（Personal 嵌入式 SQLite ↔ Team/Infra PostgreSQL 单栈）·「1 核心 + 3 薄壳」互补接入 · DB 唯一真相源 + `mem://` 可读投影。
 >
-> 完整架构设计与分周计划见：[统一记忆中台架构设计与MVP初稿计划.md](../design/统一记忆中台架构设计与MVP初稿计划.md) · [架构图 SVG](../design/unified-memory-platform-v2.svg)
+> 完整架构设计与分周计划见：[统一记忆中台架构设计与MVP初稿计划.md](../design/统一记忆中台架构设计与MVP初稿计划.md) · [架构图 SVG](../design/unified-memory-platform-v2.svg) · [OpenAPI 3.1 规范](docs/openapi.json) · [MVP v0.1 Pilot 与评测报告](docs/reports/mvp-v0.1-pilot-and-eval-report.md)
 
 ## 目录结构
 
 ```text
 memohub/
-├── pyproject.toml                   # Python 3.11+ 工程配置（memohub-api / memohub-mcp）
+├── pyproject.toml                   # Python 3.11+ 工程配置（memohub / memohub-api / memohub-mcp）
 ├── .env.example                     # Personal / Team 双模与云端模型环境变量模板
+├── Dockerfile                       # Team/Infra 非 root 容器镜像（Python 3.12 + uv + PYTHONUTF8=1）
+├── .dockerignore                    # 排除 .env / data/ / *.db / tests/ / .venv/
+├── docker-compose.yml               # Team 单栈编排（pgvector + memohub-api + 可选 mcp profile，仅命名卷）
 ├── src/memohub/
+│   ├── cli.py                       # 一键运维薄壳 CLI（up / doctor / openapi / eval）
 │   ├── config.py                    # 双模配置（MEMOHUB_MODE=personal|team）
 │   ├── models.py                    # 核心领域模型（双时间轴、双层 Profile、四档 ACL、mem:// URI）
+│   ├── eval_runner.py               # 40 题双语 Q1–Q5 基准评测执行器（离线 CI / --live 云端）
 │   ├── storage/                     # Repository 抽象 + SQLite(sqlite-vec) / PostgreSQL(pgvector+RLS)
 │   ├── core/                        # 写入守卫、云端小模型/Embedding 路由、引擎主干、mem:// & MD 投影器
 │   ├── api/                         # FastAPI 薄壳入口（/v1/* + /compat/mem0/*）
 │   └── mcp_server/                  # mcp 2.x 薄壳服务（memory_profile/recall/retain/browse/forget）
+├── evals/
+│   └── q1_q5_benchmark.json         # 40 题中英双语 Q1–Q5 评测集（偏好/更新/时序/守卫/ACL 与擦除）
+├── docs/
+│   ├── openapi.json                 # FastAPI 导出的 OpenAPI 3.1.0 契约快照
+│   └── reports/
+│       └── mvp-v0.1-pilot-and-eval-report.md  # MVP v0.1 Pilot 与 Q1–Q5 验收报告
 ├── packages/agent-plugin/           # Agent Plugins 1.0 便携包（Cursor / Antigravity / Codex / OpenCode / Claude Code）
 │   ├── plugin.json
 │   ├── mcp.json                     # Personal 模式（stdio）模板
@@ -35,26 +46,49 @@ memohub/
 ### 1. 环境配置与依赖同步
 
 ```powershell
-# 配置云端小模型与商用 Embedding（必选）
+# 配置云端小模型与商用 Embedding（必选，缺失真实 Key 启动与 --live 评测均快速失败）
 Copy-Item .env.example .env
 
-# 安装 Personal + 开发测试依赖（或追加 --extra team 安装 PG 驱动）
-uv sync --extra personal --extra dev
+# 安装 Personal + 开发测试依赖（若需连 PostgreSQL 或运行 Team 语义可追加 --extra team）
+uv sync --extra personal --extra team --extra dev
 
 # Windows 含中文路径终端务必开启 UTF-8
 $env:PYTHONUTF8=1
+
+# 运行环境自检（仅输出脱敏状态与布尔就绪标志，绝不打印明文密钥/DSN 密码）
+uv run memohub doctor --json
 ```
 
-### 2. 启动核心 API 服务
+### 2. 一键启动服务（`memohub up`）
 
 ```powershell
-# Personal 模式默认监听 http://127.0.0.1:8765（SQLite + 本地 .md 投影）
-$env:PYTHONUTF8=1; uv run memohub-api
+# Personal 模式（嵌入式 SQLite + sqlite-vec + jieba FTS5 + ./data/markdown_view 投影）
+$env:PYTHONUTF8=1; uv run memohub up --mode personal
+
+# Personal 模式同时拉起本地 Streamable HTTP MCP 网关（API :8765 + MCP :8766/mcp）
+$env:PYTHONUTF8=1; uv run memohub up --mode personal --with-mcp
+
+# Team / Infra 模式预检或一键启动（连 PostgreSQL + pgvector + FORCE RLS，可加 --docker-up 自动拉起 Postgres）
+$env:PYTHONUTF8=1; uv run memohub up --mode team --check-only
+$env:PYTHONUTF8=1; uv run memohub up --mode team --docker-up --with-mcp
 ```
 
-- **Mem0 兼容基址**：将兼容客户端指向 `http://127.0.0.1:8765/compat/mem0`（支持 `/v1/ping`、`/v1/memories`、`/v3/memories/*`，Team 模式支持 `Authorization: Token <MEMOHUB_API_KEY>`）。
+- **独立入口兼容**：仍可直接运行 `uv run memohub-api` 单独启动 FastAPI 服务。
+- **Mem0 兼容基址**：将兼容客户端指向 `http://127.0.0.1:8765/compat/mem0`（支持 `/v1/ping`、`/v1/memories`、`/v3/memories/*`，Team 模式支持 `Authorization: Token <MEMOHUB_API_KEY>` 或 `Bearer <MEMOHUB_API_KEY>`）。
 
-### 3. 启动薄壳 MCP Server（`memohub-mcp`）
+### 3. Team / Infra 单栈 Docker Compose 部署
+
+`docker-compose.yml` 编排了 `postgres`（`pgvector/pgvector:pg16`）、`memohub-api`（`MEMOHUB_MODE=team`）与可选 `memohub-mcp`（`profiles: ["mcp"]`），且严格使用 Docker **named volume**（`memohub_pgdata`）持久化数据，**零宿主机 bind mount**（避免 Windows 中文路径挂载问题）。
+
+```powershell
+# 1) 在 .env 中设置 MEMOHUB_LLM_API_KEY / MEMOHUB_EMBEDDING_API_KEY / MEMOHUB_API_KEY 后启动 Team 核心栈
+docker compose up -d
+
+# 2) 若需同时启用容器内 Streamable HTTP MCP 网关（默认仅绑定 127.0.0.1:8766）
+docker compose --profile mcp up -d
+```
+
+### 4. 独立启动薄壳 MCP Server（`memohub-mcp`）
 
 ```powershell
 # Personal 模式（stdio）
@@ -66,7 +100,7 @@ $env:PYTHONUTF8=1; uv run memohub-mcp --transport streamable-http --host 127.0.0
 
 - **Team `streamable-http` 鉴权与部署边界**：`memohub-mcp` 从自身进程环境变量读取 `MEMOHUB_API_KEY`、`MEMOHUB_URL`、`MEMOHUB_TENANT_ID`、`MEMOHUB_USER_ID` 与 `MEMOHUB_SPACE_ID`。当设置 `MEMOHUB_API_KEY` 时，`/mcp` 端点会强制校验入站请求头 `Authorization: Bearer <MEMOHUB_API_KEY>`（与 `packages/agent-plugin/mcp.team.json` 保持一致，未授权请求直接返回 `401`）。若需将 `memohub-mcp` 暴露至 `127.0.0.1` 之外，**务必部署在终止 TLS 的反向代理之后**。
 
-### 4. 多 Harness 插件接入
+### 5. 多 Harness 插件接入
 
 - **Claude Code 原生 Hook（零额外 Tool Call，Fail-Open）**：
   ```bash
@@ -76,9 +110,35 @@ $env:PYTHONUTF8=1; uv run memohub-mcp --transport streamable-http --host 127.0.0
 - **便携 Agent Plugins 1.0（Cursor / Antigravity / Codex / OpenCode / Claude Code）**：
   挂载 [packages/agent-plugin/](packages/agent-plugin/README.md)（含 `mcp.json` / `mcp.team.json` 与 `skills/memohub-memory/SKILL.md`）。若在外部配置中引用本地目录，请始终对路径加双引号并设置 `PYTHONUTF8=1`。
 
-### 5. 测试与代码检查
+### 6. OpenAPI 契约、Q1–Q5 基准评测与验收报告
+
+- **OpenAPI 3.1 规范**：启动服务后可访问 `http://127.0.0.1:8765/docs`（Swagger UI）与 `/openapi.json`；仓库已内置校验同步快照 [docs/openapi.json](docs/openapi.json)，可通过 CLI 重新导出：
+  ```powershell
+  $env:PYTHONUTF8=1; uv run memohub openapi --output docs/openapi.json
+  ```
+- **40 题双语 Q1–Q5 基准评测**：
+  ```powershell
+  # 离线确定性回归评测（无需外部 Key，输出 JSON 或 Markdown 报告）
+  $env:PYTHONUTF8=1; uv run memohub eval
+  $env:PYTHONUTF8=1; uv run memohub eval --json
+
+  # 真机云端模型端到端评测（需在 .env 配置真实 LLM 与 Embedding Key）
+  $env:PYTHONUTF8=1; $env:MEMOHUB_RUN_LIVE="1"; uv run memohub eval --live
+  ```
+- **Pilot 与验收报告**：完整实测指标、Personal/Team 端到端演练、8 条架构红线核验与真机联调 Runbook 见 [docs/reports/mvp-v0.1-pilot-and-eval-report.md](docs/reports/mvp-v0.1-pilot-and-eval-report.md)。
+
+### 7. 测试与代码检查
 
 ```powershell
+# 全量单测与端到端门禁（0 warnings）
 $env:PYTHONUTF8=1; uv run pytest -v -W error
-$env:PYTHONUTF8=1; uv run ruff check src tests
+
+# 全仓库 Lint 检查（含 Claude Code Hook 脚本）
+$env:PYTHONUTF8=1; uv run ruff check src tests plugins/claude-code/scripts
+
+# 可选：真机 PostgreSQL+pgvector+FORCE RLS 契约套件（启动 docker compose postgres 后执行）
+$env:PYTHONUTF8=1; $env:MEMOHUB_TEST_POSTGRES_DSN="postgresql://memohub:memohub@127.0.0.1:5432/memohub"; uv run pytest -m postgres -v -W error
+
+# 可选：真机云端 LLM/Embedding 探活测试
+$env:PYTHONUTF8=1; $env:MEMOHUB_RUN_LIVE="1"; uv run pytest -m live -v -W error
 ```

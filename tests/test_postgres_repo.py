@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import re
 from contextlib import asynccontextmanager
@@ -13,6 +14,7 @@ from typing import Any
 import psycopg
 import pytest
 from pgvector import Vector
+from psycopg.adapt import PyFormat, Transformer
 from psycopg.types.json import Jsonb
 
 from memohub.exceptions import ConflictError, EmbeddingDimensionError
@@ -972,7 +974,12 @@ async def test_postgres_slots_cas_bitemporal_acl_and_jsonb_scalars() -> None:
         version=1,
         updated_by="alice",
     )
-    expected_lock_key = "memohub:slot:tenant_slot\x00team:eng\x00alice\x00account.tier"
+    expected_lock_key = json.dumps(
+        ["memohub:slot", "tenant_slot", "team:eng", "alice", "account.tier"],
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    assert "\x00" not in expected_lock_key
 
     # 1. upsert_slot create: sets tenant RLS, acquires pg_advisory_xact_lock BEFORE FOR UPDATE,
     #    checks historical PK id collision, binds Jsonb scalar, inserts slot_create revision
@@ -1149,6 +1156,105 @@ async def test_postgres_slots_cas_bitemporal_acl_and_jsonb_scalars() -> None:
         assert race_err.value.actual_version == 1
     finally:
         pool.on_execute = None
+
+
+async def test_postgres_slot_advisory_lock_key_is_psycopg_text_safe() -> None:
+    # Sanity check: psycopg3 StrDumper rejects NUL bytes in TEXT/AUTO format.
+    with pytest.raises(psycopg.DataError):
+        Transformer().dump_sequence(["memohub:slot:a\x00b"], [PyFormat.TEXT])
+
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    t1 = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
+
+    def _assert_advisory_locks_dumpable() -> list[str]:
+        lock_calls = [
+            (sql, params)
+            for sql, params in pool.executed
+            if "pg_advisory_xact_lock" in sql
+        ]
+        assert lock_calls
+        keys: list[str] = []
+        for _sql, params in lock_calls:
+            assert isinstance(params, tuple)
+            assert len(params) == 1
+            lock_key = params[0]
+            assert isinstance(lock_key, str)
+            assert "\x00" not in lock_key
+            assert lock_key.isascii()
+            dumped_text = Transformer().dump_sequence(
+                list(params), [PyFormat.TEXT] * len(params)
+            )
+            dumped_auto = Transformer().dump_sequence(
+                list(params), [PyFormat.AUTO] * len(params)
+            )
+            assert len(dumped_text) == 1
+            assert len(dumped_auto) == 1
+            keys.append(lock_key)
+        return keys
+
+    cases = [
+        ("tenant_slot", "team:eng", "alice", "account.tier"),
+        ("t\x00:1", 'team:"a,b"', "alice\\x00\x00", "k\x00[1]"),
+        ("a:b", "c", "d", "e"),
+        ("a", "b:c", "d", "e"),
+        ("a\x00b", "c", "d", "e"),
+        ("a\\u0000b", "c", "d", "e"),
+    ]
+    seen_keys: set[str] = set()
+    for idx, (tenant_id, space_id, subject_id, slot_key) in enumerate(cases):
+        ctx = RequestContext(
+            tenant_id=tenant_id,
+            user_id=subject_id,
+            agent_id="agent_a",
+            roles=["member"],
+        )
+        slot = MemorySlot(
+            id=f"slot_lock_{idx}",
+            tenant_id=tenant_id,
+            space_id=space_id,
+            subject_id=subject_id,
+            agent_id="agent_a",
+            slot_key=slot_key,
+            value="v1",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.TEAM,
+            uri_path=f"mem://team/eng/slots/{idx}.md",
+            valid_from=t1,
+            version=1,
+            updated_by=subject_id,
+        )
+
+        pool.executed.clear()
+        pool.fetchone_queue.extend(
+            [
+                {"kind": "team", "owner_id": subject_id, "has_write_acl": True},
+                None,
+                None,
+                _fake_slot_row(slot),
+            ]
+        )
+        await repo.upsert_slot(ctx, slot, expected_version=0, reason="lock_test")
+        upsert_keys = _assert_advisory_locks_dumpable()
+
+        pool.executed.clear()
+        pool.fetchone_queue.extend(
+            [
+                {"kind": "team", "owner_id": subject_id, "has_write_acl": True},
+                _fake_slot_row(slot),
+            ]
+        )
+        await repo.invalidate_slot(ctx, space_id, subject_id, slot_key, t1, expected_version=1)
+        invalidate_keys = _assert_advisory_locks_dumpable()
+
+        assert upsert_keys == invalidate_keys
+        seen_keys.update(upsert_keys)
+
+    assert len(seen_keys) == len(cases)
 
 
 @pytest.mark.postgres

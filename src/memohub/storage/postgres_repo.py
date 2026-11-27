@@ -156,6 +156,17 @@ def _normalize_external_ref(external_ref: str | None) -> str | None:
     return stripped if stripped else None
 
 
+def _slot_advisory_lock_key(
+    tenant_id: str, space_id: str, subject_id: str, slot_key: str
+) -> str:
+    """Build a NUL-free, injective advisory lock key safe for psycopg3/PG TEXT."""
+    return json.dumps(
+        ["memohub:slot", tenant_id, space_id, subject_id, slot_key],
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+
+
 def _pg_uri_prefix_match_sql(uri_expr: str) -> str:
     return (
         "LENGTH(a.resource_uri_prefix) > 0 AND ("
@@ -1781,9 +1792,8 @@ class PostgresRepository(StorageRepository):
                 await self._assert_restricted_slot_writable(cur, ctx, slot.space_id, slot.uri_path)
                 verified_restricted_uri = slot.uri_path
 
-            slot_lock_key = (
-                f"memohub:slot:{ctx.tenant_id}\x00{slot.space_id}\x00"
-                f"{slot.subject_id}\x00{slot.slot_key}"
+            slot_lock_key = _slot_advisory_lock_key(
+                ctx.tenant_id, slot.space_id, slot.subject_id, slot.slot_key
             )
             await cur.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
@@ -2054,8 +2064,8 @@ class PostgresRepository(StorageRepository):
                     "Cannot invalidate another subject's slot in a personal space"
                 )
 
-            slot_lock_key = (
-                f"memohub:slot:{ctx.tenant_id}\x00{space_id}\x00{subject_id}\x00{slot_key}"
+            slot_lock_key = _slot_advisory_lock_key(
+                ctx.tenant_id, space_id, subject_id, slot_key
             )
             await cur.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",

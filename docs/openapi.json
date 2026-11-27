@@ -1269,6 +1269,131 @@
         "title": "MemoryRevision",
         "type": "object"
       },
+      "MemorySlot": {
+        "description": "Deterministic bi-temporal structured key-value slot with CAS versioning.",
+        "properties": {
+          "agent_id": {
+            "default": "default",
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "expired_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expired At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "recorded_at": {
+            "format": "date-time",
+            "title": "Recorded At",
+            "type": "string"
+          },
+          "schema_spec": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SlotSchemaSpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "slot_key": {
+            "title": "Slot Key",
+            "type": "string"
+          },
+          "source_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Id"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/MemoryStatus",
+            "default": "active"
+          },
+          "subject_id": {
+            "title": "Subject Id",
+            "type": "string"
+          },
+          "tenant_id": {
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "updated_by": {
+            "default": "system",
+            "title": "Updated By",
+            "type": "string"
+          },
+          "uri_path": {
+            "title": "Uri Path",
+            "type": "string"
+          },
+          "valid_from": {
+            "format": "date-time",
+            "title": "Valid From",
+            "type": "string"
+          },
+          "valid_to": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Valid To"
+          },
+          "value": {
+            "title": "Value"
+          },
+          "value_type": {
+            "$ref": "#/components/schemas/SlotValueType"
+          },
+          "version": {
+            "default": 1,
+            "title": "Version",
+            "type": "integer"
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/Visibility",
+            "default": "private"
+          }
+        },
+        "required": [
+          "id",
+          "tenant_id",
+          "space_id",
+          "subject_id",
+          "slot_key",
+          "value",
+          "value_type",
+          "uri_path"
+        ],
+        "title": "MemorySlot",
+        "type": "object"
+      },
       "MemorySource": {
         "properties": {
           "agent_id": {
@@ -1531,6 +1656,11 @@
             "title": "Include Profile",
             "type": "boolean"
           },
+          "include_slots": {
+            "default": true,
+            "title": "Include Slots",
+            "type": "boolean"
+          },
           "query": {
             "title": "Query",
             "type": "string"
@@ -1597,6 +1727,13 @@
                 "type": "null"
               }
             ]
+          },
+          "slots": {
+            "items": {
+              "$ref": "#/components/schemas/MemorySlot"
+            },
+            "title": "Slots",
+            "type": "array"
           },
           "truncated_count": {
             "default": 0,
@@ -1712,6 +1849,56 @@
         ],
         "title": "RetainResponse",
         "type": "object"
+      },
+      "SlotSchemaSpec": {
+        "properties": {
+          "allowed_values": {
+            "anyOf": [
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Values"
+          },
+          "required_keys": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Required Keys"
+          },
+          "value_type": {
+            "$ref": "#/components/schemas/SlotValueType"
+          }
+        },
+        "required": [
+          "value_type"
+        ],
+        "title": "SlotSchemaSpec",
+        "type": "object"
+      },
+      "SlotValueType": {
+        "enum": [
+          "string",
+          "integer",
+          "number",
+          "boolean",
+          "object",
+          "array"
+        ],
+        "title": "SlotValueType",
+        "type": "string"
       },
       "UriListResponse": {
         "properties": {

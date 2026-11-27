@@ -13,17 +13,21 @@ from typing import Any
 import psycopg
 import pytest
 from pgvector import Vector
+from psycopg.types.json import Jsonb
 
-from memohub.exceptions import EmbeddingDimensionError
+from memohub.exceptions import ConflictError, EmbeddingDimensionError
 from memohub.models import (
     AclEntry,
     AclPermission,
     ExtractStatus,
     FactType,
     MemoryItem,
+    MemorySlot,
     MemorySource,
     RecallFilters,
     RequestContext,
+    SlotSchemaSpec,
+    SlotValueType,
     SpaceKind,
     SpaceRecord,
     UserProfile,
@@ -45,6 +49,7 @@ _TENANT_TABLES = (
     "memory_provenance",
     "memory_revisions",
     "memory_acl",
+    "memory_slots",
 )
 
 
@@ -161,6 +166,32 @@ def _fake_source_row(src: MemorySource) -> dict[str, Any]:
     }
 
 
+def _fake_slot_row(slot: MemorySlot) -> dict[str, Any]:
+    return {
+        "id": slot.id,
+        "tenant_id": slot.tenant_id,
+        "space_id": slot.space_id,
+        "subject_id": slot.subject_id,
+        "agent_id": slot.agent_id,
+        "slot_key": slot.slot_key,
+        "value_json": slot.value,
+        "value_type": slot.value_type.value,
+        "schema_spec_json": (
+            slot.schema_spec.model_dump(mode="json") if slot.schema_spec is not None else None
+        ),
+        "visibility": slot.visibility.value,
+        "uri_path": slot.uri_path,
+        "source_id": slot.source_id,
+        "valid_from": slot.valid_from,
+        "valid_to": slot.valid_to,
+        "recorded_at": slot.recorded_at,
+        "expired_at": slot.expired_at,
+        "status": slot.status.value,
+        "version": slot.version,
+        "updated_by": slot.updated_by,
+    }
+
+
 def test_postgres_migration_sql_has_parity_tables_rls_and_indexes() -> None:
     ddl = render_postgres_migration_sql(1024)
 
@@ -206,13 +237,13 @@ def test_docker_compose_uses_named_volume_and_no_host_bind_mount() -> None:
 
 
 async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -> None:
-    # All 23 abstract methods of StorageRepository must be concrete on PostgresRepository
+    # All 28 abstract methods of StorageRepository must be concrete on PostgresRepository
     abstract_methods = {
         name
         for name, val in inspect.getmembers(StorageRepository)
         if getattr(val, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 23
+    assert len(abstract_methods) == 28
     for method_name in abstract_methods:
         impl = getattr(PostgresRepository, method_name)
         assert impl is not getattr(StorageRepository, method_name)
@@ -287,7 +318,12 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     pool.next_rowcount = 1
     await repo.cascade_erase_subject(boss_admin, None, "alice")
     delete_sqls = [sql for sql, _ in pool.executed if "DELETE FROM" in sql]
-    assert len(delete_sqls) == 5
+    assert len(delete_sqls) == 6
+    assert any("DELETE FROM memory_slots" in sql for sql in delete_sqls)
+    assert any(
+        "DELETE FROM memory_revisions" in sql and "FROM memory_slots" in sql
+        for sql in delete_sqls
+    )
     for dsql in delete_sqls:
         assert "LEFT(" in dsql and "!= 'personal:'" in dsql
         assert "sp.kind = 'personal'" in dsql
@@ -448,6 +484,7 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
         "profiles": 2,
         "provenance": 2,
         "revisions": 2,
+        "slots": 2,
     }
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_rls",))
 
@@ -823,6 +860,213 @@ async def test_postgres_get_memory_pushes_tenant_rls_and_acl_sql() -> None:
     pool.executed.clear()
     pool.fetchone_queue.append(None)
     assert await repo.get_memory(ctx, "missing_id") is None
+
+
+async def test_postgres_save_source_by_external_ref_rls_and_race_idempotency() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    ctx = RequestContext(
+        tenant_id="tenant_evt", user_id="alice", agent_id="claude", roles=["owner"]
+    )
+    evt_src = MemorySource(
+        id="src_evt_pg_1",
+        tenant_id="tenant_evt",
+        space_id="team:eng",
+        subject_id="cust_1",
+        kind="event",
+        external_ref="ord-evt-100",
+        content='{"order_id":"ORD-100","status":"paid"}',
+        content_hash="h_evt_100",
+        operation_id="op_evt_100",
+    )
+
+    # 1. First insert: pre-SELECT misses, ON CONFLICT ... RETURNING * returns inserted row
+    pool.fetchone_queue.extend([None, _fake_source_row(evt_src)])
+    saved, created = await repo.save_source_by_external_ref(ctx, evt_src)
+    assert created is True
+    assert saved.id == "src_evt_pg_1"
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_evt",))
+    assert "external_ref = %s" in pool.executed[1][0]
+    assert "ON CONFLICT (tenant_id, space_id, kind, external_ref)" in pool.executed[2][0]
+    assert "WHERE external_ref IS NOT NULL AND deleted_at IS NULL" in pool.executed[2][0]
+
+    # 2. Pre-SELECT hit returns (existing, False) without INSERT and remembers source tenant
+    pool.executed.clear()
+    pool.fetchone_queue.append(_fake_source_row(evt_src))
+    replay, created_replay = await repo.save_source_by_external_ref(
+        ctx, evt_src.model_copy(update={"id": "src_evt_pg_dup", "content_hash": "h_other"})
+    )
+    assert created_replay is False
+    assert replay.id == "src_evt_pg_1"
+    assert not any("INSERT INTO memory_sources" in sql for sql, _ in pool.executed)
+
+    pool.executed.clear()
+    await repo.mark_sources_status(["src_evt_pg_1"], ExtractStatus.DONE)
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_evt",))
+
+    # 3. Concurrent race: pre-SELECT misses, INSERT ON CONFLICT returns None -> post-SELECT wins
+    pool.executed.clear()
+    pool.fetchone_queue.extend([None, None, _fake_source_row(evt_src)])
+    raced, created_raced = await repo.save_source_by_external_ref(
+        ctx, evt_src.model_copy(update={"id": "src_evt_pg_race"})
+    )
+    assert created_raced is False
+    assert raced.id == "src_evt_pg_1"
+
+    # 4. external_ref=None falls back to save_source (content_hash dedup)
+    pool.executed.clear()
+    no_ref = evt_src.model_copy(update={"id": "src_no_ref", "external_ref": None})
+    pool.fetchone_queue.append(_fake_source_row(no_ref))
+    saved_nr, created_nr = await repo.save_source_by_external_ref(ctx, no_ref)
+    assert created_nr is False
+    assert saved_nr.id == "src_no_ref"
+    assert "content_hash = %s" in pool.executed[1][0]
+
+
+async def test_postgres_slots_cas_bitemporal_acl_and_jsonb_scalars() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    alice = RequestContext(
+        tenant_id="tenant_slot", user_id="alice", agent_id="agent_a", roles=["member"]
+    )
+    t1 = datetime(2026, 1, 10, 10, 0, tzinfo=UTC)
+    t2 = datetime(2026, 2, 10, 10, 0, tzinfo=UTC)
+    schema = SlotSchemaSpec(
+        value_type=SlotValueType.STRING,
+        allowed_values=["free", "pro", "enterprise"],
+    )
+
+    slot_v1 = MemorySlot(
+        id="slot_pg_v1",
+        tenant_id="tenant_slot",
+        space_id="team:eng",
+        subject_id="alice",
+        agent_id="agent_a",
+        slot_key="account.tier",
+        value="enterprise",
+        value_type=SlotValueType.STRING,
+        schema_spec=schema,
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/eng/slots/account.tier.md",
+        valid_from=t1,
+        version=1,
+        updated_by="alice",
+    )
+
+    # 1. upsert_slot create: sets tenant RLS, locks active row with FOR UPDATE, binds Jsonb scalar
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "alice", "has_write_acl": True},
+            None,
+            _fake_slot_row(slot_v1),
+        ]
+    )
+    created = await repo.upsert_slot(alice, slot_v1, expected_version=0, reason="init")
+    assert created.value == "enterprise"
+    assert isinstance(created.value, str)
+    assert created.schema_spec == schema
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_slot",))
+    assert "FOR UPDATE" in pool.executed[2][0]
+    insert_sql, insert_params = pool.executed[3]
+    assert "INSERT INTO memory_slots" in insert_sql
+    assert any(isinstance(p, Jsonb) and p.obj == "enterprise" for p in insert_params)
+    assert "INSERT INTO memory_revisions" in pool.executed[4][0]
+    assert "slot_create" in pool.executed[4][1]
+
+    # 2. upsert_slot CAS conflict raises ConflictError and rolls back without mutating
+    pool.executed.clear()
+    pool.tx_events.clear()
+    slot_v2_existing = slot_v1.model_copy(update={"id": "slot_pg_v2", "version": 2})
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "alice", "has_write_acl": True},
+            _fake_slot_row(slot_v2_existing),
+        ]
+    )
+    with pytest.raises(ConflictError) as cas_err:
+        await repo.upsert_slot(
+            alice,
+            slot_v1.model_copy(update={"value": "pro", "valid_from": t2}),
+            expected_version=1,
+        )
+    assert cas_err.value.expected_version == 1
+    assert cas_err.value.actual_version == 2
+    assert pool.tx_events == ["begin", "rollback"]
+    assert not any("UPDATE memory_slots" in sql for sql, _ in pool.executed)
+
+    # 3. get_slot decodes numeric string JSONB scalar "123" as str (no json.loads coercion)
+    pool.executed.clear()
+    numeric_str_slot = slot_v1.model_copy(
+        update={"id": "slot_num_str", "slot_key": "code.pin", "value": "123", "schema_spec": None}
+    )
+    pool.fetchone_queue.append(_fake_slot_row(numeric_str_slot))
+    got_str = await repo.get_slot(alice, "team:eng", "alice", "code.pin", as_of=t2)
+    assert got_str is not None
+    assert got_str.value == "123" and isinstance(got_str.value, str)
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_slot",))
+    get_sql = pool.executed[1][0]
+    assert "(s.visibility = 'private' AND s.subject_id = %s)" in get_sql
+    assert "LEFT(s.uri_path, LENGTH(a.resource_uri_prefix)) = a.resource_uri_prefix" in get_sql
+    assert "s.status != 'deleted' AND s.valid_from <= %s" in get_sql
+
+    # 4. list_slots pushes escaped LIKE prefix, 4-tier ACL, and ROW_NUMBER window when as_of is set
+    pool.executed.clear()
+    pool.fetchall_queue.append([_fake_slot_row(slot_v1)])
+    listed = await repo.list_slots(alice, "team:eng", subject_id="alice", prefix="a_b%", as_of=t2)
+    assert [s.slot_key for s in listed] == ["account.tier"]
+    list_sql, list_params = pool.executed[1]
+    assert "ROW_NUMBER() OVER" in list_sql
+    assert "PARTITION BY s.subject_id, s.slot_key" in list_sql
+    assert "s.slot_key LIKE %s ESCAPE" in list_sql
+    assert r"a\_b\%%" in list_params
+    assert "(s.visibility = 'private' AND s.subject_id = %s)" in list_sql
+
+    # 5. invalidate_slot locks active row FOR UPDATE, validates CAS, writes slot_invalidate revision
+    pool.executed.clear()
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "alice", "has_write_acl": True},
+            _fake_slot_row(slot_v1),
+        ]
+    )
+    ok = await repo.invalidate_slot(
+        alice, "team:eng", "alice", "account.tier", t2, expected_version=1, reason="retired"
+    )
+    assert ok is True
+    assert "FOR UPDATE" in pool.executed[2][0]
+    assert "UPDATE memory_slots" in pool.executed[3][0]
+    assert "INSERT INTO memory_revisions" in pool.executed[4][0]
+    assert "slot_invalidate" in pool.executed[4][1]
+
+    # 6. Concurrent first-create race on uq_slots_active translates UniqueViolation -> ConflictError
+    pool.executed.clear()
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "alice", "has_write_acl": True},
+            None,
+        ]
+    )
+
+    def _raise_active_race(sql: str, _params: Any) -> None:
+        if "INSERT INTO memory_slots" in sql:
+            raise psycopg.errors.UniqueViolation("duplicate key value violates uq_slots_active")
+
+    pool.on_execute = _raise_active_race
+    try:
+        with pytest.raises(ConflictError) as race_err:
+            await repo.upsert_slot(alice, slot_v1, expected_version=0)
+        assert race_err.value.expected_version == 0
+        assert race_err.value.actual_version == 1
+    finally:
+        pool.on_execute = None
 
 
 @pytest.mark.postgres

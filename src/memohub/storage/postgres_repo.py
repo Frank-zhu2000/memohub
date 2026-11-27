@@ -16,9 +16,10 @@ import psycopg
 from pgvector import Vector
 from pgvector.psycopg import register_vector_async
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
-from memohub.exceptions import EmbeddingDimensionError
+from memohub.exceptions import ConflictError, EmbeddingDimensionError
 from memohub.models import (
     AclEntry,
     AclPermission,
@@ -27,10 +28,13 @@ from memohub.models import (
     MemoryItem,
     MemoryLayer,
     MemoryRevision,
+    MemorySlot,
     MemorySource,
     MemoryStatus,
     RecallFilters,
     RequestContext,
+    SlotSchemaSpec,
+    SlotValueType,
     SpaceKind,
     SpaceRecord,
     UserProfile,
@@ -50,7 +54,6 @@ from memohub.storage.base import (
 from memohub.storage.tokenizer import build_pg_tsquery, tokenize_for_fts
 
 _MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations" / "postgres"
-_MIGRATION_PATH = _MIGRATIONS_DIR / "001_init.sql"
 _RRF_K = 60
 _SOURCE_TENANT_CACHE_MAX = 50_000
 
@@ -144,6 +147,65 @@ def _temporal_clause(as_of: datetime | None) -> tuple[str, list[Any]]:
         "m.status != 'deleted' AND m.valid_from <= %s AND (m.valid_to IS NULL OR m.valid_to > %s)",
         [as_of_utc, as_of_utc],
     )
+
+
+def _slot_acl_clause(ctx: RequestContext, write: bool = False) -> tuple[str, list[Any]]:
+    is_admin = 1 if "admin" in ctx.roles else 0
+    perms_sql = "('write', 'admin')" if write else "('read', 'write', 'admin')"
+    sql = f"""(
+        (s.visibility = 'private' AND s.subject_id = %s)
+        OR (s.visibility = 'agent' AND s.agent_id = %s)
+        OR (
+            s.visibility = 'team' AND (
+                %s = 1
+                OR EXISTS (
+                    SELECT 1 FROM spaces sp
+                    WHERE sp.tenant_id = s.tenant_id AND sp.id = s.space_id AND sp.owner_id = %s
+                )
+                OR EXISTS (
+                    SELECT 1 FROM memory_acl a
+                    WHERE a.tenant_id = s.tenant_id AND a.space_id = s.space_id
+                      AND a.principal_id = %s AND a.permission IN {perms_sql}
+                )
+            )
+        )
+        OR (
+            s.visibility = 'restricted' AND (
+                %s = 1
+                OR EXISTS (
+                    SELECT 1 FROM memory_acl a
+                    WHERE a.tenant_id = s.tenant_id AND a.space_id = s.space_id
+                      AND a.principal_id = %s AND a.permission IN {perms_sql}
+                      AND LEFT(s.uri_path, LENGTH(a.resource_uri_prefix)) = a.resource_uri_prefix
+                )
+            )
+        )
+    )"""
+    params: list[Any] = [
+        ctx.user_id,
+        ctx.agent_id,
+        is_admin,
+        ctx.user_id,
+        ctx.user_id,
+        is_admin,
+        ctx.user_id,
+    ]
+    return sql, params
+
+
+def _slot_temporal_clause(as_of: datetime | None) -> tuple[str, list[Any]]:
+    if as_of is None:
+        return "s.status = 'active' AND s.valid_to IS NULL", []
+    as_of_utc = _ensure_utc(as_of)
+    return (
+        "s.status != 'deleted' AND s.valid_from <= %s AND (s.valid_to IS NULL OR s.valid_to > %s)",
+        [as_of_utc, as_of_utc],
+    )
+
+
+def _escape_like_prefix(prefix: str) -> str:
+    escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"{escaped}%"
 
 
 def _row_to_space(row: dict[str, Any]) -> SpaceRecord:
@@ -250,6 +312,36 @@ def _row_to_profile(row: dict[str, Any]) -> UserProfile:
         dynamic_context=_parse_json(row["dynamic_context_json"], []),
         rendered_md=row["rendered_md"],
         updated_at=_parse_dt(row["updated_at"]) or utc_now(),
+    )
+
+
+def _row_to_slot(row: dict[str, Any]) -> MemorySlot:
+    schema_dict = _parse_json(row["schema_spec_json"], None)
+    schema_spec = (
+        SlotSchemaSpec.model_validate(schema_dict) if schema_dict is not None else None
+    )
+    # psycopg3 already decodes JSONB columns directly into native Python objects
+    # (including scalar strings like "enterprise" or "123"); never json.loads() value_json.
+    return MemorySlot(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        space_id=row["space_id"],
+        subject_id=row["subject_id"],
+        slot_key=row["slot_key"],
+        value=row["value_json"],
+        value_type=SlotValueType(row["value_type"]),
+        schema_spec=schema_spec,
+        visibility=Visibility(row["visibility"]),
+        uri_path=row["uri_path"],
+        agent_id=row["agent_id"],
+        source_id=row["source_id"],
+        valid_from=_parse_dt(row["valid_from"]) or utc_now(),
+        valid_to=_parse_dt(row["valid_to"]),
+        recorded_at=_parse_dt(row["recorded_at"]) or utc_now(),
+        expired_at=_parse_dt(row["expired_at"]),
+        status=MemoryStatus(row["status"]),
+        version=int(row["version"]),
+        updated_by=row["updated_by"],
     )
 
 
@@ -570,6 +662,88 @@ class PostgresRepository(StorageRepository):
                 LIMIT 1
                 """,
                 (ctx.tenant_id, source.space_id, source.subject_id, source.content_hash),
+            )
+            existing = await cur.fetchone()
+            assert existing is not None
+            saved_existing = _row_to_source(existing)
+            self._remember_source_tenant(saved_existing.id, ctx.tenant_id)
+            return saved_existing, False
+
+    async def save_source_by_external_ref(
+        self, ctx: RequestContext, source: MemorySource
+    ) -> tuple[MemorySource, bool]:
+        if source.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant source write denied")
+        if not source.external_ref:
+            return await self.save_source(ctx, source)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                """
+                SELECT * FROM memory_sources
+                WHERE tenant_id = %s AND space_id = %s AND kind = %s
+                  AND external_ref = %s AND deleted_at IS NULL
+                LIMIT 1
+                """,
+                (ctx.tenant_id, source.space_id, source.kind, source.external_ref),
+            )
+            pre_existing = await cur.fetchone()
+            if pre_existing is not None:
+                saved_existing = _row_to_source(pre_existing)
+                self._remember_source_tenant(saved_existing.id, ctx.tenant_id)
+                return saved_existing, False
+
+            await cur.execute(
+                """
+                INSERT INTO memory_sources (
+                    id, tenant_id, space_id, subject_id, agent_id, kind, external_ref,
+                    content, content_hash, pii_redacted, matched_guard_rules_json,
+                    trust_level, visibility, uri_hint, occurred_at, operation_id,
+                    extract_status, metadata_json, created_at, deleted_at
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                )
+                ON CONFLICT (tenant_id, space_id, kind, external_ref)
+                WHERE external_ref IS NOT NULL AND deleted_at IS NULL
+                DO NOTHING
+                RETURNING *
+                """,
+                (
+                    source.id,
+                    ctx.tenant_id,
+                    source.space_id,
+                    source.subject_id,
+                    source.agent_id,
+                    source.kind,
+                    source.external_ref,
+                    source.content,
+                    source.content_hash,
+                    bool(source.pii_redacted),
+                    json.dumps(source.matched_guard_rules, ensure_ascii=False),
+                    source.trust_level,
+                    source.visibility.value,
+                    source.uri_hint,
+                    _ensure_utc(source.occurred_at) or utc_now(),
+                    source.operation_id,
+                    source.extract_status.value,
+                    json.dumps(source.metadata, ensure_ascii=False),
+                    _ensure_utc(source.created_at) or utc_now(),
+                    _ensure_utc(source.deleted_at),
+                ),
+            )
+            inserted = await cur.fetchone()
+            if inserted is not None:
+                saved = _row_to_source(inserted)
+                self._remember_source_tenant(saved.id, ctx.tenant_id)
+                return saved, True
+
+            await cur.execute(
+                """
+                SELECT * FROM memory_sources
+                WHERE tenant_id = %s AND space_id = %s AND kind = %s
+                  AND external_ref = %s AND deleted_at IS NULL
+                LIMIT 1
+                """,
+                (ctx.tenant_id, source.space_id, source.kind, source.external_ref),
             )
             existing = await cur.fetchone()
             assert existing is not None
@@ -1364,6 +1538,9 @@ class PostgresRepository(StorageRepository):
             profiles_filter = build_erase_space_filter(
                 "user_profiles", space_id, exclude_personal=exclude_personal, pg=True
             )
+            slots_filter = build_erase_space_filter(
+                "memory_slots", space_id, exclude_personal=exclude_personal, pg=True
+            )
 
             await cur.execute(
                 f"""
@@ -1388,12 +1565,18 @@ class PostgresRepository(StorageRepository):
                 f"""
                 DELETE FROM memory_revisions
                 WHERE tenant_id = %s
-                  AND memory_id IN (
-                      SELECT id FROM memory_items
-                      WHERE tenant_id = %s AND user_id = %s{items_filter}
+                  AND (
+                      memory_id IN (
+                          SELECT id FROM memory_items
+                          WHERE tenant_id = %s AND user_id = %s{items_filter}
+                      )
+                      OR memory_id IN (
+                          SELECT id FROM memory_slots
+                          WHERE tenant_id = %s AND subject_id = %s{slots_filter}
+                      )
                   )
                 """,
-                [ctx.tenant_id, *subject_params],
+                [ctx.tenant_id, *subject_params, *subject_params],
             )
             rev_count = max(0, int(cur.rowcount or 0))
 
@@ -1424,10 +1607,432 @@ class PostgresRepository(StorageRepository):
             )
             profiles_count = max(0, int(cur.rowcount or 0))
 
+            await cur.execute(
+                f"""
+                DELETE FROM memory_slots
+                WHERE tenant_id = %s AND subject_id = %s{slots_filter}
+                """,
+                subject_params,
+            )
+            slots_count = max(0, int(cur.rowcount or 0))
+
             return {
                 "items": items_count,
                 "sources": sources_count,
                 "profiles": profiles_count,
                 "provenance": prov_count,
                 "revisions": rev_count,
+                "slots": slots_count,
             }
+
+    async def _fetch_space_write_row(
+        self, cur: Any, ctx: RequestContext, space_id: str
+    ) -> dict[str, Any] | None:
+        await cur.execute(
+            """
+            SELECT
+                sp.kind,
+                sp.owner_id,
+                EXISTS (
+                    SELECT 1 FROM memory_acl a
+                    WHERE a.tenant_id = sp.tenant_id
+                      AND a.space_id = sp.id
+                      AND a.principal_id = %s
+                      AND a.permission IN ('write', 'admin')
+                ) AS has_write_acl
+            FROM spaces sp
+            WHERE sp.tenant_id = %s AND sp.id = %s
+            LIMIT 1
+            """,
+            (ctx.user_id, ctx.tenant_id, space_id),
+        )
+        return await cur.fetchone()
+
+    async def _assert_existing_slot_writable(
+        self, cur: Any, ctx: RequestContext, existing: dict[str, Any]
+    ) -> None:
+        vis = existing["visibility"]
+        if vis == Visibility.PRIVATE.value and existing["subject_id"] != ctx.user_id:
+            raise PermissionError("Cannot modify another user's private slot")
+        if vis == Visibility.AGENT.value and existing["agent_id"] != ctx.agent_id:
+            raise PermissionError("Cannot modify another agent's slot")
+        if vis == Visibility.RESTRICTED.value and "admin" not in ctx.roles:
+            await cur.execute(
+                """
+                SELECT 1 FROM memory_acl a
+                WHERE a.tenant_id = %s AND a.space_id = %s
+                  AND a.principal_id = %s AND a.permission IN ('write', 'admin')
+                  AND LEFT(%s, LENGTH(a.resource_uri_prefix)) = a.resource_uri_prefix
+                LIMIT 1
+                """,
+                (ctx.tenant_id, existing["space_id"], ctx.user_id, existing["uri_path"]),
+            )
+            authorized = await cur.fetchone()
+            if authorized is None:
+                raise PermissionError("Write ACL denied for restricted slot")
+
+    async def upsert_slot(
+        self,
+        ctx: RequestContext,
+        slot: MemorySlot,
+        *,
+        expected_version: int | None = None,
+        reason: str = "",
+    ) -> MemorySlot:
+        if slot.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant slot write denied")
+        if slot.visibility == Visibility.PRIVATE and slot.subject_id != ctx.user_id:
+            raise PermissionError("Cannot write another user's private slot")
+
+        now_utc = utc_now()
+        new_valid_from = _ensure_utc(slot.valid_from) or now_utc
+        updated_by = slot.updated_by or ctx.user_id
+
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            space_row = await self._fetch_space_write_row(cur, ctx, slot.space_id)
+            if not eval_space_write_access(ctx, slot.space_id, space_row):
+                raise PermissionError(f"Slot write ACL denied for space {slot.space_id!r}")
+            is_personal = (
+                (space_row is not None and space_row["kind"] == SpaceKind.PERSONAL.value)
+                or slot.space_id == "personal"
+                or slot.space_id.startswith("personal:")
+            )
+            if is_personal and slot.subject_id != ctx.user_id:
+                raise PermissionError("Cannot write another subject's slot in a personal space")
+
+            await cur.execute(
+                """
+                SELECT s.*
+                FROM memory_slots s
+                WHERE s.tenant_id = %s AND s.space_id = %s
+                  AND s.subject_id = %s AND s.slot_key = %s
+                  AND s.status = 'active' AND s.valid_to IS NULL
+                LIMIT 1
+                FOR UPDATE
+                """,
+                (ctx.tenant_id, slot.space_id, slot.subject_id, slot.slot_key),
+            )
+            existing = await cur.fetchone()
+
+            if existing is not None:
+                await self._assert_existing_slot_writable(cur, ctx, existing)
+
+            current_version = int(existing["version"]) if existing is not None else 0
+            if expected_version is not None and expected_version != current_version:
+                raise ConflictError(
+                    f"Slot {slot.slot_key!r} version conflict: "
+                    f"expected {expected_version}, actual {current_version}",
+                    expected_version=expected_version,
+                    actual_version=current_version,
+                )
+
+            before_json: str | None = None
+            if existing is not None:
+                prev_valid_from = _parse_dt(existing["valid_from"]) or new_valid_from
+                old_valid_to = max(prev_valid_from, new_valid_from)
+                await cur.execute(
+                    """
+                    UPDATE memory_slots
+                    SET status = 'invalidated', valid_to = %s, expired_at = %s
+                    WHERE id = %s AND tenant_id = %s
+                    """,
+                    (old_valid_to, now_utc, existing["id"], ctx.tenant_id),
+                )
+                before_json = json.dumps(
+                    {
+                        "slot_id": existing["id"],
+                        "slot_key": existing["slot_key"],
+                        "value": existing["value_json"],
+                        "version": current_version,
+                        "status": existing["status"],
+                    },
+                    ensure_ascii=False,
+                )
+
+            next_version = current_version + 1
+            new_id = (
+                slot.id
+                if slot.id and (existing is None or slot.id != existing["id"])
+                else f"slot_{uuid.uuid4().hex[:12]}"
+            )
+            schema_spec_param = (
+                Jsonb(slot.schema_spec.model_dump(mode="json"))
+                if slot.schema_spec is not None
+                else None
+            )
+            try:
+                await cur.execute(
+                    """
+                    INSERT INTO memory_slots (
+                        id, tenant_id, space_id, subject_id, agent_id, slot_key,
+                        value_json, value_type, schema_spec_json, visibility, uri_path,
+                        source_id, valid_from, valid_to, recorded_at, expired_at,
+                        status, version, updated_by
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s,
+                        %s, %s, NULL, %s, NULL,
+                        'active', %s, %s
+                    )
+                    RETURNING *
+                    """,
+                    (
+                        new_id,
+                        ctx.tenant_id,
+                        slot.space_id,
+                        slot.subject_id,
+                        slot.agent_id,
+                        slot.slot_key,
+                        Jsonb(slot.value),
+                        slot.value_type.value,
+                        schema_spec_param,
+                        slot.visibility.value,
+                        slot.uri_path,
+                        slot.source_id,
+                        new_valid_from,
+                        now_utc,
+                        next_version,
+                        updated_by,
+                    ),
+                )
+            except psycopg.errors.InsufficientPrivilege as exc:
+                raise PermissionError("Cross-tenant slot write denied") from exc
+            except psycopg.errors.UniqueViolation as exc:
+                diag = getattr(exc, "diag", None)
+                constraint_name = getattr(diag, "constraint_name", None)
+                if constraint_name == "uq_slots_active" or "uq_slots_active" in str(exc):
+                    raise ConflictError(
+                        f"Slot {slot.slot_key!r} concurrent active version conflict",
+                        expected_version=expected_version,
+                        actual_version=current_version + 1,
+                    ) from exc
+                raise
+
+            stored = await cur.fetchone()
+            assert stored is not None
+
+            after_json = json.dumps(
+                {
+                    "slot_id": new_id,
+                    "slot_key": slot.slot_key,
+                    "value": slot.value,
+                    "version": next_version,
+                    "status": MemoryStatus.ACTIVE.value,
+                },
+                ensure_ascii=False,
+            )
+            await cur.execute(
+                """
+                INSERT INTO memory_revisions (
+                    id, tenant_id, memory_id, action, reason, actor_id,
+                    before_json, after_json, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    f"rev_{uuid.uuid4().hex[:12]}",
+                    ctx.tenant_id,
+                    new_id,
+                    "slot_update" if existing is not None else "slot_create",
+                    reason,
+                    ctx.user_id,
+                    before_json,
+                    after_json,
+                    now_utc,
+                ),
+            )
+            return _row_to_slot(stored)
+
+    async def get_slot(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        subject_id: str,
+        slot_key: str,
+        *,
+        as_of: datetime | None = None,
+    ) -> MemorySlot | None:
+        acl_sql, acl_params = _slot_acl_clause(ctx, write=False)
+        temp_sql, temp_params = _slot_temporal_clause(as_of)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT s.*
+                FROM memory_slots s
+                WHERE s.tenant_id = %s AND s.space_id = %s
+                  AND s.subject_id = %s AND s.slot_key = %s
+                  AND {temp_sql}
+                  AND ({acl_sql})
+                ORDER BY s.valid_from DESC, s.version DESC
+                LIMIT 1
+                """,
+                [ctx.tenant_id, space_id, subject_id, slot_key, *temp_params, *acl_params],
+            )
+            row = await cur.fetchone()
+            return _row_to_slot(row) if row is not None else None
+
+    async def list_slots(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        subject_id: str | None = None,
+        prefix: str | None = None,
+        as_of: datetime | None = None,
+    ) -> list[MemorySlot]:
+        acl_sql, acl_params = _slot_acl_clause(ctx, write=False)
+        temp_sql, temp_params = _slot_temporal_clause(as_of)
+
+        clauses = [
+            "s.tenant_id = %s",
+            "s.space_id = %s",
+            temp_sql,
+            f"({acl_sql})",
+        ]
+        params: list[Any] = [ctx.tenant_id, space_id, *temp_params, *acl_params]
+        if subject_id is not None:
+            clauses.append("s.subject_id = %s")
+            params.append(subject_id)
+        if prefix:
+            clauses.append(r"s.slot_key LIKE %s ESCAPE '\'")
+            params.append(_escape_like_prefix(prefix))
+        where_sql = " AND ".join(clauses)
+
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            if as_of is None:
+                await cur.execute(
+                    f"""
+                    SELECT s.*
+                    FROM memory_slots s
+                    WHERE {where_sql}
+                    ORDER BY s.slot_key ASC, s.subject_id ASC
+                    """,
+                    params,
+                )
+            else:
+                await cur.execute(
+                    f"""
+                    SELECT * FROM (
+                        SELECT
+                            s.*,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY s.subject_id, s.slot_key
+                                ORDER BY s.valid_from DESC, s.version DESC
+                            ) AS _rn
+                        FROM memory_slots s
+                        WHERE {where_sql}
+                    ) ranked
+                    WHERE ranked._rn = 1
+                    ORDER BY ranked.slot_key ASC, ranked.subject_id ASC
+                    """,
+                    params,
+                )
+            rows = await cur.fetchall()
+            return [_row_to_slot(r) for r in rows]
+
+    async def invalidate_slot(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        subject_id: str,
+        slot_key: str,
+        valid_to: datetime,
+        *,
+        expected_version: int | None = None,
+        reason: str = "",
+    ) -> bool:
+        now_utc = utc_now()
+        valid_to_utc = _ensure_utc(valid_to) or now_utc
+
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            space_row = await self._fetch_space_write_row(cur, ctx, space_id)
+            if not eval_space_write_access(ctx, space_id, space_row):
+                raise PermissionError(f"Slot write ACL denied for space {space_id!r}")
+            is_personal = (
+                (space_row is not None and space_row["kind"] == SpaceKind.PERSONAL.value)
+                or space_id == "personal"
+                or space_id.startswith("personal:")
+            )
+            if is_personal and subject_id != ctx.user_id:
+                raise PermissionError(
+                    "Cannot invalidate another subject's slot in a personal space"
+                )
+
+            await cur.execute(
+                """
+                SELECT s.*
+                FROM memory_slots s
+                WHERE s.tenant_id = %s AND s.space_id = %s
+                  AND s.subject_id = %s AND s.slot_key = %s
+                  AND s.status = 'active' AND s.valid_to IS NULL
+                LIMIT 1
+                FOR UPDATE
+                """,
+                (ctx.tenant_id, space_id, subject_id, slot_key),
+            )
+            existing = await cur.fetchone()
+            if existing is None:
+                return False
+
+            await self._assert_existing_slot_writable(cur, ctx, existing)
+
+            current_version = int(existing["version"])
+            if expected_version is not None and expected_version != current_version:
+                raise ConflictError(
+                    f"Slot {slot_key!r} version conflict: "
+                    f"expected {expected_version}, actual {current_version}",
+                    expected_version=expected_version,
+                    actual_version=current_version,
+                )
+
+            prev_valid_from = _parse_dt(existing["valid_from"]) or valid_to_utc
+            effective_valid_to = max(prev_valid_from, valid_to_utc)
+            await cur.execute(
+                """
+                UPDATE memory_slots
+                SET status = 'invalidated', valid_to = %s, expired_at = %s
+                WHERE id = %s AND tenant_id = %s
+                """,
+                (effective_valid_to, now_utc, existing["id"], ctx.tenant_id),
+            )
+
+            existing_value = existing["value_json"]
+            await cur.execute(
+                """
+                INSERT INTO memory_revisions (
+                    id, tenant_id, memory_id, action, reason, actor_id,
+                    before_json, after_json, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    f"rev_{uuid.uuid4().hex[:12]}",
+                    ctx.tenant_id,
+                    existing["id"],
+                    "slot_invalidate",
+                    reason,
+                    ctx.user_id,
+                    json.dumps(
+                        {
+                            "slot_id": existing["id"],
+                            "slot_key": existing["slot_key"],
+                            "value": existing_value,
+                            "version": current_version,
+                            "status": existing["status"],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        {
+                            "slot_id": existing["id"],
+                            "slot_key": existing["slot_key"],
+                            "value": existing_value,
+                            "version": current_version,
+                            "status": MemoryStatus.INVALIDATED.value,
+                            "valid_to": effective_valid_to.isoformat(),
+                            "expired_at": now_utc.isoformat(),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now_utc,
+                ),
+            )
+            return True

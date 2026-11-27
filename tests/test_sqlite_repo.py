@@ -23,30 +23,16 @@ from memohub.models import (
 )
 from memohub.storage.sqlite_repo import SqliteRepository
 from tests.conftest import deterministic_embed
-from tests.storage_contract import (
-    assert_bitemporal_and_hybrid_search,
-    assert_fts_partial_token_or_parity,
-    assert_get_memory_acl_contract,
-    assert_profile_acl_isolation,
-    assert_recall_filters_sql_pushdown,
-    assert_zero_acl_and_cross_tenant_leakage,
-    assert_zero_cascade_erasure_residue,
-)
+from tests.storage_contract import run_storage_contract_suite
 
 
 async def test_sqlite_contract_bitemporal_acl_and_erasure(tmp_path: Path) -> None:
     repo = SqliteRepository(str(tmp_path / "memohub.db"), embedding_dim=16)
     await repo.init_schema()
     try:
-        await assert_bitemporal_and_hybrid_search(repo, dim=16)
-        await assert_zero_acl_and_cross_tenant_leakage(repo, dim=16)
-        await assert_zero_cascade_erasure_residue(repo, dim=16)
-        await assert_profile_acl_isolation(repo, dim=16)
-        await assert_fts_partial_token_or_parity(repo, dim=16)
-        await assert_recall_filters_sql_pushdown(repo, dim=16)
-        await assert_get_memory_acl_contract(repo, dim=16)
+        await run_storage_contract_suite(repo, dim=16)
 
-        # Verify SQLite vec0 and FTS5 tables have strictly 0 residue for erased tenant
+        # Verify SQLite vec0, FTS5, slots, and revisions have strictly 0 residue for erased tenant
         assert repo._conn is not None
         vec_cnt = repo._conn.execute(
             "SELECT COUNT(*) FROM memory_vec WHERE tenant_id = ? AND space_id = ?",
@@ -56,8 +42,18 @@ async def test_sqlite_contract_bitemporal_acl_and_erasure(tmp_path: Path) -> Non
             "SELECT COUNT(*) FROM memory_fts WHERE tenant_id = ? AND space_id = ?",
             ("tenant_erase", "personal:charlie"),
         ).fetchone()[0]
+        slot_cnt = repo._conn.execute(
+            "SELECT COUNT(*) FROM memory_slots WHERE tenant_id = ?",
+            ("tenant_erase",),
+        ).fetchone()[0]
+        rev_cnt = repo._conn.execute(
+            "SELECT COUNT(*) FROM memory_revisions WHERE tenant_id = ?",
+            ("tenant_erase",),
+        ).fetchone()[0]
         assert vec_cnt == 0
         assert fts_cnt == 0
+        assert slot_cnt == 0
+        assert rev_cnt == 0
     finally:
         await repo.close()
 

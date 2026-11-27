@@ -64,6 +64,8 @@ $env:PYTHONUTF8=1; uv run memohub-mcp --transport stdio
 $env:PYTHONUTF8=1; uv run memohub-mcp --transport streamable-http --host 127.0.0.1 --port 8766 --path /mcp
 ```
 
+- **Team `streamable-http` 鉴权与部署边界**：`memohub-mcp` 从自身进程环境变量读取 `MEMOHUB_API_KEY`、`MEMOHUB_URL`、`MEMOHUB_TENANT_ID`、`MEMOHUB_USER_ID` 与 `MEMOHUB_SPACE_ID`。当设置 `MEMOHUB_API_KEY` 时，`/mcp` 端点会强制校验入站请求头 `Authorization: Bearer <MEMOHUB_API_KEY>`（与 `packages/agent-plugin/mcp.team.json` 保持一致，未授权请求直接返回 `401`）。若需将 `memohub-mcp` 暴露至 `127.0.0.1` 之外，**务必部署在终止 TLS 的反向代理之后**。
+
 ### 4. 多 Harness 插件接入
 
 - **Claude Code 原生 Hook（零额外 Tool Call，Fail-Open）**：

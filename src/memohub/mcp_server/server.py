@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import hmac
+import json
 import os
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
+import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from starlette.applications import Starlette
@@ -18,6 +21,13 @@ from starlette.applications import Starlette
 
 class MemoHubToolError(ToolError, RuntimeError):
     """Actionable tool error preserved by mcp 2.x while remaining a RuntimeError."""
+
+
+def _normalize_http_path(raw_path: str) -> str:
+    path = raw_path.strip() if raw_path else "/mcp"
+    if not path:
+        return "/mcp"
+    return path if path.startswith("/") else f"/{path}"
 
 
 @dataclass(slots=True)
@@ -38,8 +48,7 @@ class McpServerConfig:
 
     def __post_init__(self) -> None:
         self.base_url = self.base_url.rstrip("/")
-        if self.path and not self.path.startswith("/"):
-            self.path = f"/{self.path}"
+        self.path = _normalize_http_path(self.path)
 
     @classmethod
     def from_env(cls) -> McpServerConfig:
@@ -286,22 +295,76 @@ def create_mcp_server(
     return server
 
 
+class _BearerAuthASGIApp:
+    """Minimal stdlib-only ASGI middleware enforcing Bearer auth on HTTP scopes."""
+
+    _UNAUTHORIZED_BODY = json.dumps({"detail": "Invalid or missing API key"}).encode()
+
+    def __init__(self, app: Starlette, api_key: str) -> None:
+        self.app = app
+        self._expected_auth = f"Bearer {api_key}".encode()
+
+    @property
+    def router(self) -> Any:
+        return self.app.router
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        auth_header: bytes | None = None
+        for name, value in scope.get("headers", ()):
+            if name.lower() == b"authorization":
+                auth_header = value
+                break
+
+        if auth_header is None or not hmac.compare_digest(auth_header, self._expected_auth):
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (
+                            b"content-length",
+                            str(len(self._UNAUTHORIZED_BODY)).encode("ascii"),
+                        ),
+                        (b"www-authenticate", b"Bearer"),
+                    ],
+                }
+            )
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": self._UNAUTHORIZED_BODY,
+                    "more_body": False,
+                }
+            )
+            return
+
+        await self.app(scope, receive, send)
+
+
 def build_streamable_http_app(
     config: McpServerConfig | None = None,
     *,
     client_factory: Callable[[float], httpx.AsyncClient] | None = None,
     stateless_http: bool = True,
     json_response: bool = True,
-) -> Starlette:
-    """Build the Starlette Streamable HTTP ASGI application for MCP 2.x."""
+) -> Starlette | _BearerAuthASGIApp:
+    """Build the Starlette Streamable HTTP ASGI app, enforcing Bearer auth when keyed."""
     cfg = config or McpServerConfig.from_env()
     server = create_mcp_server(cfg, client_factory=client_factory)
-    return server.streamable_http_app(
+    starlette_app = server.streamable_http_app(
         streamable_http_path=cfg.path,
         json_response=json_response,
         stateless_http=stateless_http,
         host=cfg.host,
     )
+    if cfg.api_key:
+        return _BearerAuthASGIApp(starlette_app, cfg.api_key)
+    return starlette_app
 
 
 _DEFAULT_CONFIG = McpServerConfig.from_env()
@@ -339,7 +402,9 @@ def parse_args(
         default=cfg.path,
         help="HTTP route path for streamable-http transport (default: /mcp)",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    args.path = _normalize_http_path(args.path)
+    return args
 
 
 def _configure_utf8_stdio() -> None:
@@ -353,15 +418,22 @@ def main(argv: list[str] | None = None) -> None:
     _configure_utf8_stdio()
     cfg = McpServerConfig.from_env()
     args = parse_args(argv, defaults=cfg)
-    server = mcp if cfg == _DEFAULT_CONFIG else create_mcp_server(cfg)
     if args.transport == "streamable-http":
-        server.run(
+        normalized_path = _normalize_http_path(args.path)
+        http_cfg = replace(
+            cfg,
             transport="streamable-http",
             host=args.host,
             port=args.port,
-            streamable_http_path=args.path,
+            path=normalized_path,
+        )
+        uvicorn.run(
+            build_streamable_http_app(http_cfg),
+            host=http_cfg.host,
+            port=http_cfg.port,
         )
         return
+    server = mcp if cfg == _DEFAULT_CONFIG else create_mcp_server(cfg)
     server.run(transport="stdio")
 
 

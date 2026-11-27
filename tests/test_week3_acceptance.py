@@ -17,11 +17,13 @@ from typing import Any
 
 import anyio
 import httpx
+import pytest
 import uvicorn
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 from mcp.types import LATEST_PROTOCOL_VERSION
 
+import memohub.api.app as app_module
 from memohub.api.app import app, get_engine
 from memohub.config import Settings
 from memohub.core.engine import MemoHubEngine
@@ -239,6 +241,17 @@ def _run_hook(
     """Execute plugins/claude-code/scripts/memohub_hook.py as a real UTF-8 subprocess."""
     env = os.environ.copy()
     env.pop("PYTHONUTF8", None)
+    for proxy_key in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ):
+        env.pop(proxy_key, None)
     for key in list(env):
         if key.startswith("MEMOHUB_"):
             del env[key]
@@ -287,8 +300,12 @@ def _mcp_error_text(result: Any) -> str:
     return "\n".join(getattr(block, "text", str(block)) for block in result.content)
 
 
-def test_week3_e2e_claude_code_cross_session_and_multi_harness_sharing(tmp_path: Path) -> None:
+def test_week3_e2e_claude_code_cross_session_and_multi_harness_sharing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Full Week 3 E2E across Claude Code Hook, MCP (streams + HTTP), and /compat/mem0."""
+    monkeypatch.setattr(app_module.settings, "mode", "personal")
+    monkeypatch.setattr(app_module.settings, "api_key", "")
     cn_root = tmp_path / "中文多端验收"
     db_path = cn_root / "memohub.db"
     export_dir = cn_root / "md_view"

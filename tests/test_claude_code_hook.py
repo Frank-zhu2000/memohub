@@ -130,6 +130,17 @@ def _run_hook(
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.pop("PYTHONUTF8", None)
+    for proxy_key in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ):
+        env.pop(proxy_key, None)
     for key in list(env):
         if key.startswith("MEMOHUB_"):
             del env[key]
@@ -580,3 +591,69 @@ def test_claude_code_hook_strict_fail_open_matrix(tmp_path: Path) -> None:
     assert res_missing_file.returncode == 0
     assert res_missing_file.stdout == ""
     assert res_missing_file.stderr == ""
+
+
+def test_claude_code_hook_bypasses_ambient_proxy_for_loopback() -> None:
+    """Dead ambient HTTP_PROXY/HTTPS_PROXY must not hijack loopback MemoHub requests."""
+
+    def route(req: RecordedRequest) -> MockRouteResponse:
+        if req.method == "GET" and req.path == "/v1/spaces/personal%3Aowner/profile/owner":
+            return MockRouteResponse(
+                status=200,
+                body={"static_facts": ["绕过代理直连"], "dynamic_context": []},
+            )
+        if req.method == "POST" and req.path == "/v1/spaces/personal%3Aowner/recall":
+            return MockRouteResponse(
+                status=200,
+                body={
+                    "items": [
+                        {
+                            "uri_path": "mem://personal/owner/memories/conventions/proxy.md",
+                            "text": "本地回环地址直连不走代理",
+                        }
+                    ]
+                },
+            )
+        if req.method == "POST" and req.path == "/v1/spaces/personal%3Aowner/retain":
+            return MockRouteResponse(
+                status=202,
+                body={"operation_id": "op_proxy", "source_id": "src_proxy", "status": "accepted"},
+            )
+        return MockRouteResponse(status=404, body={"detail": f"unexpected {req.method} {req.path}"})
+
+    with _run_mock_server(route) as (base_url, recorded):
+        proxy_env = {
+            "MEMOHUB_URL": base_url,
+            "HTTP_PROXY": "http://127.0.0.1:1",
+            "HTTPS_PROXY": "http://127.0.0.1:1",
+            "http_proxy": "http://127.0.0.1:1",
+            "https_proxy": "http://127.0.0.1:1",
+            "NO_PROXY": "",
+        }
+
+        res_start = _run_hook("session-start", {}, env_overrides=proxy_env)
+        assert res_start.returncode == 0
+        assert res_start.stderr == ""
+        out_start = json.loads(res_start.stdout)
+        assert "绕过代理直连" in out_start["hookSpecificOutput"]["additionalContext"]
+
+        res_prompt = _run_hook(
+            "prompt-submit",
+            {"prompt": "查询代理绕过策略"},
+            env_overrides=proxy_env,
+        )
+        assert res_prompt.returncode == 0
+        assert res_prompt.stderr == ""
+        out_prompt = json.loads(res_prompt.stdout)
+        assert "本地回环地址直连不走代理" in out_prompt["hookSpecificOutput"]["additionalContext"]
+
+        res_stop = _run_hook(
+            "session-stop",
+            {"transcript_summary": "验证死代理环境下会话仍正常落盘"},
+            env_overrides=proxy_env,
+        )
+        assert res_stop.returncode == 0
+        assert res_stop.stdout == ""
+        assert res_stop.stderr == ""
+        assert len(recorded) == 3
+        assert recorded[-1].json_body()["content"] == "验证死代理环境下会话仍正常落盘"

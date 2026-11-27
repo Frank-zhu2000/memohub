@@ -56,6 +56,14 @@ def _load_config() -> dict[str, Any]:
     }
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_loopback_url(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host in _LOOPBACK_HOSTS
+
+
 def _quote_segment(value: str) -> str:
     return urllib.parse.quote(value, safe="")
 
@@ -85,7 +93,12 @@ def _http_json(
         method=method,
     )
     try:
-        with urllib.request.urlopen(req, timeout=cfg["timeout_s"]) as resp:
+        if _is_loopback_url(cfg["base_url"]):
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            response_ctx = opener.open(req, timeout=cfg["timeout_s"])
+        else:
+            response_ctx = urllib.request.urlopen(req, timeout=cfg["timeout_s"])
+        with response_ctx as resp:
             raw_body = resp.read().decode("utf-8", errors="replace").strip()
     except urllib.error.HTTPError as exc:
         exc.close()

@@ -16,6 +16,7 @@
 1. **启动 MemoHub Core API**：
    - Personal 模式默认监听 `http://127.0.0.1:8765`（如 `uv run uvicorn memohub.api.app:app --host 127.0.0.1 --port 8765`）。
    - Team 模式若使用独立 MCP HTTP 网关，可运行：`uv run python -X utf8 -m memohub.mcp_server.server --transport streamable-http --host 127.0.0.1 --port 8766 --path /mcp`。
+   - **Team `streamable-http` 鉴权与网络边界**：`memohub-mcp` 从自身进程环境变量读取 `MEMOHUB_API_KEY`、`MEMOHUB_URL`、`MEMOHUB_TENANT_ID`、`MEMOHUB_USER_ID` 与 `MEMOHUB_SPACE_ID`；当设置了 `MEMOHUB_API_KEY` 时，服务端会在 `/mcp` 端点强制校验入站 `Authorization: Bearer <MEMOHUB_API_KEY>`（与 `mcp.team.json` 对齐，缺失或错误返回 `401`）。如需暴露到 `127.0.0.1` 之外，**必须置于终止 TLS 的反向代理（如 Nginx / Caddy / Ingress）之后**，避免明文传输 Bearer 令牌。
 2. **Windows UTF-8 与路径加引号注意事项**：
    - 含中文路径的 Windows 环境下，**必须**在环境变量中设置 `PYTHONUTF8=1`（`mcp.json` 已内置），且启动命令显式携带 `python -X utf8`。
    - 若在外部客户端配置中填写仓库或插件目录路径，**务必使用双引号包裹路径**（例如 `"<path-to-memohub>"`），切勿在公共配置中硬编码个人盘符路径。

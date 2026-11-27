@@ -159,8 +159,12 @@ def _error_text(result: Any) -> str:
     return "\n".join(getattr(block, "text", str(block)) for block in result.content)
 
 
-async def test_mcp_memory_streams_all_five_tools_roundtrip(tmp_path: Path) -> None:
+async def test_mcp_memory_streams_all_five_tools_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Connect real ClientSession over memory streams and exercise all 5 MCP tools end-to-end."""
+    monkeypatch.setattr(app_module.settings, "mode", "personal")
+    monkeypatch.setattr(app_module.settings, "api_key", "")
     engine, repo = await _build_backend(tmp_path, mode="personal")
     app.dependency_overrides[get_engine] = lambda: engine
     cfg = mcp_server_mod.McpServerConfig(
@@ -411,8 +415,12 @@ async def test_mcp_memory_streams_all_five_tools_roundtrip(tmp_path: Path) -> No
         await repo.close()
 
 
-async def test_mcp_streamable_http_transport_roundtrip(tmp_path: Path) -> None:
+async def test_mcp_streamable_http_transport_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Mount build_streamable_http_app and verify initialize + tools/list + tools/call over HTTP."""
+    monkeypatch.setattr(app_module.settings, "mode", "personal")
+    monkeypatch.setattr(app_module.settings, "api_key", "")
     engine, repo = await _build_backend(tmp_path, mode="personal")
     app.dependency_overrides[get_engine] = lambda: engine
     cfg = mcp_server_mod.McpServerConfig(
@@ -524,6 +532,185 @@ async def test_mcp_streamable_http_transport_roundtrip(tmp_path: Path) -> None:
                 assert any(
                     "Streamable HTTP" in item for item in profile_payload["static_facts"]
                 )
+    finally:
+        app.dependency_overrides.clear()
+        await engine.stop()
+        await repo.close()
+
+
+async def test_mcp_streamable_http_team_bearer_auth_enforcement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Team build_streamable_http_app enforces Bearer auth on /mcp while passing lifespan."""
+    engine, repo = await _build_backend(tmp_path, mode="team", api_key="team-secret")
+    monkeypatch.setattr(app_module.settings, "mode", "team")
+    monkeypatch.setattr(app_module.settings, "api_key", "team-secret")
+    app.dependency_overrides[get_engine] = lambda: engine
+
+    cfg = mcp_server_mod.McpServerConfig(
+        base_url="http://memohub-team",
+        api_key="team-secret",
+        tenant_id="acme",
+        default_space="team:core",
+        default_user="alice",
+        agent_id="opencode-team",
+        host="127.0.0.1",
+        port=8766,
+        path="/mcp",
+    )
+    client_factory = lambda timeout_s: httpx.AsyncClient(  # noqa: E731
+        transport=httpx.ASGITransport(app=app),
+        base_url=cfg.base_url,
+        timeout=timeout_s,
+    )
+    mcp_http_app = mcp_server_mod.build_streamable_http_app(
+        cfg,
+        client_factory=client_factory,
+        stateless_http=True,
+        json_response=True,
+    )
+    base_headers = {
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+    init_payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": LATEST_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "team-http-client", "version": "0.1.0"},
+        },
+    }
+
+    try:
+        startup_complete = anyio.Event()
+        shutdown_trigger = anyio.Event()
+        shutdown_complete = anyio.Event()
+        startup_sent = False
+
+        async def _recv() -> dict[str, Any]:
+            nonlocal startup_sent
+            if not startup_sent:
+                startup_sent = True
+                return {"type": "lifespan.startup"}
+            await shutdown_trigger.wait()
+            return {"type": "lifespan.shutdown"}
+
+        async def _send(msg: dict[str, Any]) -> None:
+            msg_type = msg.get("type")
+            if msg_type == "lifespan.startup.complete":
+                startup_complete.set()
+            elif msg_type == "lifespan.shutdown.complete":
+                shutdown_complete.set()
+            elif msg_type in {"lifespan.startup.failed", "lifespan.shutdown.failed"}:
+                raise RuntimeError(msg.get("message", msg_type))
+
+        # Run a single real ASGI lifespan (proving non-http lifespan passes through untouched)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(
+                mcp_http_app,
+                {"type": "lifespan", "asgi": {"version": "3.0"}},
+                _recv,
+                _send,
+            )
+            await startup_complete.wait()
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=mcp_http_app),
+                    base_url="http://127.0.0.1:8766",
+                ) as http_client:
+                    # 1. Missing Authorization header -> 401
+                    no_auth_resp = await http_client.post(
+                        "/mcp", headers=base_headers, json=init_payload
+                    )
+                    assert no_auth_resp.status_code == 401
+                    assert no_auth_resp.json() == {"detail": "Invalid or missing API key"}
+                    assert no_auth_resp.headers.get("www-authenticate") == "Bearer"
+
+                    # 2. Wrong Bearer token -> 401
+                    wrong_auth_resp = await http_client.post(
+                        "/mcp",
+                        headers={**base_headers, "Authorization": "Bearer wrong-secret"},
+                        json=init_payload,
+                    )
+                    assert wrong_auth_resp.status_code == 401
+                    assert wrong_auth_resp.json() == {"detail": "Invalid or missing API key"}
+                    assert wrong_auth_resp.headers.get("www-authenticate") == "Bearer"
+
+                    # 3. Valid Bearer token -> initialize + tools/list + tools/call
+                    auth_headers = {**base_headers, "Authorization": "Bearer team-secret"}
+                    init_resp = await http_client.post(
+                        "/mcp", headers=auth_headers, json=init_payload
+                    )
+                    assert init_resp.status_code == 200, init_resp.text
+                    assert init_resp.json()["result"]["serverInfo"]["name"] == "memohub"
+
+                    list_resp = await http_client.post(
+                        "/mcp",
+                        headers=auth_headers,
+                        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                    )
+                    assert list_resp.status_code == 200, list_resp.text
+                    assert {t["name"] for t in list_resp.json()["result"]["tools"]} == {
+                        "memory_profile",
+                        "memory_recall",
+                        "memory_retain",
+                        "memory_browse",
+                        "memory_forget",
+                    }
+
+                    retain_resp = await http_client.post(
+                        "/mcp",
+                        headers=auth_headers,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "memory_retain",
+                                "arguments": {
+                                    "content": "偏好：团队 Streamable HTTP 鉴权已开启",
+                                    "visibility": "team",
+                                },
+                            },
+                        },
+                    )
+                    assert retain_resp.status_code == 200, retain_resp.text
+                    retain_result = retain_resp.json()["result"]
+                    assert retain_result.get("isError", False) is False
+                    retain_payload = json.loads(retain_result["content"][0]["text"])
+                    assert retain_payload["status"] == "accepted"
+
+                    ctx = app_module.RequestContext(
+                        tenant_id="acme",
+                        user_id="alice",
+                        agent_id="opencode-team",
+                        roles=["owner"],
+                    )
+                    assert await engine.flush_buffer(ctx, "team:core", "alice") == 1
+
+                    profile_resp = await http_client.post(
+                        "/mcp",
+                        headers=auth_headers,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "tools/call",
+                            "params": {"name": "memory_profile", "arguments": {}},
+                        },
+                    )
+                    assert profile_resp.status_code == 200, profile_resp.text
+                    profile_payload = json.loads(
+                        profile_resp.json()["result"]["content"][0]["text"]
+                    )
+                    assert any(
+                        "Streamable HTTP 鉴权" in item for item in profile_payload["static_facts"]
+                    )
+            finally:
+                shutdown_trigger.set()
+                await shutdown_complete.wait()
     finally:
         app.dependency_overrides.clear()
         await engine.stop()
@@ -699,12 +886,23 @@ def test_mcp_server_cli_arg_parsing_and_thin_shell_boundary(
     assert cfg.timeout_s == 12.5
 
     # CLI argument parsing & run dispatch
-    captured_runs: list[tuple[str, dict[str, Any]]] = []
+    norm_args = mcp_server_mod.parse_args(
+        ["--transport", "streamable-http", "--path", "mcp"]
+    )
+    assert norm_args.transport == "streamable-http"
+    assert norm_args.path == "/mcp"
+
+    captured_stdio_runs: list[tuple[str, dict[str, Any]]] = []
+    captured_http_runs: list[tuple[Any, str, int]] = []
 
     def fake_run(self: Any, transport: str = "stdio", **kwargs: Any) -> None:
-        captured_runs.append((transport, kwargs))
+        captured_stdio_runs.append((transport, kwargs))
+
+    def fake_uvicorn_run(asgi_app: Any, *, host: str, port: int) -> None:
+        captured_http_runs.append((asgi_app, host, port))
 
     monkeypatch.setattr(mcp_server_mod.MCPServer, "run", fake_run)
+    monkeypatch.setattr(mcp_server_mod.uvicorn, "run", fake_uvicorn_run)
 
     mcp_server_mod.main(["--transport", "stdio"])
     mcp_server_mod.main(
@@ -716,14 +914,51 @@ def test_mcp_server_cli_arg_parsing_and_thin_shell_boundary(
             "--port",
             "8899",
             "--path",
-            "/v2-mcp",
+            "v2-mcp",
         ]
     )
-    assert captured_runs[0] == ("stdio", {})
-    assert captured_runs[1] == (
-        "streamable-http",
-        {"host": "127.0.0.1", "port": 8899, "streamable_http_path": "/v2-mcp"},
-    )
+    assert captured_stdio_runs == [("stdio", {})]
+    assert len(captured_http_runs) == 1
+    cli_http_app, cli_host, cli_port = captured_http_runs[0]
+    assert cli_host == "127.0.0.1"
+    assert cli_port == 8899
+
+    async def _probe_cli_http_auth() -> None:
+        async with cli_http_app.router.lifespan_context(cli_http_app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=cli_http_app),
+                base_url="http://127.0.0.1:8899",
+            ) as cli_client:
+                base_hdrs = {
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                }
+                unauth = await cli_client.post(
+                    "/v2-mcp",
+                    headers=base_hdrs,
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                )
+                assert unauth.status_code == 401
+                assert unauth.json() == {"detail": "Invalid or missing API key"}
+
+                auth_ok = await cli_client.post(
+                    "/v2-mcp",
+                    headers={**base_hdrs, "Authorization": "Bearer secret-key"},
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": LATEST_PROTOCOL_VERSION,
+                            "capabilities": {},
+                            "clientInfo": {"name": "cli-probe", "version": "0.1.0"},
+                        },
+                    },
+                )
+                assert auth_ok.status_code == 200, auth_ok.text
+                assert auth_ok.json()["result"]["serverInfo"]["name"] == "memohub"
+
+    anyio.run(_probe_cli_http_auth)
     assert isinstance(mcp_server_mod.mcp, mcp_server_mod.MCPServer)
 
     pyproject_text = (

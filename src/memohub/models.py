@@ -64,6 +64,22 @@ class UriTier(StrEnum):
     L2 = "L2"  # full content & provenance
 
 
+class SlotValueType(StrEnum):
+    STRING = "string"
+    INTEGER = "integer"
+    NUMBER = "number"
+    BOOLEAN = "boolean"
+    OBJECT = "object"
+    ARRAY = "array"
+
+
+class BusinessEventKind(StrEnum):
+    ORDER = "order"
+    TICKET = "ticket"
+    GITHUB_CI = "github_ci"
+    GENERIC = "generic"
+
+
 class RequestContext(BaseModel):
     """Zero-trust identity envelope injected by gateway / auth middleware."""
 
@@ -252,6 +268,79 @@ class MdSyncResponse(BaseModel):
     synced_files: list[str] = Field(default_factory=list)
 
 
+class SlotSchemaSpec(BaseModel):
+    value_type: SlotValueType
+    allowed_values: list[Any] | None = None
+    required_keys: list[str] | None = None
+
+
+class MemorySlot(BaseModel):
+    """Deterministic bi-temporal structured key-value slot with CAS versioning."""
+
+    id: str
+    tenant_id: str
+    space_id: str
+    subject_id: str
+    slot_key: str
+    value: Any
+    value_type: SlotValueType
+    schema_spec: SlotSchemaSpec | None = None
+    visibility: Visibility = Visibility.PRIVATE
+    uri_path: str
+    agent_id: str = "default"
+    source_id: str | None = None
+    valid_from: datetime = Field(default_factory=utc_now)
+    valid_to: datetime | None = None
+    recorded_at: datetime = Field(default_factory=utc_now)
+    expired_at: datetime | None = None
+    status: MemoryStatus = MemoryStatus.ACTIVE
+    version: int = 1
+    updated_by: str = "system"
+
+
+class SlotUpsertRequest(BaseModel):
+    subject_id: str | None = None
+    value: Any
+    value_type: SlotValueType | None = None
+    schema_spec: SlotSchemaSpec | None = None
+    visibility: Visibility | None = None
+    expected_version: int | None = None
+    valid_from: datetime | None = None
+    reason: str = ""
+    source_id: str | None = None
+
+
+class SlotInvalidateRequest(BaseModel):
+    subject_id: str | None = None
+    valid_to: datetime | None = None
+    expected_version: int | None = None
+    reason: str = ""
+
+
+class SlotListResponse(BaseModel):
+    slots: list[MemorySlot] = Field(default_factory=list)
+
+
+class BusinessEventRequest(BaseModel):
+    adapter: BusinessEventKind = BusinessEventKind.GENERIC
+    external_event_id: str
+    subject_id: str | None = None
+    visibility: Visibility | None = None
+    occurred_at: datetime | None = None
+    payload: dict[str, Any]
+    enqueue_narrative: bool = False
+
+
+class BusinessEventResponse(BaseModel):
+    source_id: str
+    external_event_id: str
+    deduplicated: bool = False
+    pii_redacted: bool = False
+    matched_rules: list[str] = Field(default_factory=list)
+    applied_slots: list[MemorySlot] = Field(default_factory=list)
+    narrative_enqueued: bool = False
+
+
 class RecallRequest(BaseModel):
     query: str
     subject_id: str | None = None
@@ -259,12 +348,14 @@ class RecallRequest(BaseModel):
     budget_tokens: int = 2048
     top_k: int = 10
     include_profile: bool = True
+    include_slots: bool = True
     uri_prefix: str | None = None
     filters: RecallFilters | None = None
 
 
 class RecallResponse(BaseModel):
     profile: UserProfile | None = None
+    slots: list[MemorySlot] = Field(default_factory=list)
     items: list[MemoryItem] = Field(default_factory=list)
     used_tokens_estimate: int = 0
     degraded: bool = False

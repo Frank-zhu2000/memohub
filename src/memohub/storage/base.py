@@ -9,6 +9,7 @@ from memohub.models import (
     ExtractStatus,
     MemoryItem,
     MemoryRevision,
+    MemorySlot,
     MemorySource,
     RecallFilters,
     RequestContext,
@@ -204,6 +205,12 @@ class StorageRepository(ABC):
         """Persist immutable L0 source idempotently by (tenant, space, subject, content_hash)."""
 
     @abstractmethod
+    async def save_source_by_external_ref(
+        self, ctx: RequestContext, source: MemorySource
+    ) -> tuple[MemorySource, bool]:
+        """Persist immutable L0 source idempotently by (tenant, space, kind, external_ref)."""
+
+    @abstractmethod
     async def claim_pending_sources(
         self, tenant_id: str, space_id: str, subject_id: str, limit: int = 20
     ) -> list[MemorySource]:
@@ -303,3 +310,52 @@ class StorageRepository(ABC):
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
         """Transactionally cascade delete L0 sources, L1 facts, vectors, FTS, and profiles."""
+
+    @abstractmethod
+    async def upsert_slot(
+        self,
+        ctx: RequestContext,
+        slot: MemorySlot,
+        *,
+        expected_version: int | None = None,
+        reason: str = "",
+    ) -> MemorySlot:
+        """Transactionally upsert a bi-temporal structured slot with optional CAS check."""
+
+    @abstractmethod
+    async def get_slot(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        subject_id: str,
+        slot_key: str,
+        *,
+        as_of: datetime | None = None,
+    ) -> MemorySlot | None:
+        """Fetch a structured slot by key (enforcing tenant, 4-tier SQL ACL, and as_of)."""
+
+    @abstractmethod
+    async def list_slots(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        subject_id: str | None = None,
+        prefix: str | None = None,
+        as_of: datetime | None = None,
+    ) -> list[MemorySlot]:
+        """List structured slots in a space (enforcing tenant, 4-tier SQL ACL, and as_of)."""
+
+    @abstractmethod
+    async def invalidate_slot(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        subject_id: str,
+        slot_key: str,
+        valid_to: datetime,
+        *,
+        expected_version: int | None = None,
+        reason: str = "",
+    ) -> bool:
+        """Bi-temporal soft invalidation of an active structured slot with optional CAS check."""

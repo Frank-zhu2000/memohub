@@ -23,3 +23,21 @@ class EmbeddingDimensionError(MemoHubError):
 
 class InvalidInputError(MemoHubError, ValueError):
     """Raised when client-supplied input (URI, subject path, or Markdown) is invalid."""
+
+
+class ConflictError(MemoHubError):
+    """Raised when an optimistic-locking (CAS) version check fails."""
+
+    def __init__(
+        self,
+        message: str,
+        expected_version: int | None = None,
+        actual_version: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.expected_version: int | None = expected_version
+        self.actual_version: int | None = actual_version
+
+
+class SignatureVerificationError(MemoHubError):
+    """Raised when an incoming webhook HMAC signature is missing or invalid."""

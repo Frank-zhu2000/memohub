@@ -49,7 +49,8 @@ from memohub.storage.base import (
 )
 from memohub.storage.tokenizer import build_pg_tsquery, tokenize_for_fts
 
-_MIGRATION_PATH = Path(__file__).resolve().parent / "migrations" / "postgres" / "001_init.sql"
+_MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations" / "postgres"
+_MIGRATION_PATH = _MIGRATIONS_DIR / "001_init.sql"
 _RRF_K = 60
 _SOURCE_TENANT_CACHE_MAX = 50_000
 
@@ -58,7 +59,11 @@ def render_postgres_migration_sql(embedding_dim: int = 1024) -> str:
     """Validate embedding dimension and render PostgreSQL schema + FORCE RLS DDL."""
     if isinstance(embedding_dim, bool) or not isinstance(embedding_dim, int) or embedding_dim <= 0:
         raise ValueError(f"embedding_dim must be a positive integer, got {embedding_dim}")
-    template = _MIGRATION_PATH.read_text(encoding="utf-8")
+    parts = [
+        path.read_text(encoding="utf-8").strip()
+        for path in sorted(_MIGRATIONS_DIR.glob("*.sql"))
+    ]
+    template = "\n\n".join(parts) + "\n"
     return template.replace("{{EMBEDDING_DIM}}", str(embedding_dim))
 
 

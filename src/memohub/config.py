@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     # Team / Infra storage
     postgres_dsn: str = "postgresql://memohub:memohub@127.0.0.1:5432/memohub"
     api_key: str = ""
+    webhook_signing_secret: str = ""
 
     # Required Cloud Small LLM & Embedding (no vector-less fallback)
     llm_base_url: str = "https://api.deepseek.com/v1"

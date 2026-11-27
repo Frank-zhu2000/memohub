@@ -74,15 +74,49 @@ def eval_acl_manage_access(
 
 
 def eval_subject_erase_access(
-    ctx: RequestContext, space_id: str | None, subject_id: str
+    ctx: RequestContext,
+    space_id: str | None,
+    subject_id: str,
+    space_row: Any | None = None,
 ) -> bool:
     """Evaluate subject erasure authorization across personal and shared spaces."""
-    if space_id is not None and (space_id == "personal" or space_id.startswith("personal:")):
-        expected_owner = (
-            space_id.split(":", 1)[1] if space_id.startswith("personal:") else subject_id
-        )
-        return bool(ctx.user_id == subject_id and ctx.user_id == expected_owner)
+    if space_id is not None:
+        if space_row is not None and space_row["kind"] == SpaceKind.PERSONAL.value:
+            return bool(ctx.user_id == subject_id and space_row["owner_id"] == ctx.user_id)
+        if space_id == "personal" or space_id.startswith("personal:"):
+            expected_owner = (
+                space_id.split(":", 1)[1] if space_id.startswith("personal:") else subject_id
+            )
+            return bool(ctx.user_id == subject_id and ctx.user_id == expected_owner)
     return bool(ctx.user_id == subject_id or "admin" in ctx.roles)
+
+
+def build_erase_space_filter(
+    table_name: str,
+    space_id: str | None,
+    *,
+    exclude_personal: bool,
+    pg: bool,
+) -> str:
+    """Build SQL WHERE space predicate for cascade_erase_subject."""
+    if space_id is not None:
+        placeholder = "%s" if pg else "?"
+        return f" AND {table_name}.space_id = {placeholder}"
+    if not exclude_personal:
+        return ""
+    prefix_expr = (
+        f"LEFT({table_name}.space_id, 9)" if pg else f"substr({table_name}.space_id, 1, 9)"
+    )
+    return (
+        f" AND {table_name}.space_id != 'personal'"
+        f" AND {prefix_expr} != 'personal:'"
+        f" AND NOT EXISTS ("
+        f"SELECT 1 FROM spaces sp "
+        f"WHERE sp.tenant_id = {table_name}.tenant_id "
+        f"AND sp.id = {table_name}.space_id "
+        f"AND sp.kind = 'personal'"
+        f")"
+    )
 
 
 def recall_filters_are_empty(filters: RecallFilters | None) -> bool:

@@ -327,6 +327,9 @@ async def assert_zero_cascade_erasure_residue(repo: StorageRepository, dim: int)
     non_admin_other = RequestContext(
         tenant_id="tenant_erase", user_id="mallory", agent_id="claude", roles=["member"]
     )
+    boss_admin = RequestContext(
+        tenant_id="tenant_erase", user_id="boss", agent_id="claude", roles=["admin"]
+    )
     await repo.ensure_space(
         ctx,
         SpaceRecord(
@@ -336,6 +339,25 @@ async def assert_zero_cascade_erasure_residue(repo: StorageRepository, dim: int)
             owner_id="charlie",
         ),
     )
+    await repo.ensure_space(
+        ctx,
+        SpaceRecord(
+            id="charlie_diary",
+            tenant_id="tenant_erase",
+            kind=SpaceKind.PERSONAL,
+            owner_id="charlie",
+        ),
+    )
+    await repo.ensure_space(
+        boss_admin,
+        SpaceRecord(
+            id="team:erase_shared",
+            tenant_id="tenant_erase",
+            kind=SpaceKind.TEAM,
+            owner_id="boss",
+        ),
+    )
+
     src = MemorySource(
         id="src_c1",
         tenant_id="tenant_erase",
@@ -370,10 +392,99 @@ async def assert_zero_cascade_erasure_residue(repo: StorageRepository, dim: int)
         ),
     )
 
+    # Custom-named SpaceKind.PERSONAL space ("charlie_diary")
+    src_diary = MemorySource(
+        id="src_c_diary",
+        tenant_id="tenant_erase",
+        space_id="charlie_diary",
+        subject_id="charlie",
+        content="Charlie 私人日记内容",
+        content_hash="hc_diary",
+        operation_id="op_c_diary",
+    )
+    await repo.save_source(ctx, src_diary)
+    item_diary = MemoryItem(
+        id="mem_c_diary",
+        tenant_id="tenant_erase",
+        space_id="charlie_diary",
+        user_id="charlie",
+        agent_id="claude",
+        visibility=Visibility.PRIVATE,
+        uri_path="mem://charlie_diary/notes/1.md",
+        text="Charlie 私人日记内容",
+        content_hash="hitem_c_diary",
+        source_ids=["src_c_diary"],
+    )
+    await repo.upsert_memory(ctx, item_diary, deterministic_embed(item_diary.text, dim))
+    await repo.save_profile(
+        ctx,
+        UserProfile(
+            tenant_id="tenant_erase",
+            space_id="charlie_diary",
+            subject_id="charlie",
+            static_facts=["私人日记静态画像"],
+        ),
+    )
+
+    # Shared team space ("team:erase_shared")
+    src_team = MemorySource(
+        id="src_c_team",
+        tenant_id="tenant_erase",
+        space_id="team:erase_shared",
+        subject_id="charlie",
+        content="Charlie 团队协作共享记录",
+        content_hash="hc_team",
+        operation_id="op_c_team",
+    )
+    await repo.save_source(ctx, src_team)
+    item_team = MemoryItem(
+        id="mem_c_team",
+        tenant_id="tenant_erase",
+        space_id="team:erase_shared",
+        user_id="charlie",
+        agent_id="claude",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/erase_shared/charlie/1.md",
+        text="Charlie 团队协作共享记录",
+        content_hash="hitem_c_team",
+        source_ids=["src_c_team"],
+    )
+    await repo.upsert_memory(ctx, item_team, deterministic_embed(item_team.text, dim))
+    await repo.save_profile(
+        ctx,
+        UserProfile(
+            tenant_id="tenant_erase",
+            space_id="team:erase_shared",
+            subject_id="charlie",
+            static_facts=["团队角色：后端开发"],
+        ),
+    )
+
     # Non-admin caller in same tenant CANNOT erase another subject's data
-    with pytest.raises(PermissionError):
-        await repo.cascade_erase_subject(non_admin_other, "personal:charlie", "charlie")
+    for bad_space in ("personal:charlie", "charlie_diary", "team:erase_shared", None):
+        with pytest.raises(PermissionError):
+            await repo.cascade_erase_subject(non_admin_other, bad_space, "charlie")
+
+    # Tenant admin CANNOT target another user's personal:* or custom SpaceKind.PERSONAL space
+    for personal_space in ("personal:charlie", "charlie_diary"):
+        with pytest.raises(PermissionError):
+            await repo.cascade_erase_subject(boss_admin, personal_space, "charlie")
     assert await repo.get_profile(ctx, "personal:charlie", "charlie") is not None
+    assert await repo.get_profile(ctx, "charlie_diary", "charlie") is not None
+
+    # Tenant admin global erasure (space_id=None) deletes ONLY shared spaces,
+    # leaving personal:charlie AND custom charlie_diary items/sources/profiles 100% intact.
+    admin_erased = await repo.cascade_erase_subject(boss_admin, None, "charlie")
+    assert admin_erased["items"] == 1
+    assert admin_erased["sources"] == 1
+    assert admin_erased["profiles"] == 1
+    assert await repo.list_by_uri(boss_admin, "team:erase_shared", "mem://") == []
+    assert await repo.get_profile(boss_admin, "team:erase_shared", "charlie") is None
+    assert await repo.claim_pending_sources("tenant_erase", "team:erase_shared", "charlie") == []
+    assert len(await repo.list_by_uri(ctx, "personal:charlie", "mem://")) == 1
+    assert len(await repo.list_by_uri(ctx, "charlie_diary", "mem://")) == 1
+    assert await repo.get_profile(ctx, "personal:charlie", "charlie") is not None
+    assert await repo.get_profile(ctx, "charlie_diary", "charlie") is not None
 
     counts = await repo.cascade_erase_subject(ctx, "personal:charlie", "charlie")
     assert counts["items"] == 1
@@ -395,6 +506,12 @@ async def assert_zero_cascade_erasure_residue(repo: StorageRepository, dim: int)
     assert await repo.get_profile(ctx, "personal:charlie", "charlie") is None
     assert await repo.get_provenance(ctx, "mem_c1") == []
     assert await repo.claim_pending_sources("tenant_erase", "personal:charlie", "charlie") == []
+
+    # Clean up remaining charlie_diary so tenant_erase ends with 0 residue across all spaces
+    diary_counts = await repo.cascade_erase_subject(ctx, None, "charlie")
+    assert diary_counts["items"] == 1
+    assert diary_counts["sources"] == 1
+    assert diary_counts["profiles"] == 1
     assert await repo.mark_sources_status([], ExtractStatus.DONE) is None
 
 

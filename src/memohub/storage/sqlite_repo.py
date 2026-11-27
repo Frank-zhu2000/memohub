@@ -36,6 +36,7 @@ from memohub.models import (
 )
 from memohub.storage.base import (
     StorageRepository,
+    build_erase_space_filter,
     build_recall_filter_sql,
     eval_acl_manage_access,
     eval_profile_write_access,
@@ -1270,11 +1271,6 @@ class SqliteRepository(StorageRepository):
     async def cascade_erase_subject(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
-        if not eval_subject_erase_access(ctx, space_id, subject_id):
-            raise PermissionError(
-                "Only the subject owner or an authorized tenant admin may erase subject data"
-            )
-        space_filter = " AND space_id = ?" if space_id is not None else ""
         subject_params: list[Any] = (
             [ctx.tenant_id, subject_id, space_id]
             if space_id is not None
@@ -1283,6 +1279,31 @@ class SqliteRepository(StorageRepository):
 
         async with self._get_async_lock():
             with self._tx() as conn:
+                space_row = (
+                    conn.execute(
+                        "SELECT kind, owner_id FROM spaces "
+                        "WHERE tenant_id = ? AND id = ? LIMIT 1",
+                        (ctx.tenant_id, space_id),
+                    ).fetchone()
+                    if space_id is not None
+                    else None
+                )
+                if not eval_subject_erase_access(ctx, space_id, subject_id, space_row):
+                    raise PermissionError(
+                        "Only the subject owner or an authorized tenant admin "
+                        "may erase subject data"
+                    )
+                exclude_personal = space_id is None and ctx.user_id != subject_id
+                items_filter = build_erase_space_filter(
+                    "memory_items", space_id, exclude_personal=exclude_personal, pg=False
+                )
+                sources_filter = build_erase_space_filter(
+                    "memory_sources", space_id, exclude_personal=exclude_personal, pg=False
+                )
+                profiles_filter = build_erase_space_filter(
+                    "user_profiles", space_id, exclude_personal=exclude_personal, pg=False
+                )
+
                 prov_cur = conn.execute(
                     f"""
                     DELETE FROM memory_provenance
@@ -1290,11 +1311,11 @@ class SqliteRepository(StorageRepository):
                       AND (
                           memory_id IN (
                               SELECT id FROM memory_items
-                              WHERE tenant_id = ? AND user_id = ?{space_filter}
+                              WHERE tenant_id = ? AND user_id = ?{items_filter}
                           )
                           OR source_id IN (
                               SELECT id FROM memory_sources
-                              WHERE tenant_id = ? AND subject_id = ?{space_filter}
+                              WHERE tenant_id = ? AND subject_id = ?{sources_filter}
                           )
                       )
                     """,
@@ -1306,7 +1327,7 @@ class SqliteRepository(StorageRepository):
                     WHERE tenant_id = ?
                       AND memory_id IN (
                           SELECT id FROM memory_items
-                          WHERE tenant_id = ? AND user_id = ?{space_filter}
+                          WHERE tenant_id = ? AND user_id = ?{items_filter}
                       )
                     """,
                     [ctx.tenant_id, *subject_params],
@@ -1316,7 +1337,7 @@ class SqliteRepository(StorageRepository):
                     DELETE FROM memory_vec
                     WHERE memory_id IN (
                         SELECT id FROM memory_items
-                        WHERE tenant_id = ? AND user_id = ?{space_filter}
+                        WHERE tenant_id = ? AND user_id = ?{items_filter}
                     )
                     """,
                     subject_params,
@@ -1327,7 +1348,7 @@ class SqliteRepository(StorageRepository):
                     WHERE tenant_id = ?
                       AND memory_id IN (
                           SELECT id FROM memory_items
-                          WHERE tenant_id = ? AND user_id = ?{space_filter}
+                          WHERE tenant_id = ? AND user_id = ?{items_filter}
                       )
                     """,
                     [ctx.tenant_id, *subject_params],
@@ -1335,21 +1356,21 @@ class SqliteRepository(StorageRepository):
                 items_cur = conn.execute(
                     f"""
                     DELETE FROM memory_items
-                    WHERE tenant_id = ? AND user_id = ?{space_filter}
+                    WHERE tenant_id = ? AND user_id = ?{items_filter}
                     """,
                     subject_params,
                 )
                 sources_cur = conn.execute(
                     f"""
                     DELETE FROM memory_sources
-                    WHERE tenant_id = ? AND subject_id = ?{space_filter}
+                    WHERE tenant_id = ? AND subject_id = ?{sources_filter}
                     """,
                     subject_params,
                 )
                 profiles_cur = conn.execute(
                     f"""
                     DELETE FROM user_profiles
-                    WHERE tenant_id = ? AND subject_id = ?{space_filter}
+                    WHERE tenant_id = ? AND subject_id = ?{profiles_filter}
                     """,
                     subject_params,
                 )

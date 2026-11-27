@@ -262,7 +262,7 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
         await repo.upsert_memory(ctx, bad_item, [0.1, 0.2])
 
     # (c) cascade_erase_subject rejects non-admin attempting to erase another user,
-    #     and rejects even admin when targeting someone else's personal:* space
+    #     and rejects even admin when targeting personal:* or custom SpaceKind.PERSONAL space
     mallory = RequestContext(
         tenant_id="tenant_rls", user_id="mallory", agent_id="claude", roles=["member"]
     )
@@ -273,6 +273,19 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     )
     with pytest.raises(PermissionError):
         await repo.cascade_erase_subject(boss_admin, "personal:alice", "alice")
+    pool.fetchone_queue.append({"kind": "personal", "owner_id": "alice"})
+    with pytest.raises(PermissionError):
+        await repo.cascade_erase_subject(boss_admin, "custom_diary", "alice")
+
+    # Admin global erasure (space_id=None) excludes personal:* and spaces.kind = 'personal' in SQL
+    pool.executed.clear()
+    pool.next_rowcount = 1
+    await repo.cascade_erase_subject(boss_admin, None, "alice")
+    delete_sqls = [sql for sql, _ in pool.executed if "DELETE FROM" in sql]
+    assert len(delete_sqls) == 5
+    for dsql in delete_sqls:
+        assert "LEFT(" in dsql and "!= 'personal:'" in dsql
+        assert "sp.kind = 'personal'" in dsql
 
     # (d) mark_sources_status preserves RLS using tracked source tenant, rejects unknown without tid
     pool.executed.clear()
@@ -421,6 +434,7 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     assert "LIKE" not in pool.executed[1][0]
 
     pool.executed.clear()
+    pool.fetchone_queue.append({"kind": "personal", "owner_id": "alice"})
     pool.next_rowcount = 2
     counts = await repo.cascade_erase_subject(ctx, "personal:alice", "alice")
     assert counts == {

@@ -555,11 +555,18 @@ class MemoHubEngine:
     async def erase_subject(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
-        if not eval_subject_erase_access(ctx, space_id, subject_id):
+        space_rec = await self.repo.get_space(ctx, space_id) if space_id is not None else None
+        space_row = (
+            {"kind": space_rec.kind.value, "owner_id": space_rec.owner_id}
+            if space_rec is not None
+            else None
+        )
+        if not eval_subject_erase_access(ctx, space_id, subject_id, space_row):
             return await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
 
         should_erase_md = (
-            self.cfg.mode == "personal"
+            ctx.user_id == subject_id
+            and self.cfg.mode == "personal"
             and self.projector.enable_local_md
             and (
                 space_id is None
@@ -578,21 +585,12 @@ class MemoHubEngine:
                     if space_id is not None
                     else (f"personal:{subject_id}", "personal")
                 )
-                probe_ctx = (
-                    ctx
-                    if ctx.user_id == subject_id
-                    else RequestContext(
-                        tenant_id=ctx.tenant_id,
-                        user_id=subject_id,
-                        agent_id=ctx.agent_id,
-                        roles=["owner"],
-                    )
-                )
                 for sp_id in candidates:
+                    sp = await self.repo.get_space(ctx, sp_id)
                     if (
-                        await self.repo.get_space(probe_ctx, sp_id) is not None
-                        or await self.repo.get_profile(probe_ctx, sp_id, subject_id) is not None
-                        or bool(await self.repo.list_by_uri(probe_ctx, sp_id, "mem://"))
+                        (sp is not None and sp.owner_id == subject_id)
+                        or await self.repo.get_profile(ctx, sp_id, subject_id) is not None
+                        or bool(await self.repo.list_by_uri(ctx, sp_id, "mem://"))
                     ):
                         has_personal_in_tenant = True
                         break

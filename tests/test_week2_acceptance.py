@@ -262,6 +262,21 @@ def test_week2_e2e_acl_zero_leakage_across_all_rest_endpoints(tmp_path: Path) ->
                 )
                 assert (export_dir / "personal" / "alice" / "persona.md").is_file()
 
+                # 1b. Seed a custom-named SpaceKind.PERSONAL space ("alice_diary")
+                r_diary = client.post(
+                    "/v1/spaces/alice_diary/retain",
+                    headers=alice_headers,
+                    json={
+                        "content": "记忆：PERSONAL_ALICE_SECRET 自定义个人空间日记",
+                        "visibility": "private",
+                    },
+                )
+                assert r_diary.status_code == 202
+                assert (
+                    client.portal.call(engine.flush_buffer, alice_ctx, "alice_diary", "alice")
+                    == 1
+                )
+
                 # 2. Seed team:eng with private, team, agent, and restricted (incidents/)
                 for vis, uri_hint, content in (
                     (
@@ -815,6 +830,14 @@ def test_week2_e2e_acl_zero_leakage_across_all_rest_endpoints(tmp_path: Path) ->
                     ).status_code
                     == 403
                 )
+                assert (
+                    client.delete(
+                        "/v1/subjects/alice/erasure",
+                        headers=admin_headers,
+                        params={"space_id": "alice_diary"},
+                    ).status_code
+                    == 403
+                )
 
                 # Same user on a DIFFERENT agent_id cannot read AGENT-visibility memory
                 alice_codex_headers = {**alice_headers, "X-Agent-Id": "codex"}
@@ -829,6 +852,42 @@ def test_week2_e2e_acl_zero_leakage_across_all_rest_endpoints(tmp_path: Path) ->
                     by_marker["SECRET_PRIVATE_ALPHA"],
                     by_marker["TEAM_CONV_BETA"],
                 }
+
+                # Same-tenant Admin calling global erasure (space_id=None) wipes ONLY Alice's
+                # shared team:eng data, leaving personal:alice, alice_diary & persona.md intact!
+                admin_global_erase = client.delete(
+                    "/v1/subjects/alice/erasure", headers=admin_headers
+                )
+                assert admin_global_erase.status_code == 200
+                erased_counts = admin_global_erase.json()["erased"]
+                assert erased_counts["items"] == 3  # private + team + agent in team:eng
+                assert erased_counts["md_files"] == 0
+
+                # Shared team:eng Alice items are gone; personal:alice, alice_diary & .md remain
+                assert (
+                    client.post(
+                        "/v1/spaces/team:eng/recall",
+                        headers=alice_headers,
+                        json={"query": "机密条目", "top_k": 10, "include_profile": False},
+                    ).json()["items"]
+                    == []
+                )
+                alice_pers_after = client.post(
+                    "/v1/spaces/personal:alice/recall",
+                    headers=alice_headers,
+                    json={"query": "PERSONAL_ALICE_SECRET", "include_profile": True},
+                )
+                assert alice_pers_after.status_code == 200
+                assert len(alice_pers_after.json()["items"]) == 1
+                assert len(alice_pers_after.json()["profile"]["static_facts"]) == 1
+                assert (export_dir / "personal" / "alice" / "persona.md").is_file()
+                alice_diary_after = client.post(
+                    "/v1/spaces/alice_diary/recall",
+                    headers=alice_headers,
+                    json={"query": "PERSONAL_ALICE_SECRET", "include_profile": False},
+                )
+                assert alice_diary_after.status_code == 200
+                assert len(alice_diary_after.json()["items"]) == 1
             finally:
                 client.portal.call(engine.stop)
     finally:

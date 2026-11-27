@@ -22,6 +22,8 @@ from memohub.models import (
     ProfileUpdateRequest,
     RequestContext,
     RetainRequest,
+    SpaceKind,
+    SpaceRecord,
 )
 from memohub.storage.sqlite_repo import SqliteRepository
 from tests.conftest import FakeModelRouter
@@ -784,6 +786,44 @@ async def test_concurrent_erase_overlapping_update_profile_resurrects_zero_data(
 
         assert not alice_dir.exists()
         assert await repo.get_profile(alice, "personal:alice", "alice") is None
+    finally:
+        await engine.stop()
+        await repo.close()
+
+
+async def test_erase_subject_verifies_personal_space_owner_before_md_cleanup(
+    tmp_path: Path,
+) -> None:
+    engine, repo, export_dir = _build_engine(tmp_path, db_name="legacy_owner.db")
+    await repo.init_schema()
+    bob_t2 = RequestContext(tenant_id="t_legacy", user_id="bob", agent_id="claude", roles=["owner"])
+    alice_t2 = RequestContext(
+        tenant_id="t_legacy", user_id="alice", agent_id="claude", roles=["owner"]
+    )
+    alice_t1 = RequestContext(
+        tenant_id="t_other_owner", user_id="alice", agent_id="claude", roles=["owner"]
+    )
+    try:
+        # Tenant t_other_owner owns personal:alice and creates persona.md on disk
+        await engine.retain(alice_t1, "personal:alice", RetainRequest(content="我常驻北京海淀"))
+        await engine.flush_buffer(alice_t1, "personal:alice", "alice")
+        alice_persona = export_dir / "personal" / "alice" / "persona.md"
+        assert alice_persona.is_file()
+
+        # Tenant t_legacy has legacy "personal" space owned by Bob (NOT Alice)
+        await repo.ensure_space(
+            bob_t2,
+            SpaceRecord(
+                id="personal",
+                tenant_id="t_legacy",
+                kind=SpaceKind.PERSONAL,
+                owner_id="bob",
+            ),
+        )
+        # Alice in t_legacy calling erase_subject must NOT treat Bob's "personal" space as hers
+        res = await engine.erase_subject(alice_t2, None, "alice")
+        assert res["md_files"] == 0
+        assert alice_persona.is_file()
     finally:
         await engine.stop()
         await repo.close()

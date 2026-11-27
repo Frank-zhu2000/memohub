@@ -39,6 +39,7 @@ from memohub.models import (
 )
 from memohub.storage.base import (
     StorageRepository,
+    build_erase_space_filter,
     build_recall_filter_sql,
     eval_acl_manage_access,
     eval_profile_write_access,
@@ -1308,11 +1309,6 @@ class PostgresRepository(StorageRepository):
     async def cascade_erase_subject(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
-        if not eval_subject_erase_access(ctx, space_id, subject_id):
-            raise PermissionError(
-                "Only the subject owner or an authorized tenant admin may erase subject data"
-            )
-        space_filter = " AND space_id = %s" if space_id is not None else ""
         subject_params: list[Any] = (
             [ctx.tenant_id, subject_id, space_id]
             if space_id is not None
@@ -1320,6 +1316,30 @@ class PostgresRepository(StorageRepository):
         )
 
         async with self._tenant_tx(ctx.tenant_id) as cur:
+            space_row: dict[str, Any] | None = None
+            if space_id is not None:
+                await cur.execute(
+                    "SELECT kind, owner_id FROM spaces "
+                    "WHERE tenant_id = %s AND id = %s LIMIT 1",
+                    (ctx.tenant_id, space_id),
+                )
+                space_row = await cur.fetchone()
+            if not eval_subject_erase_access(ctx, space_id, subject_id, space_row):
+                raise PermissionError(
+                    "Only the subject owner or an authorized tenant admin "
+                    "may erase subject data"
+                )
+            exclude_personal = space_id is None and ctx.user_id != subject_id
+            items_filter = build_erase_space_filter(
+                "memory_items", space_id, exclude_personal=exclude_personal, pg=True
+            )
+            sources_filter = build_erase_space_filter(
+                "memory_sources", space_id, exclude_personal=exclude_personal, pg=True
+            )
+            profiles_filter = build_erase_space_filter(
+                "user_profiles", space_id, exclude_personal=exclude_personal, pg=True
+            )
+
             await cur.execute(
                 f"""
                 DELETE FROM memory_provenance
@@ -1327,11 +1347,11 @@ class PostgresRepository(StorageRepository):
                   AND (
                       memory_id IN (
                           SELECT id FROM memory_items
-                          WHERE tenant_id = %s AND user_id = %s{space_filter}
+                          WHERE tenant_id = %s AND user_id = %s{items_filter}
                       )
                       OR source_id IN (
                           SELECT id FROM memory_sources
-                          WHERE tenant_id = %s AND subject_id = %s{space_filter}
+                          WHERE tenant_id = %s AND subject_id = %s{sources_filter}
                       )
                   )
                 """,
@@ -1345,7 +1365,7 @@ class PostgresRepository(StorageRepository):
                 WHERE tenant_id = %s
                   AND memory_id IN (
                       SELECT id FROM memory_items
-                      WHERE tenant_id = %s AND user_id = %s{space_filter}
+                      WHERE tenant_id = %s AND user_id = %s{items_filter}
                   )
                 """,
                 [ctx.tenant_id, *subject_params],
@@ -1355,7 +1375,7 @@ class PostgresRepository(StorageRepository):
             await cur.execute(
                 f"""
                 DELETE FROM memory_items
-                WHERE tenant_id = %s AND user_id = %s{space_filter}
+                WHERE tenant_id = %s AND user_id = %s{items_filter}
                 """,
                 subject_params,
             )
@@ -1364,7 +1384,7 @@ class PostgresRepository(StorageRepository):
             await cur.execute(
                 f"""
                 DELETE FROM memory_sources
-                WHERE tenant_id = %s AND subject_id = %s{space_filter}
+                WHERE tenant_id = %s AND subject_id = %s{sources_filter}
                 """,
                 subject_params,
             )
@@ -1373,7 +1393,7 @@ class PostgresRepository(StorageRepository):
             await cur.execute(
                 f"""
                 DELETE FROM user_profiles
-                WHERE tenant_id = %s AND subject_id = %s{space_filter}
+                WHERE tenant_id = %s AND subject_id = %s{profiles_filter}
                 """,
                 subject_params,
             )

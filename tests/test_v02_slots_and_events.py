@@ -223,3 +223,383 @@ async def test_sqlite_init_schema_runs_all_migrations_and_slot_revisions_zero_re
         assert remaining_revs == 0
     finally:
         await repo2.close()
+
+
+def test_slot_service_has_zero_storage_or_sql_imports() -> None:
+    import ast
+
+    src_path = _REPO_ROOT / "src" / "memohub" / "core" / "slot_service.py"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    forbidden_prefixes = ("memohub.storage", "sqlite3", "psycopg")
+    imported: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.append(node.module)
+    for mod in imported:
+        assert not mod.startswith(forbidden_prefixes), f"Forbidden storage/driver import: {mod}"
+
+
+def test_validate_slot_key_accepts_and_rejects() -> None:
+    from memohub.core.slot_service import validate_slot_key
+    from memohub.exceptions import InvalidInputError
+
+    for valid_key in (
+        "account.tier",
+        "order.ORD-42.status",
+        "ci.memohub_repo.last_status",
+        "a",
+        "a" * 128,
+    ):
+        assert validate_slot_key(valid_key) == valid_key
+
+    for invalid_key in (
+        "",
+        "   ",
+        "../secret",
+        "a/b",
+        "a\\b",
+        "a..b",
+        "con",
+        "CON.txt",
+        "lpt1",
+        "a\x00b",
+        "a" * 129,
+        ".hidden",
+        "_internal",
+        "-flag",
+        "account.",
+        "a\n",
+        "a b",
+    ):
+        with pytest.raises(InvalidInputError):
+            validate_slot_key(invalid_key)
+
+
+def test_infer_and_validate_slot_value_strict_types_and_schema() -> None:
+    from memohub.core.slot_service import infer_slot_value_type, validate_slot_value
+    from memohub.exceptions import InvalidInputError
+
+    assert infer_slot_value_type(True) == SlotValueType.BOOLEAN
+    assert infer_slot_value_type(False) == SlotValueType.BOOLEAN
+    assert infer_slot_value_type(1) == SlotValueType.INTEGER
+    assert infer_slot_value_type(1.5) == SlotValueType.NUMBER
+    assert infer_slot_value_type("x") == SlotValueType.STRING
+    assert infer_slot_value_type({}) == SlotValueType.OBJECT
+    assert infer_slot_value_type([]) == SlotValueType.ARRAY
+
+    for invalid_raw in (None, float("nan"), float("inf"), float("-inf"), {1, 2}):
+        with pytest.raises(InvalidInputError):
+            infer_slot_value_type(invalid_raw)
+
+    # bool is strictly excluded from INTEGER and NUMBER
+    with pytest.raises(InvalidInputError):
+        validate_slot_value(True, SlotValueType.INTEGER)
+    with pytest.raises(InvalidInputError):
+        validate_slot_value(False, SlotValueType.NUMBER)
+
+    # NUMBER accepts both int and finite float, rejects nan/inf
+    validate_slot_value(42, SlotValueType.NUMBER)
+    validate_slot_value(3.14, SlotValueType.NUMBER)
+    with pytest.raises(InvalidInputError):
+        validate_slot_value(float("nan"), SlotValueType.NUMBER)
+    with pytest.raises(InvalidInputError):
+        validate_slot_value(float("inf"), SlotValueType.NUMBER)
+
+    # schema_spec value_type mismatch rejected
+    with pytest.raises(InvalidInputError):
+        validate_slot_value(
+            "enterprise",
+            SlotValueType.STRING,
+            SlotSchemaSpec(value_type=SlotValueType.INTEGER),
+        )
+
+    # allowed_values membership is type-strict (True must NOT match [1], nor 1 match [True])
+    enum_schema = SlotSchemaSpec(value_type=SlotValueType.STRING, allowed_values=["free", "pro"])
+    validate_slot_value("pro", SlotValueType.STRING, enum_schema)
+    with pytest.raises(InvalidInputError):
+        validate_slot_value("enterprise", SlotValueType.STRING, enum_schema)
+
+    with pytest.raises(InvalidInputError):
+        validate_slot_value(
+            True,
+            SlotValueType.BOOLEAN,
+            SlotSchemaSpec(value_type=SlotValueType.BOOLEAN, allowed_values=[1]),
+        )
+    with pytest.raises(InvalidInputError):
+        validate_slot_value(
+            1,
+            SlotValueType.INTEGER,
+            SlotSchemaSpec(value_type=SlotValueType.INTEGER, allowed_values=[True]),
+        )
+    with pytest.raises(InvalidInputError):
+        validate_slot_value(
+            {"flag": True},
+            SlotValueType.OBJECT,
+            SlotSchemaSpec(value_type=SlotValueType.OBJECT, allowed_values=[{"flag": 1}]),
+        )
+
+    # OBJECT required_keys enforcement and finite JSON checking
+    obj_schema = SlotSchemaSpec(
+        value_type=SlotValueType.OBJECT,
+        required_keys=["plan", "seats"],
+    )
+    validate_slot_value(
+        {"plan": "pro", "seats": 5, "extra": True},
+        SlotValueType.OBJECT,
+        obj_schema,
+    )
+    with pytest.raises(InvalidInputError):
+        validate_slot_value({"plan": "pro"}, SlotValueType.OBJECT, obj_schema)
+    with pytest.raises(InvalidInputError):
+        validate_slot_value({"plan": float("nan"), "seats": 1}, SlotValueType.OBJECT, obj_schema)
+    with pytest.raises(InvalidInputError):
+        validate_slot_value(
+            {"plan": "pro", "seats": 1, "nested": {1: "bad"}},
+            SlotValueType.OBJECT,
+            obj_schema,
+        )
+
+
+def test_hmac_verify_webhook_signature() -> None:
+    import hashlib
+    import hmac
+
+    from memohub.core.slot_service import verify_webhook_signature
+
+    body = b'{"order_id":"ORD-42","status":"paid"}'
+    secret = "super-secret-signing-key"
+    digest = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+    verify_webhook_signature(body, f"sha256={digest}", secret)
+    verify_webhook_signature(body, f"SHA256={digest.upper()}", secret)
+
+    # Empty / whitespace secret is a no-op
+    verify_webhook_signature(body, None, "")
+    verify_webhook_signature(body, "invalid-header", "   ")
+
+    for bad_sig in (None, "", "sha1=" + digest, "sha256=deadbeef", digest):
+        with pytest.raises(SignatureVerificationError):
+            verify_webhook_signature(body, bad_sig, secret)
+
+    with pytest.raises(SignatureVerificationError):
+        verify_webhook_signature(
+            b'{"order_id":"ORD-42","status":"tampered"}',
+            f"sha256={digest}",
+            secret,
+        )
+
+
+def test_business_event_adapters_order_ticket_github_ci_and_generic() -> None:
+    from pydantic import ValidationError
+
+    from memohub.core.slot_service import NormalizedEventResult, adapt_business_event
+    from memohub.exceptions import InvalidInputError
+
+    # NormalizedEventResult enforces matching lengths
+    with pytest.raises(ValidationError):
+        NormalizedEventResult(
+            subject_id="alice",
+            summary_text="bad",
+            slot_updates=[SlotUpsertRequest(value="paid")],
+            slot_keys=["order.1.status", "account.tier"],
+            uri_subpath="events/orders",
+        )
+
+    # 1. ORDER adapter: subject fallback order & optional tier/amount/currency
+    order_req = BusinessEventRequest(
+        adapter=BusinessEventKind.ORDER,
+        external_event_id="evt-ord-1",
+        visibility=Visibility.TEAM,
+        payload={
+            "order_id": "ORD-42",
+            "status": "paid",
+            "customer_id": "cust_42",
+            "tier": "enterprise",
+            "amount": 199.0,
+            "currency": "USD",
+        },
+    )
+    order_res = adapt_business_event(order_req, default_subject_id="fallback_user")
+    assert order_res.subject_id == "cust_42"
+    assert order_res.uri_subpath == "events/orders"
+    assert order_res.slot_keys == ["order.ORD-42.status", "account.tier"]
+    assert len(order_res.slot_updates) == 2
+    assert order_res.slot_updates[0].value == "paid"
+    assert order_res.slot_updates[0].value_type == SlotValueType.STRING
+    assert order_res.slot_updates[0].visibility == Visibility.TEAM
+    assert order_res.slot_updates[1].value == "enterprise"
+    assert "ORD-42" in order_res.summary_text
+    assert "paid" in order_res.summary_text
+    assert "199.0" in order_res.summary_text
+    assert "USD" in order_res.summary_text
+
+    # ORDER req.subject_id overrides customer_id; omits account.tier if tier absent
+    order_override = BusinessEventRequest(
+        adapter=BusinessEventKind.ORDER,
+        external_event_id="evt-ord-2",
+        subject_id="explicit_subj",
+        payload={"order_id": "ORD-99", "status": "refunded", "customer_id": "cust_42"},
+    )
+    order_override_res = adapt_business_event(order_override, default_subject_id="fallback_user")
+    assert order_override_res.subject_id == "explicit_subj"
+    assert order_override_res.slot_keys == ["order.ORD-99.status"]
+
+    # ORDER falls back to default_subject_id if neither req.subject_id nor customer_id set
+    order_default = BusinessEventRequest(
+        adapter=BusinessEventKind.ORDER,
+        external_event_id="evt-ord-3",
+        payload={"order_id": "ORD-100", "status": "created"},
+    )
+    assert (
+        adapt_business_event(order_default, default_subject_id="default_subj").subject_id
+        == "default_subj"
+    )
+
+    for bad_order_payload in (
+        {"status": "paid"},
+        {"order_id": "ORD-42"},
+        {"order_id": "../bad", "status": "paid"},
+    ):
+        with pytest.raises(InvalidInputError):
+            adapt_business_event(
+                BusinessEventRequest(
+                    adapter=BusinessEventKind.ORDER,
+                    external_event_id="evt-ord-bad",
+                    payload=bad_order_payload,
+                ),
+                default_subject_id="alice",
+            )
+
+    # 2. TICKET adapter
+    ticket_req = BusinessEventRequest(
+        adapter=BusinessEventKind.TICKET,
+        external_event_id="evt-tkt-1",
+        payload={
+            "ticket_id": "TKT-7",
+            "status": "escalated",
+            "priority": "p0",
+            "requester_id": "alice",
+            "assignee": "oncall_bob",
+            "title": "Checkout outage",
+        },
+    )
+    ticket_res = adapt_business_event(ticket_req, default_subject_id="default_subj")
+    assert ticket_res.subject_id == "alice"
+    assert ticket_res.uri_subpath == "events/tickets"
+    assert ticket_res.slot_keys == ["ticket.TKT-7.status", "ticket.TKT-7.priority"]
+    assert [u.value for u in ticket_res.slot_updates] == ["escalated", "p0"]
+    assert "TKT-7" in ticket_res.summary_text
+    assert "escalated" in ticket_res.summary_text
+    assert "Checkout outage" in ticket_res.summary_text
+
+    # 3. GITHUB_CI adapter
+    ci_req = BusinessEventRequest(
+        adapter=BusinessEventKind.GITHUB_CI,
+        external_event_id="evt-ci-1",
+        payload={
+            "repository": "MemoHub-Org/memohub-repo",
+            "conclusion": "success",
+            "branch": "main",
+            "commit_sha": "abc123def",
+            "workflow": "CI",
+            "run_id": 9001,
+        },
+    )
+    ci_res = adapt_business_event(ci_req, default_subject_id="ci_bot")
+    assert ci_res.subject_id == "ci_bot"
+    assert ci_res.uri_subpath == "events/ci"
+    assert ci_res.slot_keys == [
+        "ci.memohub-org_memohub-repo.last_status",
+        "ci.memohub-org_memohub-repo.last_sha",
+    ]
+    assert [u.value for u in ci_res.slot_updates] == ["success", "abc123def"]
+    assert "CI" in ci_res.summary_text
+    assert "success" in ci_res.summary_text
+
+    # GITHUB_CI fallback fields: repo + status + ref without commit_sha
+    ci_min_req = BusinessEventRequest(
+        adapter=BusinessEventKind.GITHUB_CI,
+        external_event_id="evt-ci-2",
+        payload={"repo": "acme/core", "status": "in_progress", "ref": "refs/heads/feat"},
+    )
+    ci_min_res = adapt_business_event(ci_min_req, default_subject_id="ci_bot")
+    assert ci_min_res.slot_keys == ["ci.acme_core.last_status"]
+    assert ci_min_res.slot_updates[0].value == "in_progress"
+
+    ci_dict_req = BusinessEventRequest(
+        adapter=BusinessEventKind.GITHUB_CI,
+        external_event_id="evt-ci-3",
+        payload={"repository": {"full_name": "Org/My-Repo"}, "conclusion": "failure"},
+    )
+    ci_dict_res = adapt_business_event(ci_dict_req, default_subject_id="ci_bot")
+    assert ci_dict_res.slot_keys == ["ci.org_my-repo.last_status"]
+
+    with pytest.raises(InvalidInputError):
+        adapt_business_event(
+            BusinessEventRequest(
+                adapter=BusinessEventKind.GITHUB_CI,
+                external_event_id="evt-ci-bad",
+                payload={"repository": "../secret", "conclusion": "failure"},
+            ),
+            default_subject_id="ci_bot",
+        )
+
+    # 4. GENERIC adapter
+    gen_req = BusinessEventRequest(
+        adapter=BusinessEventKind.GENERIC,
+        external_event_id="evt-gen-1",
+        payload={
+            "slot_updates": {"feature.beta": True, "quota.limit": 500},
+            "summary": "Enabled beta flag",
+            "uri_subpath": "events/custom",
+        },
+    )
+    gen_res = adapt_business_event(gen_req, default_subject_id="alice")
+    assert gen_res.subject_id == "alice"
+    assert gen_res.uri_subpath == "events/custom"
+    assert gen_res.summary_text == "Enabled beta flag"
+    assert gen_res.slot_keys == ["feature.beta", "quota.limit"]
+    assert gen_res.slot_updates[0].value_type == SlotValueType.BOOLEAN
+    assert gen_res.slot_updates[1].value_type == SlotValueType.INTEGER
+
+    gen_default_res = adapt_business_event(
+        BusinessEventRequest(
+            adapter=BusinessEventKind.GENERIC,
+            external_event_id="evt-gen-default",
+            payload={"slot_updates": {"account.tier": "pro"}},
+        ),
+        default_subject_id="alice",
+    )
+    assert gen_default_res.uri_subpath == "events/generic"
+    assert "account.tier" in gen_default_res.summary_text
+
+    for bad_gen in (
+        {"slot_updates": {}},
+        {"slot_updates": ["not-a-dict"]},
+        {"slot_updates": {"../bad": "x"}},
+        {"slot_updates": {"feature.beta": True}, "uri_subpath": "../escape"},
+    ):
+        with pytest.raises(InvalidInputError):
+            adapt_business_event(
+                BusinessEventRequest(
+                    adapter=BusinessEventKind.GENERIC,
+                    external_event_id="evt-gen-bad",
+                    payload=bad_gen,
+                ),
+                default_subject_id="alice",
+            )
+
+    # Invalid subject_id rejection across adapters
+    for bad_subj in ("alice/bob", "alice\\bob", "alice..bob", "alice\x00bob", "   "):
+        with pytest.raises(InvalidInputError):
+            adapt_business_event(
+                BusinessEventRequest(
+                    adapter=BusinessEventKind.ORDER,
+                    external_event_id="evt-bad-subj",
+                    subject_id=bad_subj,
+                    payload={"order_id": "ORD-1", "status": "paid"},
+                ),
+                default_subject_id="alice",
+            )

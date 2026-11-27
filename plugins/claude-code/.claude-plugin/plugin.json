@@ -1,5 +1,6 @@
 {
   "name": "memohub-claude-code",
   "version": "0.1.0",
-  "description": "Zero-tool-call native Hook plugin connecting Claude Code to MemoHub Core (SessionStart profile injection, UserPromptSubmit auto-recall, Stop auto-capture)."
+  "description": "Zero-tool-call native Hook plugin connecting Claude Code to MemoHub Core (SessionStart profile injection, UserPromptSubmit auto-recall, Stop auto-capture).",
+  "hooks": "hooks/hooks.json"
 }

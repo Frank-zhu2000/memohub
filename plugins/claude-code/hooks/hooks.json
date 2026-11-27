@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"${CLAUDE_PLUGIN_ROOT}/scripts/memohub_hook.py\" session-start",
+            "command": "python -X utf8 \"${CLAUDE_PLUGIN_ROOT}/scripts/memohub_hook.py\" session-start",
             "timeout": 3
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"${CLAUDE_PLUGIN_ROOT}/scripts/memohub_hook.py\" prompt-submit",
+            "command": "python -X utf8 \"${CLAUDE_PLUGIN_ROOT}/scripts/memohub_hook.py\" prompt-submit",
             "timeout": 3
           }
         ]
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"${CLAUDE_PLUGIN_ROOT}/scripts/memohub_hook.py\" session-stop",
+            "command": "python -X utf8 \"${CLAUDE_PLUGIN_ROOT}/scripts/memohub_hook.py\" session-stop",
             "timeout": 5
           }
         ]

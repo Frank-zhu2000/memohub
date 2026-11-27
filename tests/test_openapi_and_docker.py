@@ -176,13 +176,24 @@ def test_openapi_schema_completeness_and_checked_in_snapshot_sync() -> None:
             elif path == "/health":
                 assert not operation.get("security")
 
+    assert "503" not in paths["/v1/spaces/{space_id}/retain"]["post"]["responses"]
+    assert "503" not in paths["/compat/mem0/v1/memories"]["post"]["responses"]
+    assert "503" not in paths["/compat/mem0/v3/memories/add"]["post"]["responses"]
+    assert "503" in paths["/v1/spaces/{space_id}/recall"]["post"]["responses"]
+    assert "503" in paths["/compat/mem0/v1/memories/search"]["post"]["responses"]
+    assert "503" in paths["/compat/mem0/v3/memories/search"]["post"]["responses"]
+
     assert OPENAPI_SNAPSHOT_PATH.is_file(), f"Missing {OPENAPI_SNAPSHOT_PATH}"
     snapshot_text = OPENAPI_SNAPSHOT_PATH.read_text(encoding="utf-8")
     assert snapshot_text == f"{export_openapi_schema()}\n"
 
-    with TestClient(app) as client:
-        assert client.get("/openapi.json").json() == schema
-        assert client.get("/docs").status_code == 200
+    app.dependency_overrides[get_engine] = lambda: object()
+    try:
+        with TestClient(app) as client:
+            assert client.get("/openapi.json").json() == schema
+            assert client.get("/docs").status_code == 200
+    finally:
+        app.dependency_overrides.clear()
 
 
 def test_docker_compose_uses_named_volume_only_and_team_stack() -> None:

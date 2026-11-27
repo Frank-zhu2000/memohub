@@ -424,7 +424,6 @@ def build_mem0_router(get_engine_dep, get_ctx_dep) -> APIRouter:
             401: _COMPAT_ERR_401,
             403: _COMPAT_ERR_403,
             422: _COMPAT_ERR_422_GUARD,
-            503: _COMPAT_ERR_503,
         },
     )
     @router.post("/v1/memories/", response_model=Mem0AddResponse, include_in_schema=False)
@@ -440,7 +439,6 @@ def build_mem0_router(get_engine_dep, get_ctx_dep) -> APIRouter:
             401: _COMPAT_ERR_401,
             403: _COMPAT_ERR_403,
             422: _COMPAT_ERR_422_GUARD,
-            503: _COMPAT_ERR_503,
         },
     )
     @router.post("/v3/memories/add/", response_model=Mem0AddResponse, include_in_schema=False)

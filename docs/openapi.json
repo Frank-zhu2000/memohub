@@ -2347,16 +2347,6 @@
               }
             },
             "description": "Rejected by WriteGuard (prompt injection) or invalid input."
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Mem0ErrorResponse"
-                }
-              }
-            },
-            "description": "Missing required cloud LLM or Embedding API configuration."
           }
         },
         "security": [
@@ -3080,16 +3070,6 @@
               }
             },
             "description": "Rejected by WriteGuard (prompt injection) or invalid input."
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Mem0ErrorResponse"
-                }
-              }
-            },
-            "description": "Missing required cloud LLM or Embedding API configuration."
           }
         },
         "security": [
@@ -4342,16 +4322,6 @@
               }
             },
             "description": "Blocked by WriteGuard (prompt injection) or invalid input."
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Missing required cloud LLM or Embedding API configuration."
           }
         },
         "security": [

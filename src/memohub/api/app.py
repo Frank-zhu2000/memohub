@@ -300,7 +300,6 @@ ContextDep = Annotated[RequestContext, Depends(get_request_context)]
         401: _ERR_401,
         403: _ERR_403,
         422: _ERR_422_GUARD,
-        503: _ERR_503,
     },
 )
 async def retain(

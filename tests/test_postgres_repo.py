@@ -826,14 +826,23 @@ async def test_postgres_get_memory_pushes_tenant_rls_and_acl_sql() -> None:
 
 
 @pytest.mark.postgres
-async def test_postgres_live_contract_suite() -> None:
+def test_postgres_live_contract_suite() -> None:
     dsn = os.getenv("MEMOHUB_TEST_POSTGRES_DSN", "").strip()
     if not dsn:
         pytest.skip("MEMOHUB_TEST_POSTGRES_DSN not set")
 
-    repo = PostgresRepository(dsn, embedding_dim=16)
-    await repo.init_schema()
-    try:
-        await run_storage_contract_suite(repo, dim=16)
-    finally:
-        await repo.close()
+    async def _run() -> None:
+        repo = PostgresRepository(dsn, embedding_dim=16)
+        await repo.init_schema()
+        try:
+            await run_storage_contract_suite(repo, dim=16)
+        finally:
+            await repo.close()
+
+    import asyncio
+    import sys
+
+    if sys.platform == "win32":
+        asyncio.run(_run(), loop_factory=asyncio.SelectorEventLoop)
+    else:
+        asyncio.run(_run())

@@ -34,7 +34,7 @@ jobs:
         run: uv run ruff check src tests plugins/claude-code/scripts
 
       - name: Pytest full suite (-W error)
-        run: uv run pytest -v -W error -W "ignore:invalid escape sequence:SyntaxWarning:jieba"
+        run: uv run pytest -v -W error
 
       - name: 40-case Q1-Q5 benchmark eval gate
         run: uv run memohub eval --json
@@ -87,7 +87,7 @@ jobs:
       - name: Run PostgreSQL + pgvector + FORCE RLS live contract suite
         env:
           MEMOHUB_TEST_POSTGRES_DSN: postgresql://memohub_app:memohub_app_pw@127.0.0.1:5432/memohub
-        run: uv run pytest tests/test_postgres_repo.py -v -W error -W "ignore:invalid escape sequence:SyntaxWarning:jieba" -m postgres
+        run: uv run pytest tests/test_postgres_repo.py -v -W error -m postgres
 
   docker-team-image:
     name: Team Docker Image Build & Isolated Boot Check

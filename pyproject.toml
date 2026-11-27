@@ -44,10 +44,6 @@ packages = ["src/memohub"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-filterwarnings = [
-    "error",
-    "ignore:invalid escape sequence:SyntaxWarning:jieba",
-]
 markers = [
     "live: requires real cloud LLM and Embedding API keys in .env",
     "postgres: requires a running PostgreSQL instance with pgvector (MEMOHUB_TEST_POSTGRES_DSN)",

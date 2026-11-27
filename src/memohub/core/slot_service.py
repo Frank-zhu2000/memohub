@@ -24,6 +24,7 @@ from memohub.models import (
 _SLOT_KEY_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\Z")
 _REPO_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 _URI_SEGMENT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\Z")
+_SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}", re.ASCII)
 
 _WINDOWS_RESERVED_NAMES = frozenset(
     {
@@ -60,20 +61,33 @@ def validate_slot_key(slot_key: str) -> str:
 
 
 def _validate_json_container(value: dict[Any, Any] | list[Any], kind: str) -> None:
-    """Verify container is strictly JSON-serializable (no NaN/Inf, string keys for objects)."""
-    stack: list[Any] = [value]
+    """Verify container is acyclic, finite JSON-serializable data with string dict keys."""
+    active: set[int] = set()
+    visited: set[int] = set()
+    stack: list[tuple[bool, Any]] = [(True, value)]
     while stack:
-        current = stack.pop()
+        entering, current = stack.pop()
+        node_id = id(current)
+        if not entering:
+            active.discard(node_id)
+            visited.add(node_id)
+            continue
+        if node_id in active:
+            raise InvalidInputError(f"Circular reference in slot {kind} value")
+        if node_id in visited:
+            continue
+        active.add(node_id)
+        stack.append((False, current))
         if isinstance(current, dict):
             for k, v in current.items():
                 if not isinstance(k, str):
                     raise InvalidInputError(f"Slot {kind} keys must all be strings")
-                if isinstance(v, (dict, list)):
-                    stack.append(v)
-        elif isinstance(current, list):
+                if isinstance(v, (dict, list, tuple)):
+                    stack.append((True, v))
+        elif isinstance(current, (list, tuple)):
             for item in current:
-                if isinstance(item, (dict, list)):
-                    stack.append(item)
+                if isinstance(item, (dict, list, tuple)):
+                    stack.append((True, item))
     try:
         json.dumps(value, allow_nan=False)
     except (TypeError, ValueError) as exc:
@@ -190,9 +204,13 @@ def verify_webhook_signature(raw_body: bytes, signature_header: str | None, secr
         raise SignatureVerificationError("Missing webhook HMAC signature header")
 
     scheme, sep, provided_digest = signature_header.strip().partition("=")
-    if sep != "=" or scheme.lower() != "sha256" or not provided_digest:
+    if (
+        sep != "="
+        or scheme.lower() != "sha256"
+        or not _SHA256_HEX_RE.fullmatch(provided_digest)
+    ):
         raise SignatureVerificationError(
-            "Invalid webhook signature header format; expected sha256=<hex>"
+            "Invalid webhook signature format; expected sha256=<64 hex chars>"
         )
 
     expected_hex = hmac.new(secret.encode("utf-8"), bytes(raw_body), hashlib.sha256).hexdigest()
@@ -338,7 +356,12 @@ def _validate_uri_subpath(raw_subpath: Any, *, default: str = "events/generic") 
         )
     segments = raw_subpath.split("/")
     for seg in segments:
-        if seg in {".", "..", ""} or not _URI_SEGMENT_RE.fullmatch(seg):
+        if (
+            seg in {".", "..", ""}
+            or ".." in seg
+            or seg.endswith(".")
+            or not _URI_SEGMENT_RE.fullmatch(seg)
+        ):
             raise InvalidInputError(f"Invalid segment {seg!r} in uri_subpath {raw_subpath!r}")
         if seg.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
             raise InvalidInputError(f"Reserved segment {seg!r} in uri_subpath {raw_subpath!r}")
@@ -379,10 +402,17 @@ def _adapt_order_event(
             subject_id=subject_id,
         )
 
-    amount_str = f"{amount} {currency}".strip() if amount is not None and currency else amount
+    amount_text = str(amount).strip() if amount is not None else ""
+    amount_str = (
+        f"{amount_text} {currency}".strip() if amount_text and currency else (amount_text or None)
+    )
+    raw_customer = payload.get("customer_id")
+    customer_summary = (
+        raw_customer.strip() if isinstance(raw_customer, str) and raw_customer.strip() else None
+    )
     summary_text = _format_summary(
         f"Order {order_id} status={status}",
-        [("customer", payload.get("customer_id")), ("tier", tier), ("amount", amount_str)],
+        [("customer", customer_summary), ("tier", tier), ("amount", amount_str)],
     )
     return NormalizedEventResult(
         subject_id=subject_id,

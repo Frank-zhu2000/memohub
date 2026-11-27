@@ -361,6 +361,27 @@ def test_infer_and_validate_slot_value_strict_types_and_schema() -> None:
             obj_schema,
         )
 
+    # Cycle detection & nested tuple traversal & non-cyclic DAG acceptance
+    cyclic_dict: dict[str, object] = {}
+    cyclic_dict["self"] = cyclic_dict
+    with pytest.raises(InvalidInputError):
+        infer_slot_value_type(cyclic_dict)
+    with pytest.raises(InvalidInputError):
+        validate_slot_value(cyclic_dict, SlotValueType.OBJECT)
+
+    cyclic_list: list[object] = []
+    cyclic_list.append(cyclic_list)
+    with pytest.raises(InvalidInputError):
+        infer_slot_value_type(cyclic_list)
+
+    with pytest.raises(InvalidInputError):
+        infer_slot_value_type({"a": ({1: "bad"},)})
+    with pytest.raises(InvalidInputError):
+        validate_slot_value({"a": ({1: "bad"},)}, SlotValueType.OBJECT)
+
+    shared_obj = {"k": "v"}
+    validate_slot_value({"first": shared_obj, "second": shared_obj}, SlotValueType.OBJECT)
+
 
 def test_hmac_verify_webhook_signature() -> None:
     import hashlib
@@ -379,7 +400,17 @@ def test_hmac_verify_webhook_signature() -> None:
     verify_webhook_signature(body, None, "")
     verify_webhook_signature(body, "invalid-header", "   ")
 
-    for bad_sig in (None, "", "sha1=" + digest, "sha256=deadbeef", digest):
+    for bad_sig in (
+        None,
+        "",
+        "sha1=" + digest,
+        "sha256=deadbeef",
+        digest,
+        "sha256=" + ("é" * 64),
+        "sha256=" + ("z" * 64),
+        "sha256=" + ("a" * 63),
+        "sha256=" + ("a" * 65),
+    ):
         with pytest.raises(SignatureVerificationError):
             verify_webhook_signature(body, bad_sig, secret)
 
@@ -461,6 +492,9 @@ def test_business_event_adapters_order_ticket_github_ci_and_generic() -> None:
         {"status": "paid"},
         {"order_id": "ORD-42"},
         {"order_id": "../bad", "status": "paid"},
+        {"order_id": 123, "status": "paid"},
+        {"order_id": {}, "status": "paid"},
+        {"order_id": "ORD-42", "status": True},
     ):
         with pytest.raises(InvalidInputError):
             adapt_business_event(
@@ -471,6 +505,24 @@ def test_business_event_adapters_order_ticket_github_ci_and_generic() -> None:
                 ),
                 default_subject_id="alice",
             )
+
+    order_empty_amount = adapt_business_event(
+        BusinessEventRequest(
+            adapter=BusinessEventKind.ORDER,
+            external_event_id="evt-ord-empty-amt",
+            subject_id="alice",
+            payload={
+                "order_id": "ORD-101",
+                "status": "pending",
+                "amount": "",
+                "currency": "USD",
+                "customer_id": 12345,
+            },
+        ),
+        default_subject_id="fallback",
+    )
+    assert "amount=" not in order_empty_amount.summary_text
+    assert "customer=" not in order_empty_amount.summary_text
 
     # 2. TICKET adapter
     ticket_req = BusinessEventRequest(
@@ -493,6 +545,21 @@ def test_business_event_adapters_order_ticket_github_ci_and_generic() -> None:
     assert "TKT-7" in ticket_res.summary_text
     assert "escalated" in ticket_res.summary_text
     assert "Checkout outage" in ticket_res.summary_text
+
+    for bad_ticket_payload in (
+        {"status": "open"},
+        {"ticket_id": "TKT-7"},
+        {"ticket_id": "../bad", "status": "open"},
+    ):
+        with pytest.raises(InvalidInputError):
+            adapt_business_event(
+                BusinessEventRequest(
+                    adapter=BusinessEventKind.TICKET,
+                    external_event_id="evt-tkt-bad",
+                    payload=bad_ticket_payload,
+                ),
+                default_subject_id="alice",
+            )
 
     # 3. GITHUB_CI adapter
     ci_req = BusinessEventRequest(
@@ -580,6 +647,10 @@ def test_business_event_adapters_order_ticket_github_ci_and_generic() -> None:
         {"slot_updates": ["not-a-dict"]},
         {"slot_updates": {"../bad": "x"}},
         {"slot_updates": {"feature.beta": True}, "uri_subpath": "../escape"},
+        {"slot_updates": {"feature.beta": True}, "uri_subpath": "events/a..b"},
+        {"slot_updates": {"feature.beta": True}, "uri_subpath": "events/foo."},
+        {"slot_updates": {"metric.x": float("nan")}},
+        {"slot_updates": {123: "val"}},
     ):
         with pytest.raises(InvalidInputError):
             adapt_business_event(

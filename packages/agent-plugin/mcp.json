@@ -2,10 +2,25 @@
   "mcpServers": {
     "memohub": {
       "command": "uv",
-      "args": ["run", "--directory", "../../", "python", "-m", "memohub.mcp_server.server"],
+      "args": [
+        "run",
+        "--directory",
+        "../..",
+        "python",
+        "-X",
+        "utf8",
+        "-m",
+        "memohub.mcp_server.server",
+        "--transport",
+        "stdio"
+      ],
       "env": {
+        "PYTHONUTF8": "1",
         "MEMOHUB_URL": "http://127.0.0.1:8765",
-        "MEMOHUB_SPACE_ID": "personal:owner"
+        "MEMOHUB_TENANT_ID": "local",
+        "MEMOHUB_SPACE_ID": "personal:owner",
+        "MEMOHUB_USER_ID": "owner",
+        "MEMOHUB_AGENT_ID": "mcp-client"
       }
     }
   }

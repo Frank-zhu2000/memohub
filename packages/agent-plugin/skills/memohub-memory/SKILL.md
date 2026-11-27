@@ -5,18 +5,94 @@ description: Use MemoHub MCP tools for persistent personal and team memory: fast
 
 # MemoHub Memory Skill（便携通用壳）
 
-> 本 Skill 与 `memohub` MCP Server 配合使用，面向**无原生 Hook**的 Harness（或作为有 Hook 的主力 Harness 的主动深挖补充）。
+> 本 Skill 与 `memohub` MCP Server 配合使用，面向 **Cursor / Antigravity / Codex / OpenCode** 等无原生 Hook 的 Harness，也可作为已挂载原生 Hook（如 Claude Code `SessionStart` / `UserPromptSubmit` / `Stop`）的主力 Harness 的**按需深挖与显式控制补充**。
 
-## 何时主动调用
+---
 
-1. **任务开始前（若当前 Harness 无 SessionStart Hook）**：
-   - 先调用 `memory_profile()` 获取用户静态偏好 + 近期动态上下文；
-   - 遇到历史项目、架构决策、线上排障时，先调 `memory_recall(query=..., budget_tokens=2048)`。
-2. **渐进式目录浏览（省 Token）**：
-   - 先用 `memory_browse(uri="mem://...", tier="L0")` 看目录速览；
-   - 命中相关目录再调 `tier="L1"` 读概览，仅在需要精确依据时调 `tier="L2"` 下钻全文与来源。
-3. **显式沉淀与纠偏**：
-   - 当用户明确说出「记住这个规范」「以后统一用 X」「踩坑总结」时，调用 `memory_retain(content=..., visibility="private"|"team")`；
-   - 当旧事实被推翻且系统未自动失效时，先查出旧 `memory_id`，再调用 `memory_forget(memory_id=..., reason=...)` 打失效标（保留历史可回溯）。
-4. **安全红线**：
-   - 严禁将明文密钥、密码、客户手机号/银行卡写入 `team` 空间（尽管服务端有写入守卫拦截，仍应在调用前自觉过滤）。
+## 1. 调用时机与原生 Hook 互补策略
+
+- **无原生 Hook 的 Harness（Cursor / Antigravity / Codex / OpenCode）**：
+  - 任务开始前：先调 `memory_profile()` 拉取静态偏好与近期动态；遇到历史项目、架构决策、线上排障时调 `memory_recall(query=..., budget_tokens=2048)`。
+  - 任务结束或得出明确结论时：对长期有效的规范、决策或踩坑，显式调用 `memory_retain(...)`。
+- **已启用原生 Hook 的 Harness（Claude Code）**：
+  - `SessionStart` 与 `UserPromptSubmit` Hook 已自动注入用户画像与相关背景，**避免在每轮重复自动调 `memory_profile` / `memory_recall`**；
+  - 仅在需要**跨时间回放（`as_of`）**、**按目录渐进下钻（`memory_browse`）**、**强制指定空间沉淀（`memory_retain`）**或**纠偏/擦除（`memory_forget`）**时主动调用本 Skill 工具。
+
+---
+
+## 2. MCP 工具全量契约（与 `memohub.mcp_server.server` 严格对齐）
+
+### 2.1 `memory_profile` — 双层画像快路径（~50ms）
+读取主体（用户或项目）的静态偏好与近期动态上下文，零模型推理开销。
+- `space_id` (`str | None`): 目标记忆空间，默认取环境变量 `MEMOHUB_SPACE_ID`（如 `personal:owner`）。
+- `subject_id` (`str | None`): 目标主体 ID，默认取 `MEMOHUB_USER_ID`。
+
+### 2.2 `memory_recall` — 混合检索与双时间轴召回
+基于向量检索 + 中文 BM25 RRF 融合排序，并结合 `as_of` 与四档 ACL 进行数据库层严格过滤。
+- `query` (`str`, 必填): 检索问题或关键词。
+- `space_id` (`str | None`): 目标空间 ID。
+- `subject_id` (`str | None`): 限定主体 ID。
+- `as_of` (`str | None`): ISO-8601 时间点（如 `"2026-01-15T00:00:00Z"`）；为空时仅返回当前有效事实，指定后返回该历史时刻有效的事实切片。
+- `budget_tokens` (`int`, 默认 `2048`): 返回上下文的 Token 预算上限，超出时自动裁剪或切换紧凑摘要。
+- `top_k` (`int`, 默认 `10`): 返回候选条目上限。
+- `include_profile` (`bool`, 默认 `true`): 是否在召回结果中附带主体画像摘要。
+- `uri_prefix` (`str | None`): 仅检索指定 `mem://` 虚拟路径前缀下的记忆。
+- `fact_types` (`list[str] | None`): 按事实类型过滤（如 `preference`、`world`、`experience`）。
+- `visibilities` (`list[str] | None`): 限定可见性范围列表（如 `["private", "team"]`）。
+- `min_confidence` (`float | None`): 最低置信度阈值（`0.0 ~ 1.0`）。
+
+### 2.3 `memory_retain` — 显式沉淀持久化记忆
+将规范、偏好、决策或故障复盘写入 `L0` 原文区（同步经 WriteGuard 检测并立即返回 `202` `operation_id`，后台队列抽取事实）。
+- `content` (`str`, 必填): 待沉淀的事实、规则或对话摘录。
+- `space_id` (`str | None`): 目标空间 ID。
+- `visibility` (`str`, 默认 `"private"`): 四档 ACL 可见性，可选 `private` / `team` / `restricted` / `agent`。
+- `occurred_at` (`str | None`): 事实真实发生时间（ISO-8601），用于双时间轴事件时间（`valid_from`）锚定。
+- `uri_hint` (`str | None`): 建议归档的 `mem://` 子路径提示（如 `preferences`、`decisions/arch`）。
+- `kind` (`str`, 默认 `"conversation"`): 源记录类型（如 `conversation`、`note`、`decision`）。
+- `subject_id` (`str | None`): 归属主体 ID。
+
+### 2.4 `memory_browse` — `mem://` 虚拟目录渐进读取
+按 `L0 -> L1 -> L2` 三层渐进式浏览记忆树，大幅降低无关上下文的 Token 消耗。
+- `uri` (`str`, 默认 `"mem://"`): 目标虚拟路径（如 `mem://personal/owner/preferences`）。
+- `tier` (`str`, 默认 `"L1"`): 读取层级，可选 `"L0"`（极简目录/标题摘要）、`"L1"`（结构化概览）、`"L2"`（原文全文与溯源细节）。
+- `space_id` (`str | None`): 目标空间 ID。
+- `as_of` (`str | None`): 按指定历史时间点查看目录或内容快照。
+- `list_children` (`bool`, 默认 `false`): 为 `true` 时列出 `uri` 下的子目录/节点索引（配合 `L0` 浏览），为 `false` 时按 `tier` 读取节点内容。
+
+### 2.5 `memory_forget` — 单条失效或主体级联擦除
+**注意：`memory_id` 与 `subject_id` 必须且只能二选一。**
+- `memory_id` (`str | None`): 指定单条事实 ID 进行软失效（保留历史版本以支持 `as_of` 回溯）。
+- `subject_id` (`str | None`): 指定主体 ID 执行 GDPR/合规级联彻底擦除（物理清理 L0 / L1 / 向量 / FTS / 溯源 / 修订 / 画像）。
+- `space_id` (`str | None`): 配合 `subject_id` 限定擦除范围，未传则擦除当前可见范围下该主体的全部记忆。
+- `reason` (`str`, 默认 `"user_requested"`): 失效或擦除原因审计备注。
+- `valid_to` (`str | None`): 仅单条失效时可选指定事件结束时间（ISO-8601）。
+
+---
+
+## 3. 核心工作流最佳实践
+
+### 3.1 `mem://` 渐进式浏览（L0 -> L1 -> L2 省 Token 流程）
+1. **L0 导航**：调用 `memory_browse(uri="mem://", list_children=True)` 或 `tier="L0"` 获取目录树与极简标题，定位相关主题路径。
+2. **L1 概览**：仅对命中的路径调用 `memory_browse(uri="mem://...", tier="L1", list_children=False)`，确认是否包含所需决策依据。
+3. **L2 下钻**：仅在需要完整原文、证据来源或精确参数时调用 `memory_browse(uri="mem://...", tier="L2")`。
+
+### 3.2 四档 ACL 可见性与多 Harness 共享 `space_id`
+- **四档可见性选择**：
+  - `private`：个人工作习惯、私人备忘、敏感个人上下文（仅创建者 `user_id` 本人可见，管理员亦不可越权读取）。
+  - `agent`：仅当前 Agent 标识（`agent_id`）专属的运行态记忆或工作草稿。
+  - `team`：团队共享的架构规范、代码约定、项目踩坑记录（同空间授权成员、`owner` 或 `admin` 可见）。
+  - `restricted`：受控敏感知识，仅具备匹配 `uri_path` 前缀显式 ACL 授权或 `admin` 角色的主体可见。
+- **多 Harness 共享 `space_id` Playbook**：
+  - 个人日常跨工具漫游：在 Cursor、Antigravity、Codex、OpenCode、Claude Code 中统一配置相同的 `MEMOHUB_SPACE_ID="personal:owner"` 与 `MEMOHUB_USER_ID="owner"`，并通过各自 `MEMOHUB_AGENT_ID` 区分来源（如 `cursor` / `codex`）。
+  - 团队协作项目：切换或显式传入 `space_id="team:<project>"`，写入公共规范时使用 `visibility="team"`，个人笔记保持 `visibility="private"`。
+
+### 3.3 双时间轴 `as_of` 回放与纠偏遗忘
+- 查询历史认知时（例如「上个月发版前数据库选型结论是什么」），在 `memory_recall(..., as_of="2026-10-01T00:00:00Z")` 或 `memory_browse(..., as_of=...)` 中传入时间点。
+- 当新决策推翻旧结论而自动抽取尚未失效旧条时，先用 `memory_recall` 查出旧 `memory_id`，再调 `memory_forget(memory_id=..., reason="superseded by new decision", valid_to=...)`；仅当用户要求彻底消除个人数据时，才使用 `memory_forget(subject_id=..., space_id=..., reason="gdpr_erasure")`。
+
+---
+
+## 4. 安全红线（必守）
+
+1. **禁止明文密钥与 PII 写入共享空间**：严禁将明文密钥（API Key、数据库密码、私钥、Token）或个人敏感信息（PII：客户手机号/身份证号/银行卡号）写入 `team` 或 `restricted` 空间。尽管服务端 WriteGuard 会同步脱敏或拦截高置信 Prompt Injection（返回 `422`），客户端调用 `memory_retain` 前仍应主动剥离敏感凭据。
+2. **禁止越权传参**：切勿伪造 `subject_id` 企图读取他人 `private` 记忆；服务端在 SQL `WHERE` 层与 PostgreSQL RLS 层强制执行租户与四档 ACL 隔离。

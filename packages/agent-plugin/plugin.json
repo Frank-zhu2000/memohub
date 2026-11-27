@@ -2,6 +2,25 @@
   "name": "memohub",
   "version": "0.1.0",
   "description": "Portable Agent Plugins 1.0 package for MemoHub: governable personal & team memory via MCP + SKILL.md.",
-  "skills": ["skills/memohub-memory"],
-  "mcp": "mcp.json"
+  "license": "MIT",
+  "skills": [
+    "skills/memohub-memory"
+  ],
+  "mcp": "mcp.json",
+  "keywords": [
+    "memory",
+    "mcp",
+    "memohub",
+    "bitemporal",
+    "acl",
+    "personal-memory",
+    "team-memory"
+  ],
+  "harnesses": [
+    "cursor",
+    "antigravity",
+    "codex",
+    "opencode",
+    "claude-code"
+  ]
 }

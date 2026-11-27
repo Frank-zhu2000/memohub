@@ -142,3 +142,18 @@ $env:PYTHONUTF8=1; $env:MEMOHUB_TEST_POSTGRES_DSN="postgresql://memohub:memohub@
 # 可选：真机云端 LLM/Embedding 探活测试
 $env:PYTHONUTF8=1; $env:MEMOHUB_RUN_LIVE="1"; uv run pytest -m live -v -W error
 ```
+
+### 8. 安全联调与凭据管理（零明文 / 免反复轮换）
+
+为避免 API Key 或服务器密码进入聊天上下文、日志或 Git 历史，推荐按以下三项约定配合开发与 CI：
+
+1. **API Key 仅保存在本机 `.env`**：参考 `.env.example` 在本地编辑已被 `.gitignore` 忽略的 `.env`，使用 `uv run memohub doctor --json` 验证就绪（仅返回布尔值与脱敏 DSN，不输出明文）。
+2. **云服务器使用专用 SSH 公钥 + `~/.ssh/config` 别名**：为 MemoHub 单独生成密钥并配置主机别名（开启 `IdentitiesOnly yes`），远程验证或数据库隧道统一通过 `ssh -o BatchMode=yes memohub-cloud` / `ssh -L 5432:127.0.0.1:5432 memohub-cloud` 执行，全程不传递密码：
+   ```sshconfig
+   Host memohub-cloud
+     HostName <your-server-host>
+     User ubuntu
+     IdentityFile ~/.ssh/id_ed25519_memohub
+     IdentitiesOnly yes
+   ```
+3. **CI/CD 凭据使用 GitHub Repository Secrets**：在仓库 `Settings → Secrets and variables → Actions` 配置机密并在 `.github/workflows/ci.yml` 中引用，绝不写入仓库文件或 PR 说明。

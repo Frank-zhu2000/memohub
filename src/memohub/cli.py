@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -24,7 +25,13 @@ from memohub import __version__
 from memohub.config import Settings
 from memohub.mcp_server.server import McpServerConfig, build_streamable_http_app
 
-_LIBPQ_PASSWORD_RE = re.compile(r"(?i)(\bpassword\s*=\s*)(\S+)")
+_LIBPQ_PASSWORD_RE = re.compile(
+    r"(?i)(\bpassword\s*=\s*)(?:'(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\"|\S+)"
+)
+_MCP_STARTUP_TIMEOUT_S = 2.0
+_MCP_STARTUP_POLL_S = 0.02
+_MCP_GRACEFUL_TIMEOUT_S = 5.0
+_MCP_FORCE_TIMEOUT_S = 2.0
 
 
 def _configure_utf8_stdio() -> None:
@@ -249,15 +256,34 @@ def _print_startup_banner(
         print(f"  MCP HTTP:     http://{mcp_host}:{mcp_cfg.port}{mcp_cfg.path}")
 
 
+def _sanitize_error_text(text: str, cfg: Settings) -> str:
+    sanitized = text
+    for secret in (cfg.api_key, cfg.llm_api_key, cfg.embedding_api_key):
+        if secret:
+            sanitized = sanitized.replace(secret, "[REDACTED]")
+    if cfg.postgres_dsn:
+        sanitized = sanitized.replace(cfg.postgres_dsn, redact_dsn(cfg.postgres_dsn))
+    return sanitized
+
+
+def _format_mcp_error(exc: BaseException, cfg: Settings, mcp_cfg: McpServerConfig) -> str:
+    if isinstance(exc, SystemExit):
+        detail = f"exit code {exc.code}" if exc.code is not None else "startup failure"
+    else:
+        raw = str(exc).strip() or type(exc).__name__
+        detail = _sanitize_error_text(raw, cfg)
+    return f"Error: MCP HTTP server failed on {mcp_cfg.host}:{mcp_cfg.port} ({detail})."
+
+
 def _run_api_and_optional_mcp(
     cfg: Settings,
     *,
     with_mcp: bool,
     mcp_cfg: McpServerConfig | None = None,
-) -> None:
+) -> int:
     if not with_mcp:
         uvicorn.run("memohub.api.app:app", host=cfg.host, port=cfg.port, reload=False)
-        return
+        return 0
 
     assert mcp_cfg is not None
     mcp_app = build_streamable_http_app(mcp_cfg)
@@ -274,7 +300,7 @@ def _run_api_and_optional_mcp(
         nonlocal mcp_error
         try:
             mcp_server.run()
-        except BaseException as exc:  # pragma: no cover - surfaced after API shutdown
+        except BaseException as exc:
             mcp_error = exc
 
     mcp_thread = threading.Thread(
@@ -283,13 +309,34 @@ def _run_api_and_optional_mcp(
         daemon=False,
     )
     mcp_thread.start()
+
+    startup_deadline = time.monotonic() + _MCP_STARTUP_TIMEOUT_S
+    while (
+        not getattr(mcp_server, "started", False)
+        and mcp_thread.is_alive()
+        and mcp_error is None
+        and time.monotonic() < startup_deadline
+    ):
+        time.sleep(_MCP_STARTUP_POLL_S)
+
+    if mcp_error is not None:
+        mcp_thread.join(timeout=1.0)
+        print(_format_mcp_error(mcp_error, cfg, mcp_cfg), file=sys.stderr)
+        return 1
+
     try:
         uvicorn.run("memohub.api.app:app", host=cfg.host, port=cfg.port, reload=False)
     finally:
         mcp_server.should_exit = True
-        mcp_thread.join(timeout=5.0)
+        mcp_thread.join(timeout=_MCP_GRACEFUL_TIMEOUT_S)
+        if mcp_thread.is_alive():
+            mcp_server.force_exit = True
+            mcp_thread.join(timeout=_MCP_FORCE_TIMEOUT_S)
+
     if mcp_error is not None:
-        raise mcp_error
+        print(_format_mcp_error(mcp_error, cfg, mcp_cfg), file=sys.stderr)
+        return 1
+    return 0
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -388,8 +435,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
             Path(cfg.md_export_dir).mkdir(parents=True, exist_ok=True)
 
     _apply_runtime_settings(cfg)
-    _run_api_and_optional_mcp(cfg, with_mcp=args.with_mcp, mcp_cfg=mcp_cfg)
-    return 0
+    return _run_api_and_optional_mcp(cfg, with_mcp=args.with_mcp, mcp_cfg=mcp_cfg)
 
 
 def _cmd_openapi(args: argparse.Namespace) -> int:

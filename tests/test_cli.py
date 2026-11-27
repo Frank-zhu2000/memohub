@@ -74,6 +74,15 @@ def test_redact_dsn_masks_password_only() -> None:
     assert cli.redact_dsn("host=127.0.0.1 user=memohub password=s3cr3t dbname=memohub") == (
         "host=127.0.0.1 user=memohub password=*** dbname=memohub"
     )
+    assert cli.redact_dsn("host=127.0.0.1 user=memohub password='my secret' dbname=memohub") == (
+        "host=127.0.0.1 user=memohub password=*** dbname=memohub"
+    )
+    assert cli.redact_dsn(
+        'host=127.0.0.1 user=memohub password="my \\"quoted\\" secret" dbname=memohub'
+    ) == ("host=127.0.0.1 user=memohub password=*** dbname=memohub")
+    assert cli.redact_dsn(
+        "host=127.0.0.1 user=memohub password='it\\'s secret' dbname=memohub"
+    ) == ("host=127.0.0.1 user=memohub password=*** dbname=memohub")
 
 
 def test_cli_doctor_json_never_leaks_secrets(
@@ -391,6 +400,97 @@ def test_cli_up_launch_applies_overrides_and_optional_mcp(
     assert rc_api_only == 0
     assert uvicorn_runs == [("memohub.api.app:app", "127.0.0.1", 8790, False)]
     assert uvicorn_configs == []
+
+
+@pytest.mark.parametrize(
+    "startup_exc",
+    [
+        OSError("Address already in use (secret=mcp-startup-secret)"),
+        SystemExit(1),
+    ],
+)
+def test_cli_up_with_mcp_startup_failure_aborts_without_launching_api(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    startup_exc: BaseException,
+) -> None:
+    """Immediate MCP startup failure must return non-zero and skip API uvicorn.run."""
+    _isolate_env(monkeypatch, tmp_path, api_key="mcp-startup-secret")
+    api_runs: list[Any] = []
+
+    def fake_uvicorn_run(*args: Any, **kwargs: Any) -> None:
+        api_runs.append((args, kwargs))
+
+    class FailingConfig:
+        def __init__(self, app_obj: Any, *, host: str, port: int, **_kwargs: Any) -> None:
+            self.app = app_obj
+            self.host = host
+            self.port = port
+
+    class FailingServer:
+        def __init__(self, config: FailingConfig) -> None:
+            self.config = config
+            self.started = False
+            self.should_exit = False
+            self.force_exit = False
+
+        def run(self) -> None:
+            raise startup_exc
+
+    monkeypatch.setattr(cli.uvicorn, "run", fake_uvicorn_run)
+    monkeypatch.setattr(cli.uvicorn, "Config", FailingConfig)
+    monkeypatch.setattr(cli.uvicorn, "Server", FailingServer)
+
+    rc = cli.main(["up", "--mode", "personal", "--with-mcp"])
+    assert rc == 1
+    assert api_runs == []
+    captured = capsys.readouterr()
+    assert "mcp" in captured.err.lower()
+    assert "mcp-startup-secret" not in (captured.out + captured.err)
+
+
+def test_cli_up_with_mcp_shutdown_sets_force_exit_when_thread_stalls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown must escalate to force_exit=True if MCP thread stays alive past graceful join."""
+    import time
+
+    _isolate_env(monkeypatch, tmp_path)
+    created_servers: list[Any] = []
+
+    class HangingShutdownConfig:
+        def __init__(self, app_obj: Any, *, host: str, port: int, **_kwargs: Any) -> None:
+            self.app = app_obj
+            self.host = host
+            self.port = port
+
+    class HangingShutdownServer:
+        def __init__(self, config: HangingShutdownConfig) -> None:
+            self.config = config
+            self.started = False
+            self.should_exit = False
+            self.force_exit = False
+            created_servers.append(self)
+
+        def run(self) -> None:
+            self.started = True
+            deadline = time.monotonic() + 2.0
+            while not self.force_exit and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+    monkeypatch.setattr(cli, "_MCP_GRACEFUL_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(cli, "_MCP_FORCE_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(cli.uvicorn, "run", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli.uvicorn, "Config", HangingShutdownConfig)
+    monkeypatch.setattr(cli.uvicorn, "Server", HangingShutdownServer)
+
+    rc = cli.main(["up", "--mode", "personal", "--with-mcp"])
+    assert rc == 0
+    assert len(created_servers) == 1
+    assert created_servers[0].should_exit is True
+    assert created_servers[0].force_exit is True
 
 
 def test_cli_openapi_exports_valid_utf8_json_and_entry_point(

@@ -33,6 +33,7 @@ dev = [
 ]
 
 [project.scripts]
+memohub = "memohub.cli:main"
 memohub-api = "memohub.api.app:main"
 memohub-mcp = "memohub.mcp_server.server:main"
 

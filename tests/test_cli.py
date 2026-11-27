@@ -1,0 +1,463 @@
+"""Week 4 Task 1 TDD tests: One-command MemoHub CLI (up, doctor, openapi)."""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+import memohub.api.app as app_module
+from memohub import cli
+from memohub.config import Settings
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CLI_PATH = REPO_ROOT / "src" / "memohub" / "cli.py"
+
+
+@pytest.fixture(autouse=True)
+def _restore_app_singleton_state() -> Any:
+    """Restore app_module.settings and _engine after CLI tests mutate runtime config."""
+    snapshot = app_module.settings.model_dump()
+    prev_engine = app_module._engine
+    try:
+        yield
+    finally:
+        for field_name in Settings.model_fields:
+            setattr(app_module.settings, field_name, snapshot[field_name])
+        app_module._engine = prev_engine
+
+
+def _isolate_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    llm_key: str = "sk-test-llm",
+    emb_key: str = "sk-test-emb",
+    api_key: str = "",
+    postgres_dsn: str = "postgresql://memohub:pg-secret-pw@127.0.0.1:5432/memohub",
+) -> None:
+    """Isolate working dir from any local .env and set deterministic MEMOHUB_* env vars."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MEMOHUB_MODE", "personal")
+    monkeypatch.setenv("MEMOHUB_HOST", "127.0.0.1")
+    monkeypatch.setenv("MEMOHUB_PORT", "8765")
+    monkeypatch.setenv("MEMOHUB_SQLITE_PATH", str(tmp_path / "data" / "memohub.db"))
+    monkeypatch.setenv("MEMOHUB_MD_EXPORT_DIR", str(tmp_path / "data" / "markdown_view"))
+    monkeypatch.setenv("MEMOHUB_ENABLE_MD_PROJECTION", "true")
+    monkeypatch.setenv("MEMOHUB_LLM_API_KEY", llm_key)
+    monkeypatch.setenv("MEMOHUB_EMBEDDING_API_KEY", emb_key)
+    monkeypatch.setenv("MEMOHUB_API_KEY", api_key)
+    monkeypatch.setenv("MEMOHUB_POSTGRES_DSN", postgres_dsn)
+
+
+def test_redact_dsn_masks_password_only() -> None:
+    assert cli.redact_dsn("postgresql://memohub:s3cr3t@127.0.0.1:5432/memohub") == (
+        "postgresql://memohub:***@127.0.0.1:5432/memohub"
+    )
+    assert cli.redact_dsn("postgresql://memohub@127.0.0.1:5432/memohub") == (
+        "postgresql://memohub@127.0.0.1:5432/memohub"
+    )
+    assert cli.redact_dsn("postgresql://127.0.0.1:5432/memohub?sslmode=require") == (
+        "postgresql://127.0.0.1:5432/memohub?sslmode=require"
+    )
+    assert cli.redact_dsn("postgresql://user:p%40ss@[::1]:5432/memohub?sslmode=require") == (
+        "postgresql://user:***@[::1]:5432/memohub?sslmode=require"
+    )
+    assert cli.redact_dsn("host=127.0.0.1 user=memohub password=s3cr3t dbname=memohub") == (
+        "host=127.0.0.1 user=memohub password=*** dbname=memohub"
+    )
+
+
+def test_cli_doctor_json_never_leaks_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify doctor --json reports booleans/versions and never leaks raw secrets."""
+    llm_secret = "sk-llm-ultra-secret-token-991"
+    emb_secret = "sk-emb-ultra-secret-token-882"
+    team_secret = "team-bearer-ultra-secret-773"
+    pg_secret = "pg-pass-ultra-secret-664"
+    _isolate_env(
+        monkeypatch,
+        tmp_path,
+        llm_key=llm_secret,
+        emb_key=emb_secret,
+        api_key=team_secret,
+        postgres_dsn=f"postgresql://memohub:{pg_secret}@db.internal:5432/memohub",
+    )
+
+    rc = cli.main(["doctor", "--json"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    for secret in (llm_secret, emb_secret, team_secret, pg_secret):
+        assert secret not in combined
+
+    report = json.loads(captured.out)
+    assert report["mode"] == "personal"
+    assert isinstance(report["python_version"], str) and report["python_version"]
+    assert isinstance(report["utf8_mode"], bool)
+    assert report["sqlite_vec_loadable"] is True
+    assert report["jieba_installed"] is True
+    assert report["mcp_installed"] is True
+    assert isinstance(report["psycopg_installed"], bool)
+    assert isinstance(report["pgvector_installed"], bool)
+    assert isinstance(report["docker_available"], bool)
+    assert report["llm_api_key_configured"] is True
+    assert report["embedding_api_key_configured"] is True
+    assert report["team_api_key_configured"] is True
+    assert report["postgres_dsn_redacted"] == "postgresql://memohub:***@db.internal:5432/memohub"
+    assert report["ready_for_mode"] is True
+
+    # Human-readable doctor output must also redact secrets and include team check
+    rc_team = cli.main(["doctor", "--mode", "team"])
+    assert rc_team == 0
+    team_out = capsys.readouterr()
+    for secret in (llm_secret, emb_secret, team_secret, pg_secret):
+        assert secret not in (team_out.out + team_out.err)
+    assert "postgresql://memohub:***@db.internal:5432/memohub" in team_out.out
+
+    # Missing keys flips ready_for_mode to False
+    monkeypatch.setenv("MEMOHUB_LLM_API_KEY", "")
+    monkeypatch.setenv("MEMOHUB_EMBEDDING_API_KEY", "   ")
+    assert cli.main(["doctor", "--json"]) == 0
+    missing_report = json.loads(capsys.readouterr().out)
+    assert missing_report["llm_api_key_configured"] is False
+    assert missing_report["embedding_api_key_configured"] is False
+    assert missing_report["ready_for_mode"] is False
+    assert "MEMOHUB_LLM_API_KEY" in missing_report["missing_requirements"]
+    assert "MEMOHUB_EMBEDDING_API_KEY" in missing_report["missing_requirements"]
+
+    # Missing jieba dependency flips ready_for_mode to False
+    monkeypatch.setenv("MEMOHUB_LLM_API_KEY", llm_secret)
+    monkeypatch.setenv("MEMOHUB_EMBEDDING_API_KEY", emb_secret)
+    monkeypatch.setattr(cli.importlib.util, "find_spec", lambda _name: None)
+    assert cli.main(["doctor", "--json"]) == 0
+    missing_dep_report = json.loads(capsys.readouterr().out)
+    assert missing_dep_report["jieba_installed"] is False
+    assert missing_dep_report["sqlite_vec_loadable"] is False
+    assert missing_dep_report["ready_for_mode"] is False
+    assert "jieba" in missing_dep_report["missing_requirements"]
+
+
+def test_cli_up_check_only_personal_and_team_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify `memohub up --mode personal|team --check-only` and `--docker-up` without docker."""
+    pg_secret = "team-pg-secret-555"
+    team_secret = "team-api-secret-444"
+    llm_secret = "sk-llm-secret-333"
+    emb_secret = "sk-emb-secret-222"
+    _isolate_env(
+        monkeypatch,
+        tmp_path,
+        llm_key=llm_secret,
+        emb_key=emb_secret,
+        api_key=team_secret,
+        postgres_dsn=f"postgresql://memohub:{pg_secret}@127.0.0.1:5432/memohub",
+    )
+
+    sqlite_target = tmp_path / "never_created" / "memohub.db"
+    md_target = tmp_path / "never_created_md"
+    rc_ok = cli.main(
+        [
+            "up",
+            "--mode",
+            "personal",
+            "--sqlite-path",
+            str(sqlite_target),
+            "--md-export-dir",
+            str(md_target),
+            "--check-only",
+        ]
+    )
+    assert rc_ok == 0
+    out_ok = capsys.readouterr()
+    assert not sqlite_target.parent.exists()
+    assert not md_target.exists()
+    for secret in (pg_secret, team_secret, llm_secret, emb_secret):
+        assert secret not in (out_ok.out + out_ok.err)
+
+    # Missing LLM/Embedding keys -> exit 2 with actionable error
+    monkeypatch.setenv("MEMOHUB_LLM_API_KEY", "")
+    rc_missing = cli.main(["up", "--mode", "personal", "--check-only"])
+    assert rc_missing == 2
+    out_missing = capsys.readouterr()
+    assert "MEMOHUB_LLM_API_KEY" in (out_missing.out + out_missing.err)
+
+    # Team mode --check-only validates Team config & masks PG password
+    monkeypatch.setenv("MEMOHUB_LLM_API_KEY", llm_secret)
+    team_specs = {"psycopg", "pgvector", "jieba", "mcp", "sqlite_vec"}
+    monkeypatch.setattr(
+        cli.importlib.util,
+        "find_spec",
+        lambda name: object() if name in team_specs else None,
+    )
+    rc_team = cli.main(["up", "--mode", "team", "--check-only"])
+    assert rc_team == 0
+    out_team = capsys.readouterr()
+    combined_team = out_team.out + out_team.err
+    assert "postgresql://memohub:***@127.0.0.1:5432/memohub" in combined_team
+    for secret in (pg_secret, team_secret, llm_secret, emb_secret):
+        assert secret not in combined_team
+
+    # --docker-up in personal mode exits cleanly with exit 2
+    rc_personal_docker = cli.main(["up", "--mode", "personal", "--docker-up", "--check-only"])
+    assert rc_personal_docker == 2
+    assert "team" in capsys.readouterr().err.lower()
+
+    # --docker-up without docker CLI exits cleanly with exit 2 and actionable message
+    monkeypatch.setattr(cli.shutil, "which", lambda _cmd: None)
+    rc_no_docker = cli.main(["up", "--mode", "team", "--docker-up", "--check-only"])
+    assert rc_no_docker == 2
+    err_no_docker = capsys.readouterr().err
+    assert "docker" in err_no_docker.lower()
+
+    # --docker-up when docker compose fails returns exit 2 cleanly
+    monkeypatch.setattr(cli.shutil, "which", lambda _cmd: "docker")
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1),
+    )
+    rc_docker_fail = cli.main(["up", "--mode", "team", "--docker-up"])
+    assert rc_docker_fail == 2
+    assert "docker compose" in capsys.readouterr().err.lower()
+
+
+def test_cli_up_launch_applies_overrides_and_optional_mcp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify `memohub up` creates dirs, applies overrides, and launches API + optional MCP."""
+    _isolate_env(monkeypatch, tmp_path, api_key="team-token-xyz")
+
+    sqlite_file = tmp_path / "中文数据" / "sub" / "memohub.db"
+    md_dir = tmp_path / "中文数据" / "markdown_view"
+
+    uvicorn_runs: list[tuple[Any, str, int, bool]] = []
+    uvicorn_configs: list[tuple[Any, str, int]] = []
+    server_run_calls: list[Any] = []
+
+    def fake_uvicorn_run(app_target: Any, *, host: str, port: int, reload: bool = False) -> None:
+        uvicorn_runs.append((app_target, host, port, reload))
+
+    class FakeConfig:
+        def __init__(self, app_obj: Any, *, host: str, port: int, **_kwargs: Any) -> None:
+            self.app = app_obj
+            self.host = host
+            self.port = port
+            uvicorn_configs.append((app_obj, host, port))
+
+    class FakeServer:
+        def __init__(self, config: FakeConfig) -> None:
+            self.config = config
+            self.should_exit = False
+
+        def run(self) -> None:
+            server_run_calls.append((self.config.host, self.config.port))
+
+    monkeypatch.setattr(cli.uvicorn, "run", fake_uvicorn_run)
+    monkeypatch.setattr(cli.uvicorn, "Config", FakeConfig)
+    monkeypatch.setattr(cli.uvicorn, "Server", FakeServer)
+
+    app_module._engine = object()  # type: ignore[assignment]
+    rc = cli.main(
+        [
+            "up",
+            "--mode",
+            "personal",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8777",
+            "--sqlite-path",
+            str(sqlite_file),
+            "--md-export-dir",
+            str(md_dir),
+            "--with-mcp",
+            "--mcp-port",
+            "8778",
+        ]
+    )
+    assert rc == 0
+    assert sqlite_file.parent.is_dir()
+    assert md_dir.is_dir()
+    assert app_module.settings.mode == "personal"
+    assert app_module.settings.host == "127.0.0.1"
+    assert app_module.settings.port == 8777
+    assert app_module.settings.sqlite_path == str(sqlite_file)
+    assert app_module.settings.md_export_dir == str(md_dir)
+    assert app_module._engine is None
+    assert uvicorn_runs == [("memohub.api.app:app", "127.0.0.1", 8777, False)]
+    assert len(uvicorn_configs) == 1
+    mcp_app, mcp_host, mcp_port = uvicorn_configs[0]
+    assert mcp_host == "127.0.0.1"
+    assert mcp_port == 8778
+    assert server_run_calls == [("127.0.0.1", 8778)]
+    banner = capsys.readouterr().out
+    assert "http://127.0.0.1:8777" in banner
+    assert "http://127.0.0.1:8778/mcp" in banner
+    assert "team-token-xyz" not in banner
+
+    # Team mode (host=0.0.0.0) must default MCP host to 127.0.0.1:8766 and enforce Bearer auth
+    uvicorn_runs.clear()
+    uvicorn_configs.clear()
+    server_run_calls.clear()
+    real_find_spec = importlib.util.find_spec
+    team_only_specs = {"psycopg", "pgvector", "jieba", "mcp"}
+    monkeypatch.setattr(
+        cli.importlib.util,
+        "find_spec",
+        lambda name: object() if name in team_only_specs else real_find_spec(name),
+    )
+    docker_cmds: list[list[str]] = []
+    monkeypatch.setattr(cli.shutil, "which", lambda _cmd: "docker")
+
+    def fake_subprocess_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        docker_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_subprocess_run)
+
+    captured_mcp_cfgs: list[Any] = []
+    orig_build_http = cli.build_streamable_http_app
+
+    def spy_build_http(mcp_cfg: Any, **kwargs: Any) -> Any:
+        captured_mcp_cfgs.append(mcp_cfg)
+        return orig_build_http(mcp_cfg, **kwargs)
+
+    monkeypatch.setattr(cli, "build_streamable_http_app", spy_build_http)
+
+    rc_team = cli.main(
+        [
+            "up",
+            "--mode",
+            "team",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8777",
+            "--docker-up",
+            "--with-mcp",
+        ]
+    )
+    assert rc_team == 0
+    assert docker_cmds == [["docker", "compose", "up", "-d", "postgres"]]
+    assert uvicorn_runs == [("memohub.api.app:app", "0.0.0.0", 8777, False)]
+    assert len(captured_mcp_cfgs) == 1
+    assert captured_mcp_cfgs[0].base_url == "http://127.0.0.1:8777"
+    assert captured_mcp_cfgs[0].api_key == "team-token-xyz"
+    assert captured_mcp_cfgs[0].host == "127.0.0.1"
+    assert captured_mcp_cfgs[0].port == 8766
+    assert captured_mcp_cfgs[0].path == "/mcp"
+
+    team_mcp_app, team_mcp_host, team_mcp_port = uvicorn_configs[0]
+    assert team_mcp_host == "127.0.0.1"
+    assert team_mcp_port == 8766
+
+    # Verify the MCP Streamable HTTP app enforces Bearer auth in team mode
+    import anyio
+
+    async def _probe_auth() -> int:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=team_mcp_app),
+            base_url="http://127.0.0.1:8766",
+        ) as client:
+            resp = await client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+            )
+            return resp.status_code
+
+    assert anyio.run(_probe_auth) == 401
+
+    # Without --with-mcp, only API uvicorn.run is invoked
+    uvicorn_runs.clear()
+    uvicorn_configs.clear()
+    rc_api_only = cli.main(["up", "--mode", "personal", "--port", "8790"])
+    assert rc_api_only == 0
+    assert uvicorn_runs == [("memohub.api.app:app", "127.0.0.1", 8790, False)]
+    assert uvicorn_configs == []
+
+
+def test_cli_openapi_exports_valid_utf8_json_and_entry_point(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify `memohub openapi --output <chinese_dir>/openapi.json` and console entry point."""
+    out_file = tmp_path / "中文输出目录" / "openapi.json"
+    rc = cli.main(["openapi", "--output", str(out_file), "--indent", "2"])
+    assert rc == 0
+    assert out_file.is_file()
+    raw = out_file.read_text(encoding="utf-8")
+    doc = json.loads(raw)
+    assert doc["openapi"].startswith("3.")
+    assert "/health" in doc["paths"]
+    assert "/v1/spaces/{space_id}/retain" in doc["paths"]
+    assert "/compat/mem0/v1/memories" in doc["paths"]
+    export_out = capsys.readouterr().out
+    assert "Exported OpenAPI schema" in export_out
+
+    # Stdout export when --output omitted
+    assert cli.main(["openapi"]) == 0
+    stdout_doc = json.loads(capsys.readouterr().out)
+    assert stdout_doc["info"]["title"] == doc["info"]["title"]
+
+    # Pre-Flight Ruling #1: no dead eval stub in Task 1
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["eval"])
+
+    # Thin-shell AST boundary check on src/memohub/cli.py
+    tree = ast.parse(CLI_PATH.read_text(encoding="utf-8"), filename=str(CLI_PATH))
+    forbidden_prefixes = (
+        "memohub.storage",
+        "memohub.core",
+        "sqlite3",
+        "sqlite_vec",
+        "psycopg",
+        "jieba",
+    )
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith(forbidden_prefixes), (
+                    f"Forbidden import {alias.name!r} in cli.py"
+                )
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert not mod.startswith(forbidden_prefixes), (
+                f"Forbidden import from {mod!r} in cli.py"
+            )
+        elif isinstance(node, ast.Attribute):
+            assert node.attr != "repo", "cli.py must not access .repo directly"
+
+    # Console script installed in .venv
+    exe_name = "memohub.exe" if sys.platform == "win32" else "memohub"
+    script_path = Path(sys.executable).with_name(exe_name)
+    assert script_path.is_file(), f"Console script not installed at {script_path}"
+    proc = subprocess.run(
+        [str(script_path), "--help"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONUTF8": "1"},
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert "up" in proc.stdout
+    assert "doctor" in proc.stdout
+    assert "openapi" in proc.stdout

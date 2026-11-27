@@ -261,12 +261,18 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     with pytest.raises(EmbeddingDimensionError):
         await repo.upsert_memory(ctx, bad_item, [0.1, 0.2])
 
-    # (c) cascade_erase_subject rejects non-admin attempting to erase another user
+    # (c) cascade_erase_subject rejects non-admin attempting to erase another user,
+    #     and rejects even admin when targeting someone else's personal:* space
     mallory = RequestContext(
         tenant_id="tenant_rls", user_id="mallory", agent_id="claude", roles=["member"]
     )
     with pytest.raises(PermissionError):
         await repo.cascade_erase_subject(mallory, "personal:alice", "alice")
+    boss_admin = RequestContext(
+        tenant_id="tenant_rls", user_id="boss", agent_id="claude", roles=["admin"]
+    )
+    with pytest.raises(PermissionError):
+        await repo.cascade_erase_subject(boss_admin, "personal:alice", "alice")
 
     # (d) mark_sources_status preserves RLS using tracked source tenant, rejects unknown without tid
     pool.executed.clear()

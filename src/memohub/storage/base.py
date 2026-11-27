@@ -73,6 +73,18 @@ def eval_acl_manage_access(
     return is_admin or bool(space_row["owner_id"] == ctx.user_id)
 
 
+def eval_subject_erase_access(
+    ctx: RequestContext, space_id: str | None, subject_id: str
+) -> bool:
+    """Evaluate subject erasure authorization across personal and shared spaces."""
+    if space_id is not None and (space_id == "personal" or space_id.startswith("personal:")):
+        expected_owner = (
+            space_id.split(":", 1)[1] if space_id.startswith("personal:") else subject_id
+        )
+        return bool(ctx.user_id == subject_id and ctx.user_id == expected_owner)
+    return bool(ctx.user_id == subject_id or "admin" in ctx.roles)
+
+
 def recall_filters_are_empty(filters: RecallFilters | None) -> bool:
     """Return True if RecallFilters specifies an empty fact_types or visibilities allowlist."""
     if filters is None:

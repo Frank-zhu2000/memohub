@@ -40,6 +40,7 @@ from memohub.storage.base import (
     eval_acl_manage_access,
     eval_profile_write_access,
     eval_space_write_access,
+    eval_subject_erase_access,
     recall_filters_are_empty,
 )
 from memohub.storage.tokenizer import build_fts5_query, tokenize_for_fts
@@ -1269,8 +1270,10 @@ class SqliteRepository(StorageRepository):
     async def cascade_erase_subject(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
-        if ctx.user_id != subject_id and "admin" not in ctx.roles:
-            raise PermissionError("Only the subject owner or a tenant admin may erase subject data")
+        if not eval_subject_erase_access(ctx, space_id, subject_id):
+            raise PermissionError(
+                "Only the subject owner or an authorized tenant admin may erase subject data"
+            )
         space_filter = " AND space_id = ?" if space_id is not None else ""
         subject_params: list[Any] = (
             [ctx.tenant_id, subject_id, space_id]

@@ -39,7 +39,7 @@ from memohub.models import (
     Visibility,
     utc_now,
 )
-from memohub.storage.base import StorageRepository
+from memohub.storage.base import StorageRepository, eval_subject_erase_access
 
 logger = logging.getLogger(__name__)
 
@@ -555,7 +555,7 @@ class MemoHubEngine:
     async def erase_subject(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
-        if ctx.user_id != subject_id and "admin" not in ctx.roles:
+        if not eval_subject_erase_access(ctx, space_id, subject_id):
             return await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
 
         should_erase_md = (
@@ -571,10 +571,44 @@ class MemoHubEngine:
             self.projector._safe_personal_dir(subject_id)
 
         async def _erase_all() -> dict[str, int]:
+            has_personal_in_tenant = False
+            if should_erase_md:
+                candidates = (
+                    (space_id,)
+                    if space_id is not None
+                    else (f"personal:{subject_id}", "personal")
+                )
+                probe_ctx = (
+                    ctx
+                    if ctx.user_id == subject_id
+                    else RequestContext(
+                        tenant_id=ctx.tenant_id,
+                        user_id=subject_id,
+                        agent_id=ctx.agent_id,
+                        roles=["owner"],
+                    )
+                )
+                for sp_id in candidates:
+                    if (
+                        await self.repo.get_space(probe_ctx, sp_id) is not None
+                        or await self.repo.get_profile(probe_ctx, sp_id, subject_id) is not None
+                        or bool(await self.repo.list_by_uri(probe_ctx, sp_id, "mem://"))
+                    ):
+                        has_personal_in_tenant = True
+                        break
+
             counts = await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
+            if (
+                should_erase_md
+                and not has_personal_in_tenant
+                and space_id in {f"personal:{subject_id}", "personal"}
+                and (counts["items"] + counts["sources"] + counts["profiles"]) > 0
+            ):
+                has_personal_in_tenant = True
+
             counts["md_files"] = (
                 self.projector.erase_personal_projection(subject_id)
-                if should_erase_md
+                if (should_erase_md and has_personal_in_tenant)
                 else 0
             )
             return counts

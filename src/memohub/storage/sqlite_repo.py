@@ -127,9 +127,34 @@ def _temporal_clause(as_of: datetime | None) -> tuple[str, list[Any]]:
     )
 
 
+def _normalize_external_ref(external_ref: str | None) -> str | None:
+    if external_ref is None:
+        return None
+    stripped = external_ref.strip()
+    return stripped if stripped else None
+
+
+def _sqlite_uri_prefix_match_sql(uri_expr: str) -> str:
+    return (
+        "length(a.resource_uri_prefix) > 0 AND ("
+        f"{uri_expr} = a.resource_uri_prefix "
+        "OR ("
+        "substr(a.resource_uri_prefix, -1) = '/' "
+        f"AND substr({uri_expr}, 1, length(a.resource_uri_prefix)) = a.resource_uri_prefix"
+        ") "
+        "OR ("
+        "substr(a.resource_uri_prefix, -1) != '/' "
+        f"AND substr({uri_expr}, 1, length(a.resource_uri_prefix) + 1) "
+        "= a.resource_uri_prefix || '/'"
+        ")"
+        ")"
+    )
+
+
 def _slot_acl_clause(ctx: RequestContext, write: bool = False) -> tuple[str, list[Any]]:
     is_admin = 1 if "admin" in ctx.roles else 0
     perms_sql = "('write', 'admin')" if write else "('read', 'write', 'admin')"
+    uri_match_sql = _sqlite_uri_prefix_match_sql("s.uri_path")
     sql = f"""(
         (s.visibility = 'private' AND s.subject_id = ?)
         OR (s.visibility = 'agent' AND s.agent_id = ?)
@@ -154,9 +179,7 @@ def _slot_acl_clause(ctx: RequestContext, write: bool = False) -> tuple[str, lis
                     SELECT 1 FROM memory_acl a
                     WHERE a.tenant_id = s.tenant_id AND a.space_id = s.space_id
                       AND a.principal_id = ? AND a.permission IN {perms_sql}
-                      AND substr(
-                          s.uri_path, 1, length(a.resource_uri_prefix)
-                      ) = a.resource_uri_prefix
+                      AND {uri_match_sql}
                 )
             )
         )
@@ -578,16 +601,34 @@ class SqliteRepository(StorageRepository):
     ) -> tuple[MemorySource, bool]:
         if source.tenant_id != ctx.tenant_id:
             raise PermissionError("Cross-tenant source write denied")
+        ext_ref = _normalize_external_ref(source.external_ref)
+        if ext_ref is not None:
+            normalized = (
+                source.model_copy(update={"external_ref": ext_ref})
+                if ext_ref != source.external_ref
+                else source
+            )
+            return await self.save_source_by_external_ref(ctx, normalized)
+        normalized_source = (
+            source.model_copy(update={"external_ref": None})
+            if source.external_ref is not None
+            else source
+        )
         async with self._get_async_lock():
             with self._tx() as conn:
                 existing = conn.execute(
                     """
                     SELECT * FROM memory_sources
                     WHERE tenant_id = ? AND space_id = ? AND subject_id = ?
-                      AND content_hash = ? AND deleted_at IS NULL
+                      AND content_hash = ? AND external_ref IS NULL AND deleted_at IS NULL
                     LIMIT 1
                     """,
-                    (ctx.tenant_id, source.space_id, source.subject_id, source.content_hash),
+                    (
+                        ctx.tenant_id,
+                        normalized_source.space_id,
+                        normalized_source.subject_id,
+                        normalized_source.content_hash,
+                    ),
                 ).fetchone()
                 if existing is not None:
                     return _row_to_source(existing), False
@@ -602,37 +643,48 @@ class SqliteRepository(StorageRepository):
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        source.id,
+                        normalized_source.id,
                         ctx.tenant_id,
-                        source.space_id,
-                        source.subject_id,
-                        source.agent_id,
-                        source.kind,
-                        source.external_ref,
-                        source.content,
-                        source.content_hash,
-                        int(source.pii_redacted),
-                        json.dumps(source.matched_guard_rules, ensure_ascii=False),
-                        source.trust_level,
-                        source.visibility.value,
-                        source.uri_hint,
-                        _iso(source.occurred_at),
-                        source.operation_id,
-                        source.extract_status.value,
-                        json.dumps(source.metadata, ensure_ascii=False),
-                        _iso(source.created_at),
-                        _iso(source.deleted_at),
+                        normalized_source.space_id,
+                        normalized_source.subject_id,
+                        normalized_source.agent_id,
+                        normalized_source.kind,
+                        None,
+                        normalized_source.content,
+                        normalized_source.content_hash,
+                        int(normalized_source.pii_redacted),
+                        json.dumps(normalized_source.matched_guard_rules, ensure_ascii=False),
+                        normalized_source.trust_level,
+                        normalized_source.visibility.value,
+                        normalized_source.uri_hint,
+                        _iso(normalized_source.occurred_at),
+                        normalized_source.operation_id,
+                        normalized_source.extract_status.value,
+                        json.dumps(normalized_source.metadata, ensure_ascii=False),
+                        _iso(normalized_source.created_at),
+                        _iso(normalized_source.deleted_at),
                     ),
                 )
-                return source.model_copy(), True
+                return normalized_source.model_copy(), True
 
     async def save_source_by_external_ref(
         self, ctx: RequestContext, source: MemorySource
     ) -> tuple[MemorySource, bool]:
         if source.tenant_id != ctx.tenant_id:
             raise PermissionError("Cross-tenant source write denied")
-        if not source.external_ref:
-            return await self.save_source(ctx, source)
+        ext_ref = _normalize_external_ref(source.external_ref)
+        if ext_ref is None:
+            normalized = (
+                source.model_copy(update={"external_ref": None})
+                if source.external_ref is not None
+                else source
+            )
+            return await self.save_source(ctx, normalized)
+        normalized_source = (
+            source.model_copy(update={"external_ref": ext_ref})
+            if ext_ref != source.external_ref
+            else source
+        )
         async with self._get_async_lock():
             with self._tx() as conn:
                 existing = conn.execute(
@@ -642,7 +694,7 @@ class SqliteRepository(StorageRepository):
                       AND external_ref = ? AND deleted_at IS NULL
                     LIMIT 1
                     """,
-                    (ctx.tenant_id, source.space_id, source.kind, source.external_ref),
+                    (ctx.tenant_id, normalized_source.space_id, normalized_source.kind, ext_ref),
                 ).fetchone()
                 if existing is not None:
                     return _row_to_source(existing), False
@@ -660,26 +712,26 @@ class SqliteRepository(StorageRepository):
                         )
                         """,
                         (
-                            source.id,
+                            normalized_source.id,
                             ctx.tenant_id,
-                            source.space_id,
-                            source.subject_id,
-                            source.agent_id,
-                            source.kind,
-                            source.external_ref,
-                            source.content,
-                            source.content_hash,
-                            int(source.pii_redacted),
-                            json.dumps(source.matched_guard_rules, ensure_ascii=False),
-                            source.trust_level,
-                            source.visibility.value,
-                            source.uri_hint,
-                            _iso(source.occurred_at),
-                            source.operation_id,
-                            source.extract_status.value,
-                            json.dumps(source.metadata, ensure_ascii=False),
-                            _iso(source.created_at),
-                            _iso(source.deleted_at),
+                            normalized_source.space_id,
+                            normalized_source.subject_id,
+                            normalized_source.agent_id,
+                            normalized_source.kind,
+                            ext_ref,
+                            normalized_source.content,
+                            normalized_source.content_hash,
+                            int(normalized_source.pii_redacted),
+                            json.dumps(normalized_source.matched_guard_rules, ensure_ascii=False),
+                            normalized_source.trust_level,
+                            normalized_source.visibility.value,
+                            normalized_source.uri_hint,
+                            _iso(normalized_source.occurred_at),
+                            normalized_source.operation_id,
+                            normalized_source.extract_status.value,
+                            json.dumps(normalized_source.metadata, ensure_ascii=False),
+                            _iso(normalized_source.created_at),
+                            _iso(normalized_source.deleted_at),
                         ),
                     )
                 except sqlite3.IntegrityError:
@@ -690,12 +742,17 @@ class SqliteRepository(StorageRepository):
                           AND external_ref = ? AND deleted_at IS NULL
                         LIMIT 1
                         """,
-                        (ctx.tenant_id, source.space_id, source.kind, source.external_ref),
+                        (
+                            ctx.tenant_id,
+                            normalized_source.space_id,
+                            normalized_source.kind,
+                            ext_ref,
+                        ),
                     ).fetchone()
                     if existing is not None:
                         return _row_to_source(existing), False
                     raise
-                return source.model_copy(), True
+                return normalized_source.model_copy(), True
 
     async def claim_pending_sources(
         self, tenant_id: str, space_id: str, subject_id: str, limit: int = 20
@@ -1605,27 +1662,42 @@ class SqliteRepository(StorageRepository):
             (ctx.user_id, ctx.tenant_id, space_id),
         ).fetchone()
 
+    def _assert_restricted_slot_writable(
+        self, conn: sqlite3.Connection, ctx: RequestContext, space_id: str, uri_path: str
+    ) -> None:
+        if "admin" in ctx.roles:
+            return
+        uri_match_sql = _sqlite_uri_prefix_match_sql("?")
+        authorized = conn.execute(
+            f"""
+            SELECT 1 FROM memory_acl a
+            WHERE a.tenant_id = ? AND a.space_id = ?
+              AND a.principal_id = ? AND a.permission IN ('write', 'admin')
+              AND {uri_match_sql}
+            LIMIT 1
+            """,
+            (ctx.tenant_id, space_id, ctx.user_id, uri_path, uri_path, uri_path),
+        ).fetchone()
+        if authorized is None:
+            raise PermissionError("Write ACL denied for restricted slot")
+
     def _assert_existing_slot_writable(
-        self, conn: sqlite3.Connection, ctx: RequestContext, existing: sqlite3.Row
+        self,
+        conn: sqlite3.Connection,
+        ctx: RequestContext,
+        existing: sqlite3.Row,
+        *,
+        verified_restricted_uri: str | None = None,
     ) -> None:
         vis = existing["visibility"]
         if vis == Visibility.PRIVATE.value and existing["subject_id"] != ctx.user_id:
             raise PermissionError("Cannot modify another user's private slot")
         if vis == Visibility.AGENT.value and existing["agent_id"] != ctx.agent_id:
             raise PermissionError("Cannot modify another agent's slot")
-        if vis == Visibility.RESTRICTED.value and "admin" not in ctx.roles:
-            authorized = conn.execute(
-                """
-                SELECT 1 FROM memory_acl a
-                WHERE a.tenant_id = ? AND a.space_id = ?
-                  AND a.principal_id = ? AND a.permission IN ('write', 'admin')
-                  AND substr(?, 1, length(a.resource_uri_prefix)) = a.resource_uri_prefix
-                LIMIT 1
-                """,
-                (ctx.tenant_id, existing["space_id"], ctx.user_id, existing["uri_path"]),
-            ).fetchone()
-            if authorized is None:
-                raise PermissionError("Write ACL denied for restricted slot")
+        if vis == Visibility.RESTRICTED.value and existing["uri_path"] != verified_restricted_uri:
+            self._assert_restricted_slot_writable(
+                conn, ctx, existing["space_id"], existing["uri_path"]
+            )
 
     async def upsert_slot(
         self,
@@ -1639,6 +1711,8 @@ class SqliteRepository(StorageRepository):
             raise PermissionError("Cross-tenant slot write denied")
         if slot.visibility == Visibility.PRIVATE and slot.subject_id != ctx.user_id:
             raise PermissionError("Cannot write another user's private slot")
+        if slot.visibility == Visibility.AGENT and slot.agent_id != ctx.agent_id:
+            raise PermissionError("Cannot write another agent's slot")
 
         now_dt = utc_now()
         now_iso = _iso(now_dt)
@@ -1659,6 +1733,11 @@ class SqliteRepository(StorageRepository):
                 if is_personal and slot.subject_id != ctx.user_id:
                     raise PermissionError("Cannot write another subject's slot in a personal space")
 
+                verified_restricted_uri: str | None = None
+                if slot.visibility == Visibility.RESTRICTED:
+                    self._assert_restricted_slot_writable(conn, ctx, slot.space_id, slot.uri_path)
+                    verified_restricted_uri = slot.uri_path
+
                 existing = conn.execute(
                     """
                     SELECT s.*
@@ -1672,7 +1751,9 @@ class SqliteRepository(StorageRepository):
                 ).fetchone()
 
                 if existing is not None:
-                    self._assert_existing_slot_writable(conn, ctx, existing)
+                    self._assert_existing_slot_writable(
+                        conn, ctx, existing, verified_restricted_uri=verified_restricted_uri
+                    )
 
                 current_version = int(existing["version"]) if existing is not None else 0
                 if expected_version is not None and expected_version != current_version:
@@ -1707,11 +1788,14 @@ class SqliteRepository(StorageRepository):
                     )
 
                 next_version = current_version + 1
-                new_id = (
-                    slot.id
-                    if slot.id and (existing is None or slot.id != existing["id"])
-                    else f"slot_{uuid.uuid4().hex[:12]}"
-                )
+                if not slot.id or (existing is not None and slot.id == existing["id"]):
+                    new_id = f"slot_{uuid.uuid4().hex[:12]}"
+                else:
+                    id_taken = conn.execute(
+                        "SELECT 1 FROM memory_slots WHERE id = ? LIMIT 1",
+                        (slot.id,),
+                    ).fetchone()
+                    new_id = f"slot_{uuid.uuid4().hex[:12]}" if id_taken is not None else slot.id
                 schema_spec_json = (
                     json.dumps(slot.schema_spec.model_dump(mode="json"), ensure_ascii=False)
                     if slot.schema_spec is not None
@@ -1808,7 +1892,7 @@ class SqliteRepository(StorageRepository):
                   AND s.subject_id = ? AND s.slot_key = ?
                   AND {temp_sql}
                   AND ({acl_sql})
-                ORDER BY s.valid_from DESC, s.version DESC
+                ORDER BY s.valid_from DESC, s.version DESC, s.recorded_at DESC, s.id DESC
                 LIMIT 1
                 """,
                 [ctx.tenant_id, space_id, subject_id, slot_key, *temp_params, *acl_params],
@@ -1861,7 +1945,8 @@ class SqliteRepository(StorageRepository):
                             s.*,
                             ROW_NUMBER() OVER (
                                 PARTITION BY s.subject_id, s.slot_key
-                                ORDER BY s.valid_from DESC, s.version DESC
+                                ORDER BY s.valid_from DESC, s.version DESC,
+                                         s.recorded_at DESC, s.id DESC
                             ) AS _rn
                         FROM memory_slots s
                         WHERE {where_sql}

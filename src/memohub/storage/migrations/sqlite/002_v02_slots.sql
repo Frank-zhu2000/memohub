@@ -27,6 +27,11 @@ CREATE INDEX IF NOT EXISTS idx_slots_bitemporal
 CREATE INDEX IF NOT EXISTS idx_slots_space_status
     ON memory_slots (tenant_id, space_id, status);
 
+DROP INDEX IF EXISTS uq_sources_dedup;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sources_dedup
+    ON memory_sources (tenant_id, space_id, subject_id, content_hash)
+    WHERE external_ref IS NULL AND deleted_at IS NULL;
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_sources_external_ref
     ON memory_sources (tenant_id, space_id, kind, external_ref)
     WHERE external_ref IS NOT NULL AND deleted_at IS NULL;

@@ -203,6 +203,8 @@ def test_postgres_migration_sql_has_parity_tables_rls_and_indexes() -> None:
     assert "USING gin" in ddl
     assert "PRIMARY KEY (tenant_id, id)" in ddl
     assert "uq_sources_dedup" in ddl
+    assert "DROP INDEX IF EXISTS uq_sources_dedup" in ddl
+    assert "WHERE external_ref IS NULL AND deleted_at IS NULL" in ddl
     assert "WHERE deleted_at IS NULL" in ddl
 
     for table in _TENANT_TABLES:
@@ -917,14 +919,24 @@ async def test_postgres_save_source_by_external_ref_rls_and_race_idempotency() -
     assert created_raced is False
     assert raced.id == "src_evt_pg_1"
 
-    # 4. external_ref=None falls back to save_source (content_hash dedup)
+    # 4. external_ref=None or whitespace normalizes to None and falls back to save_source
     pool.executed.clear()
-    no_ref = evt_src.model_copy(update={"id": "src_no_ref", "external_ref": None})
-    pool.fetchone_queue.append(_fake_source_row(no_ref))
+    no_ref = evt_src.model_copy(update={"id": "src_no_ref", "external_ref": "   "})
+    pool.fetchone_queue.append(_fake_source_row(no_ref.model_copy(update={"external_ref": None})))
     saved_nr, created_nr = await repo.save_source_by_external_ref(ctx, no_ref)
     assert created_nr is False
     assert saved_nr.id == "src_no_ref"
+    assert saved_nr.external_ref is None
     assert "content_hash = %s" in pool.executed[1][0]
+    assert "external_ref IS NULL AND deleted_at IS NULL" in pool.executed[1][0]
+
+    # 5. save_source with non-empty external_ref delegates cleanly to save_source_by_external_ref
+    pool.executed.clear()
+    pool.fetchone_queue.append(_fake_source_row(evt_src))
+    delegated, created_del = await repo.save_source(ctx, evt_src)
+    assert created_del is False
+    assert delegated.id == "src_evt_pg_1"
+    assert "external_ref = %s" in pool.executed[1][0]
 
 
 async def test_postgres_slots_cas_bitemporal_acl_and_jsonb_scalars() -> None:
@@ -960,12 +972,15 @@ async def test_postgres_slots_cas_bitemporal_acl_and_jsonb_scalars() -> None:
         version=1,
         updated_by="alice",
     )
+    expected_lock_key = "memohub:slot:tenant_slot\x00team:eng\x00alice\x00account.tier"
 
-    # 1. upsert_slot create: sets tenant RLS, locks active row with FOR UPDATE, binds Jsonb scalar
+    # 1. upsert_slot create: sets tenant RLS, acquires pg_advisory_xact_lock BEFORE FOR UPDATE,
+    #    checks historical PK id collision, binds Jsonb scalar, inserts slot_create revision
     pool.fetchone_queue.extend(
         [
             {"kind": "team", "owner_id": "alice", "has_write_acl": True},
-            None,
+            None,  # active slot SELECT FOR UPDATE
+            None,  # SELECT 1 FROM memory_slots WHERE id = %s
             _fake_slot_row(slot_v1),
         ]
     )
@@ -974,12 +989,64 @@ async def test_postgres_slots_cas_bitemporal_acl_and_jsonb_scalars() -> None:
     assert isinstance(created.value, str)
     assert created.schema_spec == schema
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_slot",))
-    assert "FOR UPDATE" in pool.executed[2][0]
-    insert_sql, insert_params = pool.executed[3]
+    assert pool.executed[2] == (
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        (expected_lock_key,),
+    )
+    assert "FOR UPDATE" in pool.executed[3][0]
+    insert_sql, insert_params = pool.executed[5]
     assert "INSERT INTO memory_slots" in insert_sql
     assert any(isinstance(p, Jsonb) and p.obj == "enterprise" for p in insert_params)
-    assert "INSERT INTO memory_revisions" in pool.executed[4][0]
-    assert "slot_create" in pool.executed[4][1]
+    assert "INSERT INTO memory_revisions" in pool.executed[6][0]
+    assert "slot_create" in pool.executed[6][1]
+
+    # 1b. Historical slot.id collision mints a fresh PK id automatically
+    pool.executed.clear()
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "alice", "has_write_acl": True},
+            None,  # no active slot (previously invalidated)
+            {"?column?": 1},  # slot_pg_v1 already exists as historical row!
+            _fake_slot_row(slot_v1.model_copy(update={"id": "slot_fresh_id"})),
+        ]
+    )
+    recreated = await repo.upsert_slot(alice, slot_v1, expected_version=0, reason="recreate")
+    assert recreated.id == "slot_fresh_id"
+    recreate_insert_params = pool.executed[5][1]
+    assert recreate_insert_params[0] != "slot_pg_v1"
+
+    # 1c. Incoming AGENT spoofing and unauthorized RESTRICTED writes rejected before lock/insert
+    pool.executed.clear()
+    with pytest.raises(PermissionError):
+        await repo.upsert_slot(
+            alice,
+            slot_v1.model_copy(
+                update={"visibility": Visibility.AGENT, "agent_id": "agent_spoof"}
+            ),
+        )
+    assert pool.executed == []
+
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "boss", "has_write_acl": True},
+            None,  # restricted URI write ACL denied
+        ]
+    )
+    with pytest.raises(PermissionError):
+        await repo.upsert_slot(
+            alice,
+            slot_v1.model_copy(
+                update={
+                    "visibility": Visibility.RESTRICTED,
+                    "uri_path": "mem://team/eng/secret_10/p0.md",
+                }
+            ),
+        )
+    rest_write_sql = pool.executed[2][0]
+    assert "LENGTH(a.resource_uri_prefix) > 0" in rest_write_sql
+    assert "RIGHT(a.resource_uri_prefix, 1)" in rest_write_sql
+    assert "a.resource_uri_prefix || '/'" in rest_write_sql
+    assert not any("INSERT INTO memory_slots" in sql for sql, _ in pool.executed)
 
     # 2. upsert_slot CAS conflict raises ConflictError and rolls back without mutating
     pool.executed.clear()
@@ -1002,7 +1069,8 @@ async def test_postgres_slots_cas_bitemporal_acl_and_jsonb_scalars() -> None:
     assert pool.tx_events == ["begin", "rollback"]
     assert not any("UPDATE memory_slots" in sql for sql, _ in pool.executed)
 
-    # 3. get_slot decodes numeric string JSONB scalar "123" as str (no json.loads coercion)
+    # 3. get_slot decodes numeric string JSONB scalar "123" as str, enforces safe URI boundary
+    #    and deterministic tie-break ordering
     pool.executed.clear()
     numeric_str_slot = slot_v1.model_copy(
         update={"id": "slot_num_str", "slot_key": "code.pin", "value": "123", "schema_spec": None}
@@ -1014,22 +1082,31 @@ async def test_postgres_slots_cas_bitemporal_acl_and_jsonb_scalars() -> None:
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_slot",))
     get_sql = pool.executed[1][0]
     assert "(s.visibility = 'private' AND s.subject_id = %s)" in get_sql
+    assert "LENGTH(a.resource_uri_prefix) > 0" in get_sql
+    assert "RIGHT(a.resource_uri_prefix, 1)" in get_sql
     assert "LEFT(s.uri_path, LENGTH(a.resource_uri_prefix)) = a.resource_uri_prefix" in get_sql
+    assert "a.resource_uri_prefix || '/'" in get_sql
     assert "s.status != 'deleted' AND s.valid_from <= %s" in get_sql
+    assert "ORDER BY s.valid_from DESC, s.version DESC, s.recorded_at DESC, s.id DESC" in get_sql
 
-    # 4. list_slots pushes escaped LIKE prefix, 4-tier ACL, and ROW_NUMBER window when as_of is set
+    # 4. list_slots pushes escaped LIKE prefix, 4-tier ACL, and deterministic ROW_NUMBER window
     pool.executed.clear()
     pool.fetchall_queue.append([_fake_slot_row(slot_v1)])
     listed = await repo.list_slots(alice, "team:eng", subject_id="alice", prefix="a_b%", as_of=t2)
     assert [s.slot_key for s in listed] == ["account.tier"]
     list_sql, list_params = pool.executed[1]
-    assert "ROW_NUMBER() OVER" in list_sql
-    assert "PARTITION BY s.subject_id, s.slot_key" in list_sql
+    normalized_list_sql = " ".join(list_sql.split())
+    assert "ROW_NUMBER() OVER" in normalized_list_sql
+    assert "PARTITION BY s.subject_id, s.slot_key" in normalized_list_sql
+    assert (
+        "ORDER BY s.valid_from DESC, s.version DESC, s.recorded_at DESC, s.id DESC"
+        in normalized_list_sql
+    )
     assert "s.slot_key LIKE %s ESCAPE" in list_sql
     assert r"a\_b\%%" in list_params
     assert "(s.visibility = 'private' AND s.subject_id = %s)" in list_sql
 
-    # 5. invalidate_slot locks active row FOR UPDATE, validates CAS, writes slot_invalidate revision
+    # 5. invalidate_slot acquires pg_advisory_xact_lock BEFORE FOR UPDATE, checks CAS, writes rev
     pool.executed.clear()
     pool.fetchone_queue.extend(
         [
@@ -1041,16 +1118,21 @@ async def test_postgres_slots_cas_bitemporal_acl_and_jsonb_scalars() -> None:
         alice, "team:eng", "alice", "account.tier", t2, expected_version=1, reason="retired"
     )
     assert ok is True
-    assert "FOR UPDATE" in pool.executed[2][0]
-    assert "UPDATE memory_slots" in pool.executed[3][0]
-    assert "INSERT INTO memory_revisions" in pool.executed[4][0]
-    assert "slot_invalidate" in pool.executed[4][1]
+    assert pool.executed[2] == (
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        (expected_lock_key,),
+    )
+    assert "FOR UPDATE" in pool.executed[3][0]
+    assert "UPDATE memory_slots" in pool.executed[4][0]
+    assert "INSERT INTO memory_revisions" in pool.executed[5][0]
+    assert "slot_invalidate" in pool.executed[5][1]
 
     # 6. Concurrent first-create race on uq_slots_active translates UniqueViolation -> ConflictError
     pool.executed.clear()
     pool.fetchone_queue.extend(
         [
             {"kind": "team", "owner_id": "alice", "has_write_acl": True},
+            None,
             None,
         ]
     )

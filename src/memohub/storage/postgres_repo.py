@@ -149,9 +149,34 @@ def _temporal_clause(as_of: datetime | None) -> tuple[str, list[Any]]:
     )
 
 
+def _normalize_external_ref(external_ref: str | None) -> str | None:
+    if external_ref is None:
+        return None
+    stripped = external_ref.strip()
+    return stripped if stripped else None
+
+
+def _pg_uri_prefix_match_sql(uri_expr: str) -> str:
+    return (
+        "LENGTH(a.resource_uri_prefix) > 0 AND ("
+        f"{uri_expr} = a.resource_uri_prefix "
+        "OR ("
+        "RIGHT(a.resource_uri_prefix, 1) = '/' "
+        f"AND LEFT({uri_expr}, LENGTH(a.resource_uri_prefix)) = a.resource_uri_prefix"
+        ") "
+        "OR ("
+        "RIGHT(a.resource_uri_prefix, 1) != '/' "
+        f"AND LEFT({uri_expr}, LENGTH(a.resource_uri_prefix) + 1) "
+        "= a.resource_uri_prefix || '/'"
+        ")"
+        ")"
+    )
+
+
 def _slot_acl_clause(ctx: RequestContext, write: bool = False) -> tuple[str, list[Any]]:
     is_admin = 1 if "admin" in ctx.roles else 0
     perms_sql = "('write', 'admin')" if write else "('read', 'write', 'admin')"
+    uri_match_sql = _pg_uri_prefix_match_sql("s.uri_path")
     sql = f"""(
         (s.visibility = 'private' AND s.subject_id = %s)
         OR (s.visibility = 'agent' AND s.agent_id = %s)
@@ -176,7 +201,7 @@ def _slot_acl_clause(ctx: RequestContext, write: bool = False) -> tuple[str, lis
                     SELECT 1 FROM memory_acl a
                     WHERE a.tenant_id = s.tenant_id AND a.space_id = s.space_id
                       AND a.principal_id = %s AND a.permission IN {perms_sql}
-                      AND LEFT(s.uri_path, LENGTH(a.resource_uri_prefix)) = a.resource_uri_prefix
+                      AND {uri_match_sql}
                 )
             )
         )
@@ -594,15 +619,33 @@ class PostgresRepository(StorageRepository):
     ) -> tuple[MemorySource, bool]:
         if source.tenant_id != ctx.tenant_id:
             raise PermissionError("Cross-tenant source write denied")
+        ext_ref = _normalize_external_ref(source.external_ref)
+        if ext_ref is not None:
+            normalized = (
+                source.model_copy(update={"external_ref": ext_ref})
+                if ext_ref != source.external_ref
+                else source
+            )
+            return await self.save_source_by_external_ref(ctx, normalized)
+        normalized_source = (
+            source.model_copy(update={"external_ref": None})
+            if source.external_ref is not None
+            else source
+        )
         async with self._tenant_tx(ctx.tenant_id) as cur:
             await cur.execute(
                 """
                 SELECT * FROM memory_sources
                 WHERE tenant_id = %s AND space_id = %s AND subject_id = %s
-                  AND content_hash = %s AND deleted_at IS NULL
+                  AND content_hash = %s AND external_ref IS NULL AND deleted_at IS NULL
                 LIMIT 1
                 """,
-                (ctx.tenant_id, source.space_id, source.subject_id, source.content_hash),
+                (
+                    ctx.tenant_id,
+                    normalized_source.space_id,
+                    normalized_source.subject_id,
+                    normalized_source.content_hash,
+                ),
             )
             pre_existing = await cur.fetchone()
             if pre_existing is not None:
@@ -621,31 +664,31 @@ class PostgresRepository(StorageRepository):
                     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                 )
                 ON CONFLICT (tenant_id, space_id, subject_id, content_hash)
-                WHERE deleted_at IS NULL
+                WHERE external_ref IS NULL AND deleted_at IS NULL
                 DO NOTHING
                 RETURNING *
                 """,
                 (
-                    source.id,
+                    normalized_source.id,
                     ctx.tenant_id,
-                    source.space_id,
-                    source.subject_id,
-                    source.agent_id,
-                    source.kind,
-                    source.external_ref,
-                    source.content,
-                    source.content_hash,
-                    bool(source.pii_redacted),
-                    json.dumps(source.matched_guard_rules, ensure_ascii=False),
-                    source.trust_level,
-                    source.visibility.value,
-                    source.uri_hint,
-                    _ensure_utc(source.occurred_at) or utc_now(),
-                    source.operation_id,
-                    source.extract_status.value,
-                    json.dumps(source.metadata, ensure_ascii=False),
-                    _ensure_utc(source.created_at) or utc_now(),
-                    _ensure_utc(source.deleted_at),
+                    normalized_source.space_id,
+                    normalized_source.subject_id,
+                    normalized_source.agent_id,
+                    normalized_source.kind,
+                    None,
+                    normalized_source.content,
+                    normalized_source.content_hash,
+                    bool(normalized_source.pii_redacted),
+                    json.dumps(normalized_source.matched_guard_rules, ensure_ascii=False),
+                    normalized_source.trust_level,
+                    normalized_source.visibility.value,
+                    normalized_source.uri_hint,
+                    _ensure_utc(normalized_source.occurred_at) or utc_now(),
+                    normalized_source.operation_id,
+                    normalized_source.extract_status.value,
+                    json.dumps(normalized_source.metadata, ensure_ascii=False),
+                    _ensure_utc(normalized_source.created_at) or utc_now(),
+                    _ensure_utc(normalized_source.deleted_at),
                 ),
             )
             inserted = await cur.fetchone()
@@ -658,10 +701,15 @@ class PostgresRepository(StorageRepository):
                 """
                 SELECT * FROM memory_sources
                 WHERE tenant_id = %s AND space_id = %s AND subject_id = %s
-                  AND content_hash = %s AND deleted_at IS NULL
+                  AND content_hash = %s AND external_ref IS NULL AND deleted_at IS NULL
                 LIMIT 1
                 """,
-                (ctx.tenant_id, source.space_id, source.subject_id, source.content_hash),
+                (
+                    ctx.tenant_id,
+                    normalized_source.space_id,
+                    normalized_source.subject_id,
+                    normalized_source.content_hash,
+                ),
             )
             existing = await cur.fetchone()
             assert existing is not None
@@ -674,8 +722,19 @@ class PostgresRepository(StorageRepository):
     ) -> tuple[MemorySource, bool]:
         if source.tenant_id != ctx.tenant_id:
             raise PermissionError("Cross-tenant source write denied")
-        if not source.external_ref:
-            return await self.save_source(ctx, source)
+        ext_ref = _normalize_external_ref(source.external_ref)
+        if ext_ref is None:
+            normalized = (
+                source.model_copy(update={"external_ref": None})
+                if source.external_ref is not None
+                else source
+            )
+            return await self.save_source(ctx, normalized)
+        normalized_source = (
+            source.model_copy(update={"external_ref": ext_ref})
+            if ext_ref != source.external_ref
+            else source
+        )
         async with self._tenant_tx(ctx.tenant_id) as cur:
             await cur.execute(
                 """
@@ -684,7 +743,7 @@ class PostgresRepository(StorageRepository):
                   AND external_ref = %s AND deleted_at IS NULL
                 LIMIT 1
                 """,
-                (ctx.tenant_id, source.space_id, source.kind, source.external_ref),
+                (ctx.tenant_id, normalized_source.space_id, normalized_source.kind, ext_ref),
             )
             pre_existing = await cur.fetchone()
             if pre_existing is not None:
@@ -708,26 +767,26 @@ class PostgresRepository(StorageRepository):
                 RETURNING *
                 """,
                 (
-                    source.id,
+                    normalized_source.id,
                     ctx.tenant_id,
-                    source.space_id,
-                    source.subject_id,
-                    source.agent_id,
-                    source.kind,
-                    source.external_ref,
-                    source.content,
-                    source.content_hash,
-                    bool(source.pii_redacted),
-                    json.dumps(source.matched_guard_rules, ensure_ascii=False),
-                    source.trust_level,
-                    source.visibility.value,
-                    source.uri_hint,
-                    _ensure_utc(source.occurred_at) or utc_now(),
-                    source.operation_id,
-                    source.extract_status.value,
-                    json.dumps(source.metadata, ensure_ascii=False),
-                    _ensure_utc(source.created_at) or utc_now(),
-                    _ensure_utc(source.deleted_at),
+                    normalized_source.space_id,
+                    normalized_source.subject_id,
+                    normalized_source.agent_id,
+                    normalized_source.kind,
+                    ext_ref,
+                    normalized_source.content,
+                    normalized_source.content_hash,
+                    bool(normalized_source.pii_redacted),
+                    json.dumps(normalized_source.matched_guard_rules, ensure_ascii=False),
+                    normalized_source.trust_level,
+                    normalized_source.visibility.value,
+                    normalized_source.uri_hint,
+                    _ensure_utc(normalized_source.occurred_at) or utc_now(),
+                    normalized_source.operation_id,
+                    normalized_source.extract_status.value,
+                    json.dumps(normalized_source.metadata, ensure_ascii=False),
+                    _ensure_utc(normalized_source.created_at) or utc_now(),
+                    _ensure_utc(normalized_source.deleted_at),
                 ),
             )
             inserted = await cur.fetchone()
@@ -743,7 +802,7 @@ class PostgresRepository(StorageRepository):
                   AND external_ref = %s AND deleted_at IS NULL
                 LIMIT 1
                 """,
-                (ctx.tenant_id, source.space_id, source.kind, source.external_ref),
+                (ctx.tenant_id, normalized_source.space_id, normalized_source.kind, ext_ref),
             )
             existing = await cur.fetchone()
             assert existing is not None
@@ -1648,28 +1707,43 @@ class PostgresRepository(StorageRepository):
         )
         return await cur.fetchone()
 
+    async def _assert_restricted_slot_writable(
+        self, cur: Any, ctx: RequestContext, space_id: str, uri_path: str
+    ) -> None:
+        if "admin" in ctx.roles:
+            return
+        uri_match_sql = _pg_uri_prefix_match_sql("%s")
+        await cur.execute(
+            f"""
+            SELECT 1 FROM memory_acl a
+            WHERE a.tenant_id = %s AND a.space_id = %s
+              AND a.principal_id = %s AND a.permission IN ('write', 'admin')
+              AND {uri_match_sql}
+            LIMIT 1
+            """,
+            (ctx.tenant_id, space_id, ctx.user_id, uri_path, uri_path, uri_path),
+        )
+        authorized = await cur.fetchone()
+        if authorized is None:
+            raise PermissionError("Write ACL denied for restricted slot")
+
     async def _assert_existing_slot_writable(
-        self, cur: Any, ctx: RequestContext, existing: dict[str, Any]
+        self,
+        cur: Any,
+        ctx: RequestContext,
+        existing: dict[str, Any],
+        *,
+        verified_restricted_uri: str | None = None,
     ) -> None:
         vis = existing["visibility"]
         if vis == Visibility.PRIVATE.value and existing["subject_id"] != ctx.user_id:
             raise PermissionError("Cannot modify another user's private slot")
         if vis == Visibility.AGENT.value and existing["agent_id"] != ctx.agent_id:
             raise PermissionError("Cannot modify another agent's slot")
-        if vis == Visibility.RESTRICTED.value and "admin" not in ctx.roles:
-            await cur.execute(
-                """
-                SELECT 1 FROM memory_acl a
-                WHERE a.tenant_id = %s AND a.space_id = %s
-                  AND a.principal_id = %s AND a.permission IN ('write', 'admin')
-                  AND LEFT(%s, LENGTH(a.resource_uri_prefix)) = a.resource_uri_prefix
-                LIMIT 1
-                """,
-                (ctx.tenant_id, existing["space_id"], ctx.user_id, existing["uri_path"]),
+        if vis == Visibility.RESTRICTED.value and existing["uri_path"] != verified_restricted_uri:
+            await self._assert_restricted_slot_writable(
+                cur, ctx, existing["space_id"], existing["uri_path"]
             )
-            authorized = await cur.fetchone()
-            if authorized is None:
-                raise PermissionError("Write ACL denied for restricted slot")
 
     async def upsert_slot(
         self,
@@ -1683,6 +1757,8 @@ class PostgresRepository(StorageRepository):
             raise PermissionError("Cross-tenant slot write denied")
         if slot.visibility == Visibility.PRIVATE and slot.subject_id != ctx.user_id:
             raise PermissionError("Cannot write another user's private slot")
+        if slot.visibility == Visibility.AGENT and slot.agent_id != ctx.agent_id:
+            raise PermissionError("Cannot write another agent's slot")
 
         now_utc = utc_now()
         new_valid_from = _ensure_utc(slot.valid_from) or now_utc
@@ -1700,6 +1776,20 @@ class PostgresRepository(StorageRepository):
             if is_personal and slot.subject_id != ctx.user_id:
                 raise PermissionError("Cannot write another subject's slot in a personal space")
 
+            verified_restricted_uri: str | None = None
+            if slot.visibility == Visibility.RESTRICTED:
+                await self._assert_restricted_slot_writable(cur, ctx, slot.space_id, slot.uri_path)
+                verified_restricted_uri = slot.uri_path
+
+            slot_lock_key = (
+                f"memohub:slot:{ctx.tenant_id}\x00{slot.space_id}\x00"
+                f"{slot.subject_id}\x00{slot.slot_key}"
+            )
+            await cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (slot_lock_key,),
+            )
+
             await cur.execute(
                 """
                 SELECT s.*
@@ -1715,7 +1805,9 @@ class PostgresRepository(StorageRepository):
             existing = await cur.fetchone()
 
             if existing is not None:
-                await self._assert_existing_slot_writable(cur, ctx, existing)
+                await self._assert_existing_slot_writable(
+                    cur, ctx, existing, verified_restricted_uri=verified_restricted_uri
+                )
 
             current_version = int(existing["version"]) if existing is not None else 0
             if expected_version is not None and expected_version != current_version:
@@ -1750,11 +1842,15 @@ class PostgresRepository(StorageRepository):
                 )
 
             next_version = current_version + 1
-            new_id = (
-                slot.id
-                if slot.id and (existing is None or slot.id != existing["id"])
-                else f"slot_{uuid.uuid4().hex[:12]}"
-            )
+            if not slot.id or (existing is not None and slot.id == existing["id"]):
+                new_id = f"slot_{uuid.uuid4().hex[:12]}"
+            else:
+                await cur.execute(
+                    "SELECT 1 FROM memory_slots WHERE id = %s LIMIT 1",
+                    (slot.id,),
+                )
+                id_taken = await cur.fetchone()
+                new_id = f"slot_{uuid.uuid4().hex[:12]}" if id_taken is not None else slot.id
             schema_spec_param = (
                 Jsonb(slot.schema_spec.model_dump(mode="json"))
                 if slot.schema_spec is not None
@@ -1862,7 +1958,7 @@ class PostgresRepository(StorageRepository):
                   AND s.subject_id = %s AND s.slot_key = %s
                   AND {temp_sql}
                   AND ({acl_sql})
-                ORDER BY s.valid_from DESC, s.version DESC
+                ORDER BY s.valid_from DESC, s.version DESC, s.recorded_at DESC, s.id DESC
                 LIMIT 1
                 """,
                 [ctx.tenant_id, space_id, subject_id, slot_key, *temp_params, *acl_params],
@@ -1916,7 +2012,8 @@ class PostgresRepository(StorageRepository):
                             s.*,
                             ROW_NUMBER() OVER (
                                 PARTITION BY s.subject_id, s.slot_key
-                                ORDER BY s.valid_from DESC, s.version DESC
+                                ORDER BY s.valid_from DESC, s.version DESC,
+                                         s.recorded_at DESC, s.id DESC
                             ) AS _rn
                         FROM memory_slots s
                         WHERE {where_sql}
@@ -1956,6 +2053,14 @@ class PostgresRepository(StorageRepository):
                 raise PermissionError(
                     "Cannot invalidate another subject's slot in a personal space"
                 )
+
+            slot_lock_key = (
+                f"memohub:slot:{ctx.tenant_id}\x00{space_id}\x00{subject_id}\x00{slot_key}"
+            )
+            await cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (slot_lock_key,),
+            )
 
             await cur.execute(
                 """

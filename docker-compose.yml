@@ -16,6 +16,54 @@ services:
       timeout: 5s
       retries: 10
 
+  memohub-api:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PYTHONUTF8: "1"
+      MEMOHUB_MODE: team
+      MEMOHUB_HOST: 0.0.0.0
+      MEMOHUB_PORT: "8765"
+      MEMOHUB_POSTGRES_DSN: postgresql://${MEMOHUB_PG_USER:-memohub}:${MEMOHUB_PG_PASSWORD:-memohub}@postgres:5432/${MEMOHUB_PG_DB:-memohub}
+      MEMOHUB_API_KEY: ${MEMOHUB_API_KEY:-}
+      MEMOHUB_LLM_BASE_URL: ${MEMOHUB_LLM_BASE_URL:-https://api.deepseek.com/v1}
+      MEMOHUB_LLM_API_KEY: ${MEMOHUB_LLM_API_KEY:-}
+      MEMOHUB_LLM_MODEL: ${MEMOHUB_LLM_MODEL:-deepseek-chat}
+      MEMOHUB_EMBEDDING_BASE_URL: ${MEMOHUB_EMBEDDING_BASE_URL:-https://api.siliconflow.cn/v1}
+      MEMOHUB_EMBEDDING_API_KEY: ${MEMOHUB_EMBEDDING_API_KEY:-}
+      MEMOHUB_EMBEDDING_MODEL: ${MEMOHUB_EMBEDDING_MODEL:-BAAI/bge-m3}
+      MEMOHUB_EMBEDDING_DIM: ${MEMOHUB_EMBEDDING_DIM:-1024}
+    ports:
+      - "${MEMOHUB_PORT:-8765}:8765"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  memohub-mcp:
+    build: .
+    profiles: ["mcp"]
+    restart: unless-stopped
+    depends_on:
+      memohub-api:
+        condition: service_healthy
+    command: ["memohub-mcp", "--transport", "streamable-http", "--host", "0.0.0.0", "--port", "8766", "--path", "/mcp"]
+    environment:
+      PYTHONUTF8: "1"
+      MEMOHUB_URL: http://memohub-api:8765
+      MEMOHUB_API_KEY: ${MEMOHUB_API_KEY:-}
+      MEMOHUB_TENANT_ID: ${MEMOHUB_TENANT_ID:-local}
+      MEMOHUB_SPACE_ID: ${MEMOHUB_SPACE_ID:-personal:owner}
+      MEMOHUB_USER_ID: ${MEMOHUB_USER_ID:-owner}
+      MEMOHUB_AGENT_ID: ${MEMOHUB_AGENT_ID:-mcp-client}
+    ports:
+      - "127.0.0.1:${MEMOHUB_MCP_PORT:-8766}:8766"
+
 volumes:
   memohub_pgdata:
     name: memohub_pgdata

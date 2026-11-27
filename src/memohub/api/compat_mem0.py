@@ -49,6 +49,136 @@ class Mem0ListPayload(BaseModel):
     page_size: int | None = Field(default=None, ge=1, le=500)
 
 
+class Mem0PingResponse(BaseModel):
+    status: str = Field(description="Compatibility endpoint status.", examples=["ok"])
+    user_email: str = Field(description="Caller user ID mapped from `X-User-Id`.")
+    org_id: str = Field(description="Caller tenant ID mapped from `X-Tenant-Id`.")
+    project_id: str = Field(description="Resolved default personal space identifier.")
+
+
+class Mem0AddResultItem(BaseModel):
+    id: str = Field(description="Persisted L0 source identifier (`source_id`).")
+    event: str = Field(description="Async ingestion status.", examples=["ACCEPTED"])
+    operation_id: str = Field(description="Per-user extraction buffer operation ID.")
+
+
+class Mem0AddResponse(BaseModel):
+    results: list[Mem0AddResultItem] = Field(description="Accepted memory ingestion records.")
+
+
+class Mem0ItemMetadata(BaseModel):
+    visibility: str = Field(
+        description="Four-tier ACL visibility (`private`, `team`, `restricted`, `agent`)."
+    )
+    fact_type: str = Field(
+        description="Extracted fact category (`world`, `experience`, `preference`, `procedure`)."
+    )
+    valid_from: str = Field(description="ISO-8601 event validity start timestamp.")
+    valid_to: str | None = Field(
+        default=None,
+        description="ISO-8601 event invalidation timestamp (`null` while active).",
+    )
+    confidence: float = Field(description="Extraction confidence score.")
+    proof_count: int = Field(description="Number of supporting L0 evidence records.")
+    status: str = Field(description="Lifecycle status (`active`, `invalidated`, `deleted`).")
+
+
+class Mem0MemoryItem(BaseModel):
+    id: str = Field(description="Unique memory item identifier.")
+    memory: str = Field(description="Canonical extracted memory text.")
+    uri: str = Field(description="Normalized `mem://` directory URI.")
+    user_id: str = Field(description="Subject/owner user identifier.")
+    agent_id: str = Field(description="Originating agent identifier.")
+    hash: str = Field(description="MD5 content hash for deduplication.")
+    created_at: str = Field(description="ISO-8601 system ingestion timestamp.")
+    updated_at: str = Field(description="ISO-8601 last update or expiration timestamp.")
+    metadata: Mem0ItemMetadata = Field(description="Governance and bi-temporal metadata.")
+
+
+class Mem0SearchResponse(BaseModel):
+    results: list[Mem0MemoryItem] = Field(description="Ranked matching memory items.")
+
+
+class Mem0ListResponse(BaseModel):
+    results: list[Mem0MemoryItem] = Field(description="Matching memory items without pagination.")
+
+
+class Mem0PaginatedListResponse(BaseModel):
+    count: int = Field(description="Total number of matching memory items across all pages.")
+    next: str | None = Field(default=None, description="Query string for the next page, if any.")
+    previous: str | None = Field(
+        default=None,
+        description="Query string for the previous or clamped last valid page, if any.",
+    )
+    results: list[Mem0MemoryItem] = Field(description="Memory items for the requested page slice.")
+
+
+class Mem0DeleteAllResponse(BaseModel):
+    message: str = Field(description="Cascade deletion confirmation message.")
+    user_id: str = Field(description="Target subject user ID erased.")
+    space_id: str = Field(description="Target space ID erased.")
+    erased: dict[str, int] = Field(description="Per-store deletion counts.")
+
+
+class Mem0RevisionItem(BaseModel):
+    id: str = Field(description="Revision audit identifier.")
+    memory_id: str = Field(description="Target memory item identifier.")
+    action: str = Field(
+        description="Mutation action (`created`, `reinforced`, `invalidated`, etc.)."
+    )
+    event: str = Field(description="Mem0-compatible event alias matching `action`.")
+    reason: str = Field(description="Human-readable audit reason.")
+    actor_id: str = Field(description="Actor identifier recording the change.")
+    old_memory: str | None = Field(default=None, description="Previous text before mutation.")
+    new_memory: str | None = Field(default=None, description="Updated text after mutation.")
+    before: dict[str, Any] | None = Field(default=None, description="Pre-mutation JSON snapshot.")
+    after: dict[str, Any] | None = Field(default=None, description="Post-mutation JSON snapshot.")
+    created_at: str = Field(description="ISO-8601 revision timestamp.")
+
+
+class Mem0DeleteResponse(BaseModel):
+    message: str = Field(description="Invalidation confirmation message.")
+    id: str = Field(description="Invalidated memory item identifier.")
+
+
+class Mem0ErrorResponse(BaseModel):
+    detail: str = Field(description="Human-readable error detail.")
+
+
+class Mem0WriteBlockedResponse(BaseModel):
+    detail: str = Field(description="WriteGuard rejection reason.")
+    matched_rules: list[str] = Field(
+        default_factory=list,
+        description="WriteGuard rules triggered by the rejected input.",
+    )
+
+
+_COMPAT_ERR_401: dict[str, Any] = {
+    "model": Mem0ErrorResponse,
+    "description": "Invalid or missing Team API key (`Authorization: Token` or `Bearer`).",
+}
+_COMPAT_ERR_403: dict[str, Any] = {
+    "model": Mem0ErrorResponse,
+    "description": "Access denied by ACL or subject ownership checks.",
+}
+_COMPAT_ERR_404: dict[str, Any] = {
+    "model": Mem0ErrorResponse,
+    "description": "Memory item not found or inaccessible under caller ACL.",
+}
+_COMPAT_ERR_422: dict[str, Any] = {
+    "model": Mem0ErrorResponse,
+    "description": "Invalid Mem0 filter/query parameters.",
+}
+_COMPAT_ERR_422_GUARD: dict[str, Any] = {
+    "model": Mem0WriteBlockedResponse,
+    "description": "Rejected by WriteGuard (prompt injection) or invalid input.",
+}
+_COMPAT_ERR_503: dict[str, Any] = {
+    "model": Mem0ErrorResponse,
+    "description": "Missing required cloud LLM or Embedding API configuration.",
+}
+
+
 def _validate_non_blank(value: str | None, field_name: str) -> str | None:
     if value is None:
         return None
@@ -151,7 +281,13 @@ def _paginate_results(
     start = (eff_page - 1) * eff_page_size
     end = start + eff_page_size
     next_link = f"?page={eff_page + 1}&page_size={eff_page_size}" if end < total else None
-    prev_link = f"?page={eff_page - 1}&page_size={eff_page_size}" if eff_page > 1 else None
+    if eff_page <= 1 or total == 0:
+        prev_link = None
+    elif start >= total:
+        last_valid_page = max(1, (total - 1) // eff_page_size + 1)
+        prev_link = f"?page={last_valid_page}&page_size={eff_page_size}"
+    else:
+        prev_link = f"?page={eff_page - 1}&page_size={eff_page_size}"
     return {
         "count": total,
         "next": next_link,
@@ -257,8 +393,17 @@ def build_mem0_router(get_engine_dep, get_ctx_dep) -> APIRouter:
             items = [item for item in items if item.agent_id == target_agent]
         return _paginate_results([_format_mem0_item(item) for item in items], page, page_size)
 
-    @router.get("/v1/ping")
-    @router.get("/v1/ping/", include_in_schema=False)
+    @router.get(
+        "/v1/ping",
+        response_model=Mem0PingResponse,
+        summary="Mem0 compatibility ping and caller identity",
+        description=(
+            "Verify API reachability and inspect resolved tenant/user/default personal space "
+            "for Mem0 SDK clients."
+        ),
+        responses={401: _COMPAT_ERR_401},
+    )
+    @router.get("/v1/ping/", response_model=Mem0PingResponse, include_in_schema=False)
     async def ping(ctx: Annotated[RequestContext, Depends(get_ctx_dep)]) -> dict[str, str]:
         return {
             "status": "ok",
@@ -267,10 +412,38 @@ def build_mem0_router(get_engine_dep, get_ctx_dep) -> APIRouter:
             "project_id": f"personal:{ctx.user_id}",
         }
 
-    @router.post("/v1/memories")
-    @router.post("/v1/memories/", include_in_schema=False)
-    @router.post("/v3/memories/add")
-    @router.post("/v3/memories/add/", include_in_schema=False)
+    @router.post(
+        "/v1/memories",
+        response_model=Mem0AddResponse,
+        summary="Add memories (Mem0 v1)",
+        description=(
+            "Queue string or chat-turn messages through WriteGuard into the per-user L0 extraction "
+            "buffer (`200` Mem0 wire payload with `ACCEPTED` operation ID)."
+        ),
+        responses={
+            401: _COMPAT_ERR_401,
+            403: _COMPAT_ERR_403,
+            422: _COMPAT_ERR_422_GUARD,
+            503: _COMPAT_ERR_503,
+        },
+    )
+    @router.post("/v1/memories/", response_model=Mem0AddResponse, include_in_schema=False)
+    @router.post(
+        "/v3/memories/add",
+        response_model=Mem0AddResponse,
+        summary="Add memories (Mem0 SDK v3)",
+        description=(
+            "Mem0 SDK v3 ingestion route delegating to `MemoHubEngine.retain` with WriteGuard "
+            "PII redaction and prompt-injection enforcement."
+        ),
+        responses={
+            401: _COMPAT_ERR_401,
+            403: _COMPAT_ERR_403,
+            422: _COMPAT_ERR_422_GUARD,
+            503: _COMPAT_ERR_503,
+        },
+    )
+    @router.post("/v3/memories/add/", response_model=Mem0AddResponse, include_in_schema=False)
     async def add_memories(
         payload: Mem0AddPayload,
         engine: Annotated[Any, Depends(get_engine_dep)],
@@ -278,10 +451,32 @@ def build_mem0_router(get_engine_dep, get_ctx_dep) -> APIRouter:
     ) -> dict[str, Any]:
         return await _do_add(payload, engine, ctx)
 
-    @router.post("/v1/memories/search")
-    @router.post("/v1/memories/search/", include_in_schema=False)
-    @router.post("/v3/memories/search")
-    @router.post("/v3/memories/search/", include_in_schema=False)
+    @router.post(
+        "/v1/memories/search",
+        response_model=Mem0SearchResponse,
+        summary="Search memories (Mem0 v1)",
+        description=(
+            "Run hybrid vector + Chinese BM25 recall with bi-temporal `as_of` and SQL-pushed "
+            "four-tier ACL enforcement, formatted as Mem0 v1 items."
+        ),
+        responses={401: _COMPAT_ERR_401, 422: _COMPAT_ERR_422, 503: _COMPAT_ERR_503},
+    )
+    @router.post(
+        "/v1/memories/search/", response_model=Mem0SearchResponse, include_in_schema=False
+    )
+    @router.post(
+        "/v3/memories/search",
+        response_model=Mem0SearchResponse,
+        summary="Search memories with structured filters (Mem0 SDK v3)",
+        description=(
+            "Mem0 SDK v3 hybrid recall supporting nested `AND`/`OR` `filters`, `top_k`, and "
+            "`as_of` historical replay under SQL-level tenant/ACL isolation."
+        ),
+        responses={401: _COMPAT_ERR_401, 422: _COMPAT_ERR_422, 503: _COMPAT_ERR_503},
+    )
+    @router.post(
+        "/v3/memories/search/", response_model=Mem0SearchResponse, include_in_schema=False
+    )
     async def search_memories(
         payload: Mem0SearchPayload,
         engine: Annotated[Any, Depends(get_engine_dep)],
@@ -289,8 +484,22 @@ def build_mem0_router(get_engine_dep, get_ctx_dep) -> APIRouter:
     ) -> dict[str, Any]:
         return await _do_search(payload, engine, ctx)
 
-    @router.get("/v1/memories")
-    @router.get("/v1/memories/", include_in_schema=False)
+    @router.get(
+        "/v1/memories",
+        response_model=Mem0PaginatedListResponse | Mem0ListResponse,
+        summary="List memories (Mem0 v1)",
+        description=(
+            "List visible memories under a target space and optional `uri_prefix`/`as_of`. "
+            "Returns `{results}` when unpaginated or `{count, next, previous, results}` when "
+            "`page`/`page_size` is supplied."
+        ),
+        responses={401: _COMPAT_ERR_401, 422: _COMPAT_ERR_422},
+    )
+    @router.get(
+        "/v1/memories/",
+        response_model=Mem0PaginatedListResponse | Mem0ListResponse,
+        include_in_schema=False,
+    )
     async def list_memories_v1(
         engine: Annotated[Any, Depends(get_engine_dep)],
         ctx: Annotated[RequestContext, Depends(get_ctx_dep)],
@@ -316,8 +525,21 @@ def build_mem0_router(get_engine_dep, get_ctx_dep) -> APIRouter:
             page_size=page_size,
         )
 
-    @router.post("/v3/memories")
-    @router.post("/v3/memories/", include_in_schema=False)
+    @router.post(
+        "/v3/memories",
+        response_model=Mem0PaginatedListResponse | Mem0ListResponse,
+        summary="List memories with structured filters (Mem0 SDK v3)",
+        description=(
+            "Mem0 SDK v3 POST listing endpoint supporting nested `AND`/`OR` `filters`, `as_of`, "
+            "and bounded pagination."
+        ),
+        responses={401: _COMPAT_ERR_401, 422: _COMPAT_ERR_422},
+    )
+    @router.post(
+        "/v3/memories/",
+        response_model=Mem0PaginatedListResponse | Mem0ListResponse,
+        include_in_schema=False,
+    )
     async def list_memories_v3(
         engine: Annotated[Any, Depends(get_engine_dep)],
         ctx: Annotated[RequestContext, Depends(get_ctx_dep)],
@@ -340,8 +562,17 @@ def build_mem0_router(get_engine_dep, get_ctx_dep) -> APIRouter:
             page_size=req.page_size if req.page_size is not None else page_size,
         )
 
-    @router.delete("/v1/memories")
-    @router.delete("/v1/memories/", include_in_schema=False)
+    @router.delete(
+        "/v1/memories",
+        response_model=Mem0DeleteAllResponse,
+        summary="Cascade erase subject memories (Mem0 v1)",
+        description=(
+            "Cascade-erase all L0 sources, L1 facts, vectors, FTS entries, provenance, revisions, "
+            "profile, and Personal Markdown projections for a subject."
+        ),
+        responses={401: _COMPAT_ERR_401, 403: _COMPAT_ERR_403, 422: _COMPAT_ERR_422},
+    )
+    @router.delete("/v1/memories/", response_model=Mem0DeleteAllResponse, include_in_schema=False)
     async def delete_all_memories(
         engine: Annotated[Any, Depends(get_engine_dep)],
         ctx: Annotated[RequestContext, Depends(get_ctx_dep)],
@@ -362,8 +593,14 @@ def build_mem0_router(get_engine_dep, get_ctx_dep) -> APIRouter:
             "erased": counts,
         }
 
-    @router.get("/v1/memories/{memory_id}")
-    @router.get("/v1/memories/{memory_id}/", include_in_schema=False)
+    @router.get(
+        "/v1/memories/{memory_id}",
+        response_model=Mem0MemoryItem,
+        summary="Get memory item (Mem0 v1)",
+        description="Fetch a single memory item formatted in Mem0 wire shape, enforcing ACL.",
+        responses={401: _COMPAT_ERR_401, 404: _COMPAT_ERR_404},
+    )
+    @router.get("/v1/memories/{memory_id}/", response_model=Mem0MemoryItem, include_in_schema=False)
     async def get_memory(
         memory_id: str,
         engine: Annotated[Any, Depends(get_engine_dep)],
@@ -374,8 +611,18 @@ def build_mem0_router(get_engine_dep, get_ctx_dep) -> APIRouter:
             raise HTTPException(status_code=404, detail="Memory not found")
         return _format_mem0_item(item)
 
-    @router.get("/v1/memories/{memory_id}/history")
-    @router.get("/v1/memories/{memory_id}/history/", include_in_schema=False)
+    @router.get(
+        "/v1/memories/{memory_id}/history",
+        response_model=list[Mem0RevisionItem],
+        summary="Get memory revision history (Mem0 v1)",
+        description="Return ACL-filtered audit revision trail for a memory item in Mem0 shape.",
+        responses={401: _COMPAT_ERR_401},
+    )
+    @router.get(
+        "/v1/memories/{memory_id}/history/",
+        response_model=list[Mem0RevisionItem],
+        include_in_schema=False,
+    )
     async def get_memory_history(
         memory_id: str,
         engine: Annotated[Any, Depends(get_engine_dep)],
@@ -384,8 +631,19 @@ def build_mem0_router(get_engine_dep, get_ctx_dep) -> APIRouter:
         revisions = await engine.get_revisions(ctx, memory_id)
         return [_format_mem0_revision(rev) for rev in revisions]
 
-    @router.delete("/v1/memories/{memory_id}")
-    @router.delete("/v1/memories/{memory_id}/", include_in_schema=False)
+    @router.delete(
+        "/v1/memories/{memory_id}",
+        response_model=Mem0DeleteResponse,
+        summary="Invalidate single memory item (Mem0 v1)",
+        description=(
+            "Soft-invalidate a memory item at current UTC time and record an audit revision "
+            "while preserving bi-temporal `as_of` replay."
+        ),
+        responses={401: _COMPAT_ERR_401, 404: _COMPAT_ERR_404},
+    )
+    @router.delete(
+        "/v1/memories/{memory_id}/", response_model=Mem0DeleteResponse, include_in_schema=False
+    )
     async def delete_memory(
         memory_id: str,
         engine: Annotated[Any, Depends(get_engine_dep)],

@@ -2,12 +2,13 @@
 
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Any
 
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from memohub import __version__
 from memohub.api.compat_mem0 import build_mem0_router
@@ -31,10 +32,58 @@ from memohub.models import (
     RequestContext,
     RetainRequest,
     RetainResponse,
+    UriNode,
     UriTier,
     UserProfile,
 )
 from memohub.storage import PostgresRepository, SqliteRepository
+
+OPENAPI_TAGS: list[dict[str, Any]] = [
+    {
+        "name": "health",
+        "description": (
+            "Service liveness, active runtime profile (`personal` or `team`), and version."
+        ),
+    },
+    {
+        "name": "memory-core",
+        "description": (
+            "Async 202 ingestion (`retain`), hybrid Vector + Chinese BM25 search (`recall`), "
+            "and item lookup."
+        ),
+    },
+    {
+        "name": "profile",
+        "description": (
+            "Dual-layer UserProfile fast-path read and update (`static_facts` and "
+            "`dynamic_context`)."
+        ),
+    },
+    {
+        "name": "uri",
+        "description": (
+            "Progressive `mem://` virtual directory listing and L0/L1/L2 views with "
+            "bi-temporal `as_of`."
+        ),
+    },
+    {
+        "name": "governance",
+        "description": (
+            "Four-tier ACL management, L0 provenance, revision audit trails, invalidation, "
+            "and GDPR erasure."
+        ),
+    },
+    {
+        "name": "personal-md",
+        "description": "Validated Personal-mode Markdown projection sync back into DB truth.",
+    },
+    {
+        "name": "mem0-compat",
+        "description": (
+            "Thin Mem0 v1 / SDK v3 compatibility router delegating exclusively to `MemoHubEngine`."
+        ),
+    },
+]
 
 
 def _create_engine() -> MemoHubEngine:
@@ -67,7 +116,7 @@ def get_engine() -> MemoHubEngine:
 
 def get_request_context(
     request: Request,
-    authorization: str | None = Header(default=None),
+    authorization: str | None = Header(default=None, include_in_schema=False),
     x_tenant_id: str = Header(default="local"),
     x_user_id: str = Header(default="owner"),
     x_agent_id: str = Header(default="default"),
@@ -100,7 +149,20 @@ async def lifespan(app: FastAPI):
             _engine = None
 
 
-app = FastAPI(title="MemoHub Core API", version=__version__, lifespan=lifespan)
+app = FastAPI(
+    title="MemoHub Core API",
+    summary="Unified governable memory platform (Personal SQLite & Team/Infra PostgreSQL)",
+    description=(
+        "MemoHub unified memory middleware featuring Single Core Dual Profile "
+        "(Personal SQLite + sqlite-vec + jieba FTS5 + local Markdown projection, and "
+        "Team/Infra PostgreSQL + pgvector + Chinese FTS + FORCE RLS), WriteGuard PII/injection "
+        "defense, DB-backed per-user extraction buffer, bi-temporal `as_of` replay, "
+        "four-tier ACL, progressive `mem://` URI views, and Mem0 v1/v3 compatibility."
+    ),
+    version=__version__,
+    openapi_tags=OPENAPI_TAGS,
+    lifespan=lifespan,
+)
 app.include_router(build_mem0_router(get_engine, get_request_context))
 
 
@@ -128,20 +190,119 @@ async def handle_invalid_input_error(_request: Request, exc: InvalidInputError) 
 
 
 class InvalidatePayload(BaseModel):
-    valid_to: datetime | None = None
-    reason: str = ""
+    valid_to: datetime | None = Field(
+        default=None,
+        description="Event-time invalidation cutoff (defaults to current UTC timestamp).",
+    )
+    reason: str = Field(default="", description="Audit reason recorded in memory_revisions.")
 
 
-@app.get("/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok", "mode": settings.mode, "version": __version__}
+class HealthResponse(BaseModel):
+    status: str = Field(description="Service health indicator.", examples=["ok"])
+    mode: str = Field(
+        description="Active deployment profile (`personal` or `team`).",
+        examples=["personal"],
+    )
+    version: str = Field(description="MemoHub package version string.", examples=[__version__])
+
+
+class UriListResponse(BaseModel):
+    uri: str = Field(description="Normalized `mem://` directory URI listed.")
+    nodes: list[UriNode] = Field(description="Visible child directory and file nodes under `uri`.")
+
+
+class UriReadResponse(BaseModel):
+    uri: str = Field(description="Normalized `mem://` URI read.")
+    tier: str = Field(description="Progressive detail tier rendered (`L0`, `L1`, or `L2`).")
+    content: str = Field(description="Rendered Markdown or text payload for the requested tier.")
+
+
+class InvalidateResponse(BaseModel):
+    invalidated: bool = Field(description="Whether the memory item was soft-invalidated.")
+
+
+class EraseSubjectResponse(BaseModel):
+    subject_id: str = Field(description="Target subject identifier erased across layers.")
+    erased: dict[str, int] = Field(
+        description="Per-store deletion counts across DB tables and Personal Markdown files."
+    )
+
+
+class ErrorResponse(BaseModel):
+    detail: str = Field(description="Human-readable error explanation.")
+
+
+class WriteBlockedErrorResponse(BaseModel):
+    detail: str = Field(description="WriteGuard rejection reason.")
+    matched_rules: list[str] = Field(
+        default_factory=list,
+        description="WriteGuard rule identifiers triggered by the payload.",
+    )
+
+
+_ERR_401: dict[str, Any] = {
+    "model": ErrorResponse,
+    "description": (
+        "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+    ),
+}
+_ERR_403: dict[str, Any] = {
+    "model": ErrorResponse,
+    "description": "Access denied by four-tier ACL, subject ownership, or mode restriction.",
+}
+_ERR_404: dict[str, Any] = {
+    "model": ErrorResponse,
+    "description": "Target memory item not found or invisible under caller ACL.",
+}
+_ERR_422: dict[str, Any] = {
+    "model": ErrorResponse,
+    "description": "Invalid request payload, URI syntax, or query parameter.",
+}
+_ERR_422_GUARD: dict[str, Any] = {
+    "model": WriteBlockedErrorResponse,
+    "description": "Blocked by WriteGuard (prompt injection) or invalid input.",
+}
+_ERR_503: dict[str, Any] = {
+    "model": ErrorResponse,
+    "description": "Missing required cloud LLM or Embedding API configuration.",
+}
+
+
+@app.get(
+    "/health",
+    tags=["health"],
+    response_model=HealthResponse,
+    summary="Health and runtime mode probe",
+    description=(
+        "Return service liveness status, active deployment mode (`personal` or `team`), "
+        "and version."
+    ),
+)
+async def health() -> HealthResponse:
+    return HealthResponse(status="ok", mode=settings.mode, version=__version__)
 
 
 EngineDep = Annotated[MemoHubEngine, Depends(get_engine)]
 ContextDep = Annotated[RequestContext, Depends(get_request_context)]
 
 
-@app.post("/v1/spaces/{space_id}/retain", status_code=202, response_model=RetainResponse)
+@app.post(
+    "/v1/spaces/{space_id}/retain",
+    status_code=202,
+    tags=["memory-core"],
+    response_model=RetainResponse,
+    summary="Queue memory source for buffered extraction",
+    description=(
+        "Run synchronous WriteGuard PII redaction and prompt-injection checks, persist the L0 "
+        "source with MD5 deduplication, and enqueue it in the DB-backed per-user extraction buffer."
+    ),
+    responses={
+        401: _ERR_401,
+        403: _ERR_403,
+        422: _ERR_422_GUARD,
+        503: _ERR_503,
+    },
+)
 async def retain(
     space_id: str,
     req: RetainRequest,
@@ -151,7 +312,17 @@ async def retain(
     return await engine.retain(ctx, space_id, req)
 
 
-@app.get("/v1/spaces/{space_id}/profile/{subject_id}", response_model=UserProfile)
+@app.get(
+    "/v1/spaces/{space_id}/profile/{subject_id}",
+    tags=["profile"],
+    response_model=UserProfile,
+    summary="Read dual-layer UserProfile fast path",
+    description=(
+        "Fetch precomputed static facts and dynamic context for `subject_id` in `space_id` "
+        "(ACL-isolated; returns an empty profile envelope when unauthorized or absent)."
+    ),
+    responses={401: _ERR_401, 422: _ERR_422},
+)
 async def get_profile(
     space_id: str,
     subject_id: str,
@@ -161,7 +332,17 @@ async def get_profile(
     return await engine.get_profile(ctx, space_id, subject_id)
 
 
-@app.put("/v1/spaces/{space_id}/profile/{subject_id}", response_model=UserProfile)
+@app.put(
+    "/v1/spaces/{space_id}/profile/{subject_id}",
+    tags=["profile"],
+    response_model=UserProfile,
+    summary="Update dual-layer UserProfile",
+    description=(
+        "Guard, merge or replace `static_facts` and `dynamic_context`, persist the profile in DB "
+        "truth, and sync Personal-mode local Markdown views when applicable."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422_GUARD},
+)
 async def update_profile(
     space_id: str,
     subject_id: str,
@@ -172,7 +353,17 @@ async def update_profile(
     return await engine.update_profile(ctx, space_id, subject_id, req)
 
 
-@app.post("/v1/personal/md/sync", response_model=MdSyncResponse)
+@app.post(
+    "/v1/personal/md/sync",
+    tags=["personal-md"],
+    response_model=MdSyncResponse,
+    summary="Sync edited Personal persona.md back to DB",
+    description=(
+        "Validate human edits to a Personal-mode `persona.md` file, apply WriteGuard bullet "
+        "sanitization, persist the updated L0 manual source and profile, and re-project Markdown."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422_GUARD},
+)
 async def sync_personal_md(
     req: MdSyncRequest,
     engine: EngineDep,
@@ -182,7 +373,17 @@ async def sync_personal_md(
     return await engine.sync_from_personal_md(ctx, req.space_id, target_subject)
 
 
-@app.post("/v1/spaces/{space_id}/acl", response_model=AclEntry)
+@app.post(
+    "/v1/spaces/{space_id}/acl",
+    tags=["governance"],
+    response_model=AclEntry,
+    summary="Grant or update space/URI-prefix ACL entry",
+    description=(
+        "Create or update an explicit ACL permission (`read`, `write`, `admin`) for a principal "
+        "on `space_id` and `resource_uri_prefix`. Requires admin role or space ownership."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422},
+)
 async def grant_acl(
     space_id: str,
     req: AclGrantRequest,
@@ -192,7 +393,16 @@ async def grant_acl(
     return await engine.grant_acl(ctx, space_id, req)
 
 
-@app.get("/v1/spaces/{space_id}/acl", response_model=list[AclEntry])
+@app.get(
+    "/v1/spaces/{space_id}/acl",
+    tags=["governance"],
+    response_model=list[AclEntry],
+    summary="List ACL entries for a space",
+    description=(
+        "Return explicit ACL grants on `space_id` (requires admin role or space ownership)."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422},
+)
 async def list_acl(
     space_id: str,
     engine: EngineDep,
@@ -201,7 +411,18 @@ async def list_acl(
     return await engine.list_acl(ctx, space_id)
 
 
-@app.post("/v1/spaces/{space_id}/recall", response_model=RecallResponse)
+@app.post(
+    "/v1/spaces/{space_id}/recall",
+    tags=["memory-core"],
+    response_model=RecallResponse,
+    summary="Hybrid Vector + Chinese BM25 recall",
+    description=(
+        "Execute SQL-level ACL-enforced RRF hybrid search (vector similarity + jieba FTS), "
+        "optional fast-path `UserProfile` inclusion, bi-temporal `as_of` replay, and token budget "
+        "assembly with timeout degradation."
+    ),
+    responses={401: _ERR_401, 422: _ERR_422, 503: _ERR_503},
+)
 async def recall(
     space_id: str,
     req: RecallRequest,
@@ -211,19 +432,39 @@ async def recall(
     return await engine.recall(ctx, space_id, req)
 
 
-@app.get("/v1/uri/ls")
+@app.get(
+    "/v1/uri/ls",
+    tags=["uri"],
+    response_model=UriListResponse,
+    summary="List mem:// virtual directory children",
+    description=(
+        "Enumerate ACL-visible virtual child directories and leaf memory nodes under a `mem://` "
+        "URI prefix, optionally evaluated at historical timestamp `as_of`."
+    ),
+    responses={401: _ERR_401, 422: _ERR_422},
+)
 async def list_uri(
     space_id: Annotated[str, Query()],
     engine: EngineDep,
     ctx: ContextDep,
     uri: Annotated[str, Query()] = "mem://",
     as_of: Annotated[datetime | None, Query()] = None,
-) -> dict[str, object]:
+) -> UriListResponse:
     nodes = await engine.list_uri(ctx, space_id, uri, as_of=as_of)
-    return {"uri": uri, "nodes": [n.model_dump() for n in nodes]}
+    return UriListResponse(uri=uri, nodes=nodes)
 
 
-@app.get("/v1/uri/read")
+@app.get(
+    "/v1/uri/read",
+    tags=["uri"],
+    response_model=UriReadResponse,
+    summary="Read progressive L0/L1/L2 mem:// URI view",
+    description=(
+        "Render progressive `L0` (one-line `.abstract`), `L1` (structured `.overview`), or `L2` "
+        "(full text + provenance) views for a `mem://` URI under strict ACL and `as_of` filters."
+    ),
+    responses={401: _ERR_401, 422: _ERR_422},
+)
 async def read_uri(
     space_id: Annotated[str, Query()],
     engine: EngineDep,
@@ -231,12 +472,21 @@ async def read_uri(
     uri: Annotated[str, Query()] = "mem://",
     tier: Annotated[UriTier, Query()] = UriTier.L1,
     as_of: Annotated[datetime | None, Query()] = None,
-) -> dict[str, str]:
+) -> UriReadResponse:
     content = await engine.browse_uri(ctx, space_id, uri, tier, as_of=as_of)
-    return {"uri": uri, "tier": tier.value, "content": content}
+    return UriReadResponse(uri=uri, tier=tier.value, content=content)
 
 
-@app.get("/v1/memories/{memory_id}", response_model=MemoryItem)
+@app.get(
+    "/v1/memories/{memory_id}",
+    tags=["memory-core"],
+    response_model=MemoryItem,
+    summary="Get single memory item by ID",
+    description=(
+        "Fetch a single non-deleted memory item enforcing tenant isolation and four-tier ACL."
+    ),
+    responses={401: _ERR_401, 404: _ERR_404},
+)
 async def get_memory(
     memory_id: str,
     engine: EngineDep,
@@ -248,7 +498,14 @@ async def get_memory(
     return item
 
 
-@app.get("/v1/memories/{memory_id}/provenance", response_model=list[MemorySource])
+@app.get(
+    "/v1/memories/{memory_id}/provenance",
+    tags=["governance"],
+    response_model=list[MemorySource],
+    summary="Get L0 provenance sources for a memory item",
+    description="Return ACL-verified L0 `MemorySource` records supporting a derived memory item.",
+    responses={401: _ERR_401},
+)
 async def get_memory_provenance(
     memory_id: str,
     engine: EngineDep,
@@ -257,7 +514,14 @@ async def get_memory_provenance(
     return await engine.get_provenance(ctx, memory_id)
 
 
-@app.get("/v1/memories/{memory_id}/revisions", response_model=list[MemoryRevision])
+@app.get(
+    "/v1/memories/{memory_id}/revisions",
+    tags=["governance"],
+    response_model=list[MemoryRevision],
+    summary="Get audit revision history for a memory item",
+    description="Return chronological `MemoryRevision` audit entries visible to the caller.",
+    responses={401: _ERR_401},
+)
 async def get_memory_revisions(
     memory_id: str,
     engine: EngineDep,
@@ -266,29 +530,104 @@ async def get_memory_revisions(
     return await engine.get_revisions(ctx, memory_id)
 
 
-@app.post("/v1/memories/{memory_id}:invalidate")
+@app.post(
+    "/v1/memories/{memory_id}:invalidate",
+    tags=["governance"],
+    response_model=InvalidateResponse,
+    summary="Bi-temporally invalidate a memory item",
+    description=(
+        "Mark an active memory item `invalidated` at `valid_to` (preserving historical `as_of` "
+        "replay), record an audit revision, and resync Personal Markdown projections if active."
+    ),
+    responses={401: _ERR_401, 404: _ERR_404, 422: _ERR_422},
+)
 async def invalidate_memory(
     memory_id: str,
     payload: InvalidatePayload,
     engine: EngineDep,
     ctx: ContextDep,
-) -> dict[str, bool]:
+) -> InvalidateResponse:
     ts = payload.valid_to or datetime.now(UTC)
     ok = await engine.invalidate(ctx, memory_id, ts, payload.reason)
     if not ok:
         raise HTTPException(status_code=404, detail="Memory not found")
-    return {"invalidated": True}
+    return InvalidateResponse(invalidated=True)
 
 
-@app.delete("/v1/subjects/{subject_id}/erasure")
+@app.delete(
+    "/v1/subjects/{subject_id}/erasure",
+    tags=["governance"],
+    response_model=EraseSubjectResponse,
+    summary="Cascade erase subject memories (GDPR/compliance)",
+    description=(
+        "Transactionally erase all L0 sources, L1 facts, vector rows, FTS entries, provenance, "
+        "revisions, dual-layer profile, and Personal Markdown files for `subject_id`."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422},
+)
 async def erase_subject(
     subject_id: str,
     engine: EngineDep,
     ctx: ContextDep,
     space_id: Annotated[str | None, Query()] = None,
-) -> dict[str, object]:
+) -> EraseSubjectResponse:
     counts = await engine.erase_subject(ctx, space_id, subject_id)
-    return {"subject_id": subject_id, "erased": counts}
+    return EraseSubjectResponse(subject_id=subject_id, erased=counts)
+
+
+def _custom_openapi() -> dict[str, Any]:
+    if app.openapi_schema:
+        return app.openapi_schema
+    schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        summary=app.summary,
+        description=app.description,
+        openapi_version=app.openapi_version,
+        tags=app.openapi_tags,
+        routes=app.routes,
+    )
+    components = schema.setdefault("components", {})
+    security_schemes = components.setdefault("securitySchemes", {})
+    security_schemes["BearerAuth"] = {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "API Key",
+        "description": (
+            "Team/Infra authentication via `Authorization: Bearer <MEMOHUB_API_KEY>`. "
+            "Enforced on `/v1/*` and accepted on `/compat/mem0/*` when `MEMOHUB_MODE=team` "
+            "and `MEMOHUB_API_KEY` is configured."
+        ),
+    }
+    security_schemes["Mem0TokenAuth"] = {
+        "type": "apiKey",
+        "in": "header",
+        "name": "Authorization",
+        "description": (
+            "Mem0 SDK compatibility header `Authorization: Token <MEMOHUB_API_KEY>`. "
+            "Accepted on `/compat/mem0/*` in Team mode."
+        ),
+    }
+    for path, path_item in schema.get("paths", {}).items():
+        if not isinstance(path_item, dict):
+            continue
+        if path.startswith("/v1/"):
+            sec: list[dict[str, list[str]]] | None = [{"BearerAuth": []}]
+        elif path.startswith("/compat/mem0/"):
+            sec = [{"BearerAuth": []}, {"Mem0TokenAuth": []}]
+        else:
+            sec = None
+        if sec is not None:
+            for method, operation in path_item.items():
+                if method.lower() in {"get", "post", "put", "patch", "delete"} and isinstance(
+                    operation, dict
+                ):
+                    operation.setdefault("security", sec)
+    app.openapi_schema = schema
+    return app.openapi_schema
+
+
+app.openapi = _custom_openapi  # type: ignore[method-assign]
 
 
 def main() -> None:

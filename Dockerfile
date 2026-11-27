@@ -1,0 +1,30 @@
+# syntax=docker/dockerfile:1
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONUTF8=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy \
+    UV_NO_CACHE=1 \
+    UV_PYTHON=/usr/local/bin/python3 \
+    MEMOHUB_HOST=0.0.0.0 \
+    MEMOHUB_PORT=8765 \
+    PATH="/app/.venv/bin:${PATH}"
+
+WORKDIR /app
+
+COPY --from=ghcr.io/astral-sh/uv:0.12.13 /uv /uvx /usr/local/bin/
+
+COPY pyproject.toml uv.lock README.md ./
+COPY src ./src
+
+RUN uv sync --frozen --no-dev --extra team --no-editable \
+    && groupadd --system memohub \
+    && useradd --system --gid memohub --create-home --home-dir /home/memohub memohub \
+    && chown -R memohub:memohub /app
+
+USER memohub
+
+EXPOSE 8765
+
+CMD ["memohub-api"]

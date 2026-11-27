@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import logging
 import os
 import re
 from datetime import UTC, datetime
@@ -14,6 +16,8 @@ import httpx
 from memohub.config import Settings
 from memohub.exceptions import ConfigurationError, EmbeddingDimensionError
 from memohub.models import ExtractionResult, utc_now
+
+logger = logging.getLogger(__name__)
 
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*([\s\S]*)```", re.IGNORECASE)
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -71,6 +75,12 @@ def _host_matches_no_proxy(url: str) -> bool:
     host = (urlsplit(url).hostname or "").lower()
     if not host:
         return False
+    host_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+    try:
+        host_ip = ipaddress.ip_address(host)
+    except ValueError:
+        host_ip = None
+
     raw = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
     for raw_entry in raw.split(","):
         entry = raw_entry.strip().lower()
@@ -78,8 +88,14 @@ def _host_matches_no_proxy(url: str) -> bool:
             continue
         if entry == "*":
             return True
-        # Strip optional bracketed IPv6 or :port, ignore CIDR suffixes for simple host match
         if "/" in entry:
+            if host_ip is not None:
+                try:
+                    network = ipaddress.ip_network(entry, strict=False)
+                except ValueError:
+                    continue
+                if host_ip.version == network.version and host_ip in network:
+                    return True
             continue
         if entry.startswith("[") and "]" in entry:
             entry = entry[1 : entry.index("]")]
@@ -197,7 +213,16 @@ def _normalize_extraction_payload(payload: Any) -> dict[str, Any]:
             fact["summary_l0"] = ""
         raw_ft = fact.get("fact_type")
         if isinstance(raw_ft, str):
-            fact["fact_type"] = _FACT_TYPE_ALIASES.get(raw_ft.strip().lower(), "world")
+            ft_key = raw_ft.strip().lower()
+            mapped_ft = _FACT_TYPE_ALIASES.get(ft_key)
+            if mapped_ft is None:
+                logger.warning(
+                    "Unrecognized LLM fact_type=%r; falling back to 'world'",
+                    raw_ft,
+                )
+                fact["fact_type"] = "world"
+            else:
+                fact["fact_type"] = mapped_ft
         else:
             fact["fact_type"] = "world"
         uri_subpath = fact.get("uri_subpath")

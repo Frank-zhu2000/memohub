@@ -91,7 +91,10 @@ MemoHub 是面向 **多 Harness × 个人日常 × 团队协作 × 企业 Agent 
    - 级联删除（`cascade_erase_subject`）后 L0 / L1 / 向量 / FTS / 溯源 / 修订 / Profile 残留 **严格为 0**；
    - 双时间轴 `as_of` 回放精确命中历史有效事实、默认查询绝不返回已失效旧事实。
 3. **安全与 PR 迭代提交纪律**：
-   - **严禁提交 `.env`、`*.db`、`data/` 或任何明文 API Key**。
+   - **零明文凭据与免密 SSH 规范**：
+     - **严禁提交 `.env`、`*.db`、`data/` 或任何明文 API Key、密码、私钥或真实服务器公网 IP**（含代码、测试、文档、PR 描述与临时脚本）。
+     - **严禁在对话中索要或读取明文凭据**：不得对 `.env`、`~/.ssh/id_*`、`*.pem`/`*.key` 或敏感环境变量执行明文读取/回显；检查就绪状态须使用脱敏诊断命令（如 `uv run memohub doctor --json`）或仅输出变量名与布尔状态。
+     - **远程服务器统一走 `~/.ssh/config` 免密别名**：联调远端主机、传输文件或建端口隧道一律使用原生 `ssh`/`scp`/`ssh -L` 配合用户本机 SSH 别名（如 `ssh -o BatchMode=yes memohub-cloud ...`），严禁在脚本中硬编码密码或擅自关闭服务器密码登录。
    - **PR Merged 迭代规范（自 v0.1.0 起强制）**：严禁直接向 `main` 推送变更；所有功能、修复与文档更新均须从最新 `main` 拉取独立分支（`feat/...` / `fix/...` / `docs/...` / `chore/...`），按 Conventional Commits 提交并通过本地 `pytest -v -W error`、`ruff check src tests plugins/claude-code/scripts` 与 GitHub Actions CI 全绿后，通过 `gh pr create` 发起 PR 并经审校后合并（`gh pr merge --squash --delete-branch`）。
 
 ---

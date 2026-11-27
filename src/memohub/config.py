@@ -30,11 +30,14 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_api_key: str = ""
     llm_model: str = "deepseek-chat"
+    llm_timeout_s: float = 90.0
+    llm_reasoning_effort: str = ""
 
     embedding_base_url: str = "https://api.siliconflow.cn/v1"
     embedding_api_key: str = ""
     embedding_model: str = "BAAI/bge-m3"
     embedding_dim: int = 1024
+    embedding_timeout_s: float = 30.0
 
     # Pipeline tuning
     buffer_turns: int = 5

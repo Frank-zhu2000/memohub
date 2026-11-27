@@ -18,6 +18,48 @@ from memohub.models import ExtractionResult, utc_now
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*([\s\S]*)```", re.IGNORECASE)
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_FACT_TYPE_ALIASES: dict[str, str] = {
+    "world": "world",
+    "fact": "world",
+    "facts": "world",
+    "entity": "world",
+    "entities": "world",
+    "profile": "world",
+    "experience": "experience",
+    "experiences": "experience",
+    "event": "experience",
+    "events": "experience",
+    "episode": "experience",
+    "preference": "preference",
+    "preferences": "preference",
+    "pref": "preference",
+    "habit": "preference",
+    "habits": "preference",
+    "procedure": "procedure",
+    "procedures": "procedure",
+    "workflow": "procedure",
+    "process": "procedure",
+    "rule": "procedure",
+    "rules": "procedure",
+}
+
+
+def _coerce_int_indices(raw: Any) -> list[int]:
+    """Coerce LLM 1-based index lists while silently dropping non-integer hallucinations."""
+    if not isinstance(raw, list):
+        return []
+    out: list[int] = []
+    for item in raw:
+        if isinstance(item, bool):
+            continue
+        if isinstance(item, int):
+            if item > 0:
+                out.append(item)
+        elif isinstance(item, str) and item.strip().isdigit():
+            val = int(item.strip())
+            if val > 0:
+                out.append(val)
+    return out
 
 
 def _is_loopback_url(url: str) -> bool:
@@ -104,6 +146,10 @@ and a new conversation/note snippet, output ONLY a strict JSON object with these
 - "profile_static": array of durable long-term user attributes/preferences inferred or stated.
 - "profile_dynamic": array of current short-term goals, projects, or active context.
 
+Language rule: Preserve the original language and exact proper nouns, code tokens, file paths,
+and identifiers from the input (output Chinese facts in Chinese and English facts in English;
+never translate Chinese input into English or vice versa).
+
 Return ONLY raw valid JSON matching this schema with no commentary."""
 
 
@@ -123,9 +169,21 @@ def _normalize_extraction_payload(payload: Any) -> dict[str, Any]:
 
     normalized: dict[str, Any] = {
         "add": payload.get("add") or [],
-        "invalidate_indices": payload.get("invalidate_indices") or [],
-        "profile_static": payload.get("profile_static") or [],
-        "profile_dynamic": payload.get("profile_dynamic") or [],
+        "invalidate_indices": _coerce_int_indices(payload.get("invalidate_indices")),
+        "profile_static": [
+            str(x).strip()
+            for x in (payload.get("profile_static") or [])
+            if isinstance(x, str) and x.strip()
+        ]
+        if isinstance(payload.get("profile_static"), list)
+        else [],
+        "profile_dynamic": [
+            str(x).strip()
+            for x in (payload.get("profile_dynamic") or [])
+            if isinstance(x, str) and x.strip()
+        ]
+        if isinstance(payload.get("profile_dynamic"), list)
+        else [],
     }
     if not isinstance(normalized["add"], list):
         raise ValueError("LLM extraction field 'add' must be a JSON array")
@@ -137,15 +195,22 @@ def _normalize_extraction_payload(payload: Any) -> dict[str, Any]:
         fact = dict(raw_fact)
         if fact.get("summary_l0") is None:
             fact["summary_l0"] = ""
-        if fact.get("fact_type") is None:
+        raw_ft = fact.get("fact_type")
+        if isinstance(raw_ft, str):
+            fact["fact_type"] = _FACT_TYPE_ALIASES.get(raw_ft.strip().lower(), "world")
+        else:
             fact["fact_type"] = "world"
-        elif isinstance(fact.get("fact_type"), str):
-            fact["fact_type"] = fact["fact_type"].strip().lower()
         uri_subpath = fact.get("uri_subpath")
         if uri_subpath is None or (isinstance(uri_subpath, str) and not uri_subpath.strip()):
             fact["uri_subpath"] = "experiences"
-        if fact.get("confidence") is None:
+        raw_conf = fact.get("confidence")
+        if raw_conf is None or isinstance(raw_conf, bool):
             fact["confidence"] = 0.85
+        else:
+            try:
+                fact["confidence"] = max(0.0, min(1.0, float(raw_conf)))
+            except (TypeError, ValueError):
+                fact["confidence"] = 0.85
         vf = fact.get("valid_from")
         if isinstance(vf, str):
             vf_stripped = vf.strip()
@@ -153,8 +218,7 @@ def _normalize_extraction_payload(payload: Any) -> dict[str, Any]:
                 fact["valid_from"] = None
             elif _DATE_ONLY_RE.match(vf_stripped):
                 fact["valid_from"] = f"{vf_stripped}T00:00:00Z"
-        if fact.get("supersedes_indices") is None:
-            fact["supersedes_indices"] = []
+        fact["supersedes_indices"] = _coerce_int_indices(fact.get("supersedes_indices"))
         cleaned_facts.append(fact)
 
     normalized["add"] = cleaned_facts
@@ -189,7 +253,7 @@ class ModelRouter:
 
         url = f"{self.cfg.embedding_base_url.rstrip('/')}/embeddings"
         async with _create_async_client(
-            url, timeout=30.0, transport=self._transport
+            url, timeout=self.cfg.embedding_timeout_s, transport=self._transport
         ) as client:
             resp = await client.post(
                 url,
@@ -271,7 +335,7 @@ class ModelRouter:
         )
 
         url = f"{self.cfg.llm_base_url.rstrip('/')}/chat/completions"
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.cfg.llm_model,
             "temperature": 0.0,
             "response_format": {"type": "json_object"},
@@ -280,8 +344,11 @@ class ModelRouter:
                 {"role": "user", "content": user_prompt},
             ],
         }
+        reasoning_effort = self.cfg.llm_reasoning_effort.strip()
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
         async with _create_async_client(
-            url, timeout=45.0, transport=self._transport
+            url, timeout=self.cfg.llm_timeout_s, transport=self._transport
         ) as client:
             resp = await client.post(
                 url,

@@ -170,7 +170,46 @@ MEMOHUB_RUN_LIVE=1 uv run memohub eval --live
 
 ---
 
-## 7. 交付物清单索引（相对路径）
+## 7. 真机云端联调与 GitHub Actions CI 实测验收记录（v0.1.0 → PR #1 / PR #2）
+
+在完成离线基准基线后，团队进一步通过 GitHub Actions CI、云端 Ubuntu + Docker 环境以及真实 OpenAI 兼容小模型 + 本地 1024 维 `BAAI/bge-m3` ONNX 服务，对所有核心路径进行了真机实测验收（下述所有实测项均不含任何明文密钥、公网 IP 或密码）：
+
+### 7.1 GitHub Actions 3 路自动化 CI 门禁（PR #1 已合并）
+
+- 工作流配置：[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)
+- **Job 1 (`lint-unit-eval`)**：`ruff check src tests plugins/claude-code/scripts`、`pytest -v -W error`、`memohub eval --json` 全绿通过。
+- **Job 2 (`postgres-rls-contract`)**：在 `pgvector/pgvector:pg16` 容器中以非超级用户角色（`NOSUPERUSER NOBYPASSRLS`）运行 `pytest tests/test_postgres_repo.py -m postgres -v -W error`，实测 `FORCE ROW LEVEL SECURITY` 跨租户隔离、四档 ACL SQL 下推、双时间轴 `as_of` 与级联擦除 0 残留全通过。
+- **Job 3 (`docker-team-image`)**：构建 `--extra team` 生产镜像并验证隔离环境无 `sqlite-vec` 依赖干净启动与 `memohub doctor --mode team` 就绪。
+
+### 7.2 云端 PostgreSQL (`pgvector 0.8.7` + `FORCE RLS`) 与 Team Docker 实机验证
+
+- **云端 PG 存储契约实测**：在 4 vCPU / 3.6 GiB RAM 云服务器部署 `pgvector/pgvector:pg16`（仅绑定 `127.0.0.1:5432`，使用命名卷 `memohub_pgdata`，启用 `vector 0.8.7` 及非超级用户 `memohub_app`），通过安全隧道实测 `tests/test_postgres_repo.py::test_postgres_live_contract_suite` **`PASSED (16.29s)`**。
+- **云端 Team 镜像构建与 API 验收**：
+  - `Dockerfile` 移除对 `ghcr.io` 的强依赖并支持通过 `PIP_INDEX_URL` / `UV_DEFAULT_INDEX` 构建参数切换 PyPI 镜像，同时 `uv.lock` 规范回标准 `https://pypi.org/simple`；实测云端冷构建耗时 **`24.0s`**（缓存复用 **`0.2s`**）。
+  - 容器内 `memohub doctor --mode team --json` 报告 `ready_for_mode = true`、`pgvector_installed = true`、`sqlite_vec_loadable = false`。
+  - 实机接口验收全部通过：`GET /health`（`200`, `mode=team`）、`GET /docs`（`200`）、无 Token 访问返回 **`401`**、跨用户写画像返回 **`403`**、Bearer 鉴权下 `PUT/GET /profile` 落库 PostgreSQL 成功、`POST /retain` 中文手机号自动脱敏返回 **`202`**（`pii_redacted=true`, `matched_rules=["cn_mobile"]`）、`DELETE /v1/subjects/{id}/erasure` 级联擦除后画像归空。
+  - **资源占用实测**：`memohub-postgres` 常驻内存 **`38.03 MiB`**，`memohub-api` 常驻内存 **`108.9 MiB`**，整套 Team 栈合计仅 **`146.9 MiB`**。
+
+### 7.3 真实云端小模型 + 本地 `BAAI/bge-m3` (1024 维) 全链路真机实测
+
+- **模型组合**：云端 OpenAI 兼容抽取模型（StepFun `step-3.5-flash` / `step-3.7-flash`，配合 `MEMOHUB_LLM_REASONING_EFFORT=low`）+ 本地 `BAAI/bge-m3` ONNX OpenAI 兼容服务（1024 维，中英跨语言余弦相似度实测 `0.8307`）。
+- **真机探活（`pytest -m live -v -W error`）**：`tests/test_guard_and_router.py::test_model_router_live_smoke` 实测 **`PASSED`（`7.96s` – `8.03s`）**。
+- **Team 模式云端 PG + 真实模型全链路 E2E**：
+  - 写入 T1 中文事实（含明文手机号 `13800138000`）→ `WriteGuard` 脱敏为 `138****8000` → 真实模型抽取 3 条中文原子事实并经 1024 维 `bge-m3` 写入云端 `pgvector(1024)`；
+  - 写入 T2 变更事实（上海搬至北京）→ 真实模型自动输出 `supersedes_indices` 触发旧事实双时间轴失效；
+  - 默认当前召回（**`217.9 ms`**）精确命中北京并排除旧上海常驻事实，历史回放 `as_of=2026-03-01`（**`253.2 ms`**）精确命中上海，跨租户查询受 `FORCE RLS` 阻断返回 **`0`** 条，画像快路径 **`44.6 ms`**，级联擦除后 7 表零残留（`post_erasure_items = 0`）。
+- **Q1–Q5 真机代表集探测（每类首题，共 5 题）**：
+  - `Q1-01` / `Q2-01` / `Q3-01` 全通过（真实 `bge-m3` 召回延迟 **`95.6 ms – 208.3 ms`**，远低于 `500 ms` 门禁；画像延迟 **`0.029 ms – 0.116 ms`**）；
+  - `Q4-01` 与 `Q5-01` 实测 **`acl_leakage_count = 0`**、**`erasure_residue_count = 0`**，仅因生成式大模型对原句做了自然语义改写（如将 `Python + TypeScript` 拆写、去掉 `PRIVATE_SALARY_NOTE` 英文标签前缀）而未命中离线精确子串断言。
+- **由真机联调驱动沉淀的代码加固**：
+  1. `ModelRouter._create_async_client()` 兼容 Windows `NO_PROXY` 中 `::1/128` CIDR 条目并直连回环地址（PR #1）；
+  2. PostgreSQL `001_init.sql` 兼容非超级用户角色的 `vector` 扩展检查，Windows `psycopg3` 异步测试适配 `SelectorEventLoop`（PR #1）；
+  3. `_EXTRACTION_SYSTEM_PROMPT` 显式增加原语言保留约束（防止云端模型将中文事实自动翻译为英文），并支持可配置 `MEMOHUB_LLM_TIMEOUT_S`、`MEMOHUB_EMBEDDING_TIMEOUT_S`、`MEMOHUB_LLM_REASONING_EFFORT` 及 `fact_type` 枚举别名容错归一化（PR #2）；
+  4. `Dockerfile` 移除 `ghcr.io` 强依赖并支持自定义 PyPI 镜像构建参数，`uv.lock` 统一锁定标准 `pypi.org`（PR #2）。
+
+---
+
+## 8. 交付物清单索引（相对路径）
 
 - [`README.md`](../../README.md) — 双模快速启动、一键 CLI、Team Compose 与评测/Lint 指南
 - [`docs/openapi.json`](../openapi.json) — 同步自 `app.openapi()` 的 OpenAPI 3.1.0 契约快照（21 路径 / 26 操作）

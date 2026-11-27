@@ -1,6 +1,10 @@
 # syntax=docker/dockerfile:1
 FROM python:3.12-slim AS runtime
 
+ARG UV_VERSION=0.12.13
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG UV_DEFAULT_INDEX=https://pypi.org/simple
+
 ENV PYTHONUTF8=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -13,12 +17,15 @@ ENV PYTHONUTF8=1 \
 
 WORKDIR /app
 
-COPY --from=ghcr.io/astral-sh/uv:0.12.13 /uv /uvx /usr/local/bin/
-
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 
-RUN uv sync --frozen --no-dev --extra team --no-editable \
+RUN python -m pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" "uv==${UV_VERSION}" \
+    && if [ "${UV_DEFAULT_INDEX}" = "https://pypi.org/simple" ]; then \
+         uv sync --frozen --no-dev --extra team --no-editable; \
+       else \
+         uv sync --no-dev --extra team --no-editable --default-index "${UV_DEFAULT_INDEX}"; \
+       fi \
     && groupadd --system memohub \
     && useradd --system --gid memohub --create-home --home-dir /home/memohub memohub \
     && chown -R memohub:memohub /app

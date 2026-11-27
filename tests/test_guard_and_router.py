@@ -498,6 +498,109 @@ async def test_model_router_client_handles_malformed_cidr_no_proxy_and_loopback(
         assert selected._pool._proxy_url.port == 7897
 
 
+async def test_model_router_language_rule_and_optional_reasoning_effort() -> None:
+    from memohub.core.llm_router import _EXTRACTION_SYSTEM_PROMPT
+
+    assert "Preserve the original language" in _EXTRACTION_SYSTEM_PROMPT
+    assert "never translate Chinese input into English" in _EXTRACTION_SYSTEM_PROMPT
+
+    seen_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "add": [],
+                                    "invalidate_indices": [],
+                                    "profile_static": [],
+                                    "profile_dynamic": [],
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    cfg_default = Settings(
+        _env_file=None,
+        llm_api_key="test-key",
+        embedding_api_key="test-emb",
+        llm_reasoning_effort="",
+    )
+    router_default = ModelRouter(cfg_default, transport=httpx.MockTransport(handler))
+    await router_default.extract_facts_and_profile("hello", [])
+    assert "reasoning_effort" not in seen_payloads[-1]
+
+    cfg_low = Settings(
+        _env_file=None,
+        llm_api_key="test-key",
+        embedding_api_key="test-emb",
+        llm_reasoning_effort="low",
+        llm_timeout_s=120.0,
+    )
+    router_low = ModelRouter(cfg_low, transport=httpx.MockTransport(handler))
+    await router_low.extract_facts_and_profile("hello", [])
+    assert seen_payloads[-1]["reasoning_effort"] == "low"
+    assert cfg_low.llm_timeout_s == 120.0
+
+
+async def test_model_router_normalizes_llm_fact_type_aliases_and_indices() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raw = json.dumps(
+            {
+                "add": [
+                    {
+                        "text": "Alice lives in Shanghai",
+                        "summary_l0": "Alice in Shanghai",
+                        "fact_type": "entities",
+                        "uri_subpath": "entities",
+                        "confidence": 1.5,
+                        "supersedes_indices": ["1", "invalid", 0, True],
+                    },
+                    {
+                        "text": "Alice prefers uv",
+                        "summary_l0": "Prefers uv",
+                        "fact_type": "preferences",
+                        "uri_subpath": "preferences",
+                        "confidence": "0.9",
+                    },
+                    {
+                        "text": "Run pytest before PR",
+                        "summary_l0": "Run pytest",
+                        "fact_type": "workflow",
+                        "uri_subpath": "procedures",
+                    },
+                ],
+                "invalidate_indices": ["2", -1, "bad"],
+                "profile_static": ["  常驻上海  ", ""],
+                "profile_dynamic": ["验证 MemoHub"],
+            },
+            ensure_ascii=False,
+        )
+        return httpx.Response(200, json={"choices": [{"message": {"content": raw}}]})
+
+    cfg = Settings(_env_file=None, llm_api_key="k", embedding_api_key="e")
+    router = ModelRouter(cfg, transport=httpx.MockTransport(handler))
+    res = await router.extract_facts_and_profile("test", [(1, "old"), (2, "old2")])
+    assert [f.fact_type for f in res.add] == [
+        FactType.WORLD,
+        FactType.PREFERENCE,
+        FactType.PROCEDURE,
+    ]
+    assert res.add[0].confidence == 1.0
+    assert res.add[0].supersedes_indices == [1]
+    assert res.add[1].confidence == 0.9
+    assert res.invalidate_indices == [2]
+    assert res.profile_static == ["常驻上海"]
+
+
 @pytest.mark.live
 async def test_model_router_live_smoke() -> None:
     cfg = Settings()

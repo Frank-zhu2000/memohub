@@ -1,115 +1,354 @@
-"""Thin MCP Server shell forwarding tool calls to MemoHub Core HTTP API."""
+"""Thin MCP Server shell on mcp 2.x forwarding tool calls to MemoHub Core REST API."""
 
+from __future__ import annotations
+
+import argparse
 import os
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 import httpx
-from mcp.server.fastmcp import FastMCP
-
-BASE_URL = os.getenv("MEMOHUB_URL", "http://127.0.0.1:8765").rstrip("/")
-API_KEY = os.getenv("MEMOHUB_API_KEY", "")
-DEFAULT_SPACE = os.getenv("MEMOHUB_SPACE_ID", "personal:owner")
-DEFAULT_USER = os.getenv("MEMOHUB_USER_ID", "owner")
-
-mcp = FastMCP("memohub")
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from starlette.applications import Starlette
 
 
-def _headers() -> dict[str, str]:
-    headers = {"X-User-Id": DEFAULT_USER, "X-Agent-Id": "mcp-client"}
-    if API_KEY:
-        headers["Authorization"] = f"Bearer {API_KEY}"
+class MemoHubToolError(ToolError, RuntimeError):
+    """Actionable tool error preserved by mcp 2.x while remaining a RuntimeError."""
+
+
+@dataclass(slots=True)
+class McpServerConfig:
+    """Runtime configuration for the MemoHub thin MCP server shell."""
+
+    base_url: str = "http://127.0.0.1:8765"
+    api_key: str = ""
+    tenant_id: str = "local"
+    default_space: str = "personal:owner"
+    default_user: str = "owner"
+    agent_id: str = "mcp-client"
+    transport: str = "stdio"
+    host: str = "127.0.0.1"
+    port: int = 8766
+    path: str = "/mcp"
+    timeout_s: float = 8.0
+
+    def __post_init__(self) -> None:
+        self.base_url = self.base_url.rstrip("/")
+        if self.path and not self.path.startswith("/"):
+            self.path = f"/{self.path}"
+
+    @classmethod
+    def from_env(cls) -> McpServerConfig:
+        raw_port = os.getenv("MEMOHUB_MCP_PORT")
+        raw_timeout = os.getenv("MEMOHUB_MCP_TIMEOUT_S")
+        return cls(
+            base_url=(os.getenv("MEMOHUB_URL") or "http://127.0.0.1:8765").rstrip("/"),
+            api_key=os.getenv("MEMOHUB_API_KEY", ""),
+            tenant_id=os.getenv("MEMOHUB_TENANT_ID") or "local",
+            default_space=os.getenv("MEMOHUB_SPACE_ID") or "personal:owner",
+            default_user=os.getenv("MEMOHUB_USER_ID") or "owner",
+            agent_id=os.getenv("MEMOHUB_AGENT_ID") or "mcp-client",
+            transport=os.getenv("MEMOHUB_MCP_TRANSPORT") or "stdio",
+            host=os.getenv("MEMOHUB_MCP_HOST") or "127.0.0.1",
+            port=int(raw_port) if raw_port else 8766,
+            path=os.getenv("MEMOHUB_MCP_PATH") or "/mcp",
+            timeout_s=float(raw_timeout) if raw_timeout else 8.0,
+        )
+
+
+def _encode_segment(val: str) -> str:
+    return quote(val, safe="")
+
+
+def _build_headers(config: McpServerConfig) -> dict[str, str]:
+    headers = {
+        "X-Tenant-Id": config.tenant_id,
+        "X-User-Id": config.default_user,
+        "X-Agent-Id": config.agent_id,
+    }
+    if config.api_key:
+        headers["Authorization"] = f"Bearer {config.api_key}"
     return headers
 
 
-@mcp.tool()
-async def memory_profile(
-    space_id: str = DEFAULT_SPACE,
-    subject_id: str = DEFAULT_USER,
+def _redact_secret(text: str, secret: str) -> str:
+    if not secret:
+        return text
+    return text.replace(secret, "[REDACTED]")
+
+
+async def _request_json(
+    client_factory: Callable[[float], httpx.AsyncClient] | None,
+    config: McpServerConfig,
+    method: str,
+    path: str,
+    *,
+    json_body: dict[str, Any] | None = None,
+    params: dict[str, Any] | None = None,
+    timeout_s: float | None = None,
 ) -> dict[str, Any]:
-    """Fast-path (~50ms) read of static & dynamic user/project profile."""
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        r = await client.get(
-            f"{BASE_URL}/v1/spaces/{space_id}/profile/{subject_id}",
-            headers=_headers(),
+    effective_timeout = config.timeout_s if timeout_s is None else timeout_s
+    factory = client_factory or (lambda t: httpx.AsyncClient(timeout=t))
+    url = f"{config.base_url}{path}"
+
+    try:
+        async with factory(effective_timeout) as client:
+            resp = await client.request(
+                method,
+                url,
+                headers=_build_headers(config),
+                json=json_body,
+                params=params,
+            )
+    except httpx.HTTPError as exc:
+        raise MemoHubToolError(
+            f"MemoHub API transport error ({type(exc).__name__}) while calling {path}"
+        ) from exc
+
+    if resp.is_error:
+        detail: Any = resp.text[:300]
+        matched_rules: Any = None
+        try:
+            err_body = resp.json()
+            if isinstance(err_body, dict):
+                detail = err_body.get("detail", detail)
+                matched_rules = err_body.get("matched_rules")
+        except ValueError:
+            pass
+        message = f"MemoHub API error {resp.status_code}: {detail}"
+        if matched_rules is not None:
+            message = f"{message} (matched_rules={matched_rules})"
+        raise MemoHubToolError(_redact_secret(message, config.api_key))
+
+    payload = resp.json()
+    if isinstance(payload, dict):
+        return payload
+    return {"result": payload}
+
+
+def create_mcp_server(
+    config: McpServerConfig | None = None,
+    *,
+    client_factory: Callable[[float], httpx.AsyncClient] | None = None,
+) -> MCPServer:
+    """Create the thin MCPServer registering MemoHub's 5 memory tools."""
+    cfg = config or McpServerConfig.from_env()
+    server = MCPServer("memohub")
+
+    @server.tool()
+    async def memory_profile(
+        space_id: str | None = None,
+        subject_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Fast-path (~50ms) read of static & dynamic user/project profile."""
+        target_space = space_id or cfg.default_space
+        target_subject = subject_id or cfg.default_user
+        path = (
+            f"/v1/spaces/{_encode_segment(target_space)}"
+            f"/profile/{_encode_segment(target_subject)}"
         )
-        r.raise_for_status()
-        return r.json()
+        return await _request_json(client_factory, cfg, "GET", path)
+
+    @server.tool()
+    async def memory_recall(
+        query: str,
+        space_id: str | None = None,
+        subject_id: str | None = None,
+        as_of: str | None = None,
+        budget_tokens: int = 2048,
+        top_k: int = 10,
+        include_profile: bool = True,
+        uri_prefix: str | None = None,
+        fact_types: list[str] | None = None,
+        visibilities: list[str] | None = None,
+        min_confidence: float | None = None,
+    ) -> dict[str, Any]:
+        """Hybrid Vector + Chinese BM25 recall with bi-temporal as_of & ACL filtering."""
+        target_space = space_id or cfg.default_space
+        payload: dict[str, Any] = {
+            "query": query,
+            "budget_tokens": budget_tokens,
+            "top_k": top_k,
+            "include_profile": include_profile,
+        }
+        if subject_id is not None:
+            payload["subject_id"] = subject_id
+        if as_of is not None:
+            payload["as_of"] = as_of
+        if uri_prefix is not None:
+            payload["uri_prefix"] = uri_prefix
+
+        filters: dict[str, Any] = {}
+        if fact_types is not None:
+            filters["fact_types"] = fact_types
+        if visibilities is not None:
+            filters["visibilities"] = visibilities
+        if min_confidence is not None:
+            filters["min_confidence"] = min_confidence
+        if filters:
+            payload["filters"] = filters
+
+        path = f"/v1/spaces/{_encode_segment(target_space)}/recall"
+        return await _request_json(client_factory, cfg, "POST", path, json_body=payload)
+
+    @server.tool()
+    async def memory_retain(
+        content: str,
+        space_id: str | None = None,
+        visibility: str = "private",
+        occurred_at: str | None = None,
+        uri_hint: str | None = None,
+        kind: str = "conversation",
+        subject_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist durable preferences, decisions, or lessons (async 202 with WriteGuard)."""
+        target_space = space_id or cfg.default_space
+        payload: dict[str, Any] = {
+            "content": content,
+            "visibility": visibility,
+            "kind": kind,
+        }
+        if occurred_at is not None:
+            payload["occurred_at"] = occurred_at
+        if uri_hint is not None:
+            payload["uri_hint"] = uri_hint
+        if subject_id is not None:
+            payload["subject_id"] = subject_id
+
+        path = f"/v1/spaces/{_encode_segment(target_space)}/retain"
+        return await _request_json(client_factory, cfg, "POST", path, json_body=payload)
+
+    @server.tool()
+    async def memory_browse(
+        uri: str = "mem://",
+        tier: str = "L1",
+        space_id: str | None = None,
+        as_of: str | None = None,
+        list_children: bool = False,
+    ) -> dict[str, Any]:
+        """Browse mem:// virtual directory progressively: list children or read L0/L1/L2."""
+        target_space = space_id or cfg.default_space
+        params: dict[str, Any] = {"space_id": target_space, "uri": uri}
+        if as_of is not None:
+            params["as_of"] = as_of
+        if list_children:
+            return await _request_json(client_factory, cfg, "GET", "/v1/uri/ls", params=params)
+        params["tier"] = tier
+        return await _request_json(client_factory, cfg, "GET", "/v1/uri/read", params=params)
+
+    @server.tool()
+    async def memory_forget(
+        memory_id: str | None = None,
+        subject_id: str | None = None,
+        space_id: str | None = None,
+        reason: str = "user_requested",
+        valid_to: str | None = None,
+    ) -> dict[str, Any]:
+        """Invalidate a single memory item OR cascade-erase a subject (specify exactly one)."""
+        has_memory = bool(memory_id and memory_id.strip())
+        has_subject = bool(subject_id and subject_id.strip())
+        if has_memory == has_subject:
+            raise MemoHubToolError(
+                "memory_forget requires exactly one of 'memory_id' or 'subject_id'."
+            )
+
+        if has_memory:
+            assert memory_id is not None
+            payload: dict[str, Any] = {"reason": reason}
+            if valid_to is not None:
+                payload["valid_to"] = valid_to
+            path = f"/v1/memories/{_encode_segment(memory_id)}:invalidate"
+            return await _request_json(client_factory, cfg, "POST", path, json_body=payload)
+
+        assert subject_id is not None
+        params = {"space_id": space_id} if space_id is not None else None
+        path = f"/v1/subjects/{_encode_segment(subject_id)}/erasure"
+        return await _request_json(client_factory, cfg, "DELETE", path, params=params)
+
+    return server
 
 
-@mcp.tool()
-async def memory_recall(
-    query: str,
-    space_id: str = DEFAULT_SPACE,
-    as_of: str | None = None,
-    budget_tokens: int = 2048,
-) -> dict[str, Any]:
-    """Hybrid Vector + Chinese BM25 recall with bi-temporal as_of & ACL filtering."""
-    payload: dict[str, Any] = {"query": query, "budget_tokens": budget_tokens}
-    if as_of:
-        payload["as_of"] = as_of
-    async with httpx.AsyncClient(timeout=8.0) as client:
-        r = await client.post(
-            f"{BASE_URL}/v1/spaces/{space_id}/recall",
-            headers=_headers(),
-            json=payload,
+def build_streamable_http_app(
+    config: McpServerConfig | None = None,
+    *,
+    client_factory: Callable[[float], httpx.AsyncClient] | None = None,
+    stateless_http: bool = True,
+    json_response: bool = True,
+) -> Starlette:
+    """Build the Starlette Streamable HTTP ASGI application for MCP 2.x."""
+    cfg = config or McpServerConfig.from_env()
+    server = create_mcp_server(cfg, client_factory=client_factory)
+    return server.streamable_http_app(
+        streamable_http_path=cfg.path,
+        json_response=json_response,
+        stateless_http=stateless_http,
+        host=cfg.host,
+    )
+
+
+_DEFAULT_CONFIG = McpServerConfig.from_env()
+mcp = create_mcp_server(_DEFAULT_CONFIG)
+
+
+def parse_args(
+    argv: list[str] | None = None,
+    *,
+    defaults: McpServerConfig | None = None,
+) -> argparse.Namespace:
+    cfg = defaults or McpServerConfig.from_env()
+    parser = argparse.ArgumentParser(
+        description="MemoHub thin MCP Server (stdio and Streamable HTTP)"
+    )
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "streamable-http"),
+        default=cfg.transport if cfg.transport in ("stdio", "streamable-http") else "stdio",
+        help="MCP transport mode (default: stdio)",
+    )
+    parser.add_argument(
+        "--host",
+        default=cfg.host,
+        help="Bind host for streamable-http transport",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=cfg.port,
+        help="Bind port for streamable-http transport",
+    )
+    parser.add_argument(
+        "--path",
+        default=cfg.path,
+        help="HTTP route path for streamable-http transport (default: /mcp)",
+    )
+    return parser.parse_args(argv)
+
+
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
+
+
+def main(argv: list[str] | None = None) -> None:
+    _configure_utf8_stdio()
+    cfg = McpServerConfig.from_env()
+    args = parse_args(argv, defaults=cfg)
+    server = mcp if cfg == _DEFAULT_CONFIG else create_mcp_server(cfg)
+    if args.transport == "streamable-http":
+        server.run(
+            transport="streamable-http",
+            host=args.host,
+            port=args.port,
+            streamable_http_path=args.path,
         )
-        r.raise_for_status()
-        return r.json()
-
-
-@mcp.tool()
-async def memory_retain(
-    content: str,
-    space_id: str = DEFAULT_SPACE,
-    visibility: str = "private",
-    uri_hint: str | None = None,
-) -> dict[str, Any]:
-    """Persist durable preferences, decisions, or lessons learned (async 202 with PII guard)."""
-    payload: dict[str, Any] = {"content": content, "visibility": visibility}
-    if uri_hint:
-        payload["uri_hint"] = uri_hint
-    async with httpx.AsyncClient(timeout=8.0) as client:
-        r = await client.post(
-            f"{BASE_URL}/v1/spaces/{space_id}/retain",
-            headers=_headers(),
-            json=payload,
-        )
-        r.raise_for_status()
-        return r.json()
-
-
-@mcp.tool()
-async def memory_browse(
-    uri: str = "mem://",
-    tier: str = "L1",
-    space_id: str = DEFAULT_SPACE,
-) -> dict[str, Any]:
-    """Browse mem:// virtual directory progressively: L0 -> L1 -> L2."""
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        r = await client.get(
-            f"{BASE_URL}/v1/uri/read",
-            headers=_headers(),
-            params={"space_id": space_id, "uri": uri, "tier": tier},
-        )
-        r.raise_for_status()
-        return r.json()
-
-
-@mcp.tool()
-async def memory_forget(memory_id: str, reason: str = "user_requested") -> dict[str, Any]:
-    """Bi-temporally invalidate an outdated or incorrect memory item."""
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        r = await client.post(
-            f"{BASE_URL}/v1/memories/{memory_id}:invalidate",
-            headers=_headers(),
-            json={"reason": reason},
-        )
-        r.raise_for_status()
-        return r.json()
-
-
-def main() -> None:
-    mcp.run()
+        return
+    server.run(transport="stdio")
 
 
 if __name__ == "__main__":

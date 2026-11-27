@@ -239,39 +239,40 @@ class MemoHubEngine:
         cleaned_static = self._guard_profile_entries(req.static_facts)
         cleaned_dynamic = self._guard_profile_entries(req.dynamic_context)
 
-        if req.merge:
-            existing = await self.repo.get_profile(ctx, space_id, subject_id)
-            static_facts = merge_profile_entries(
-                existing.static_facts if existing is not None else [],
-                cleaned_static,
-            )
-            dynamic_context = merge_profile_entries(
-                existing.dynamic_context if existing is not None else [],
-                cleaned_dynamic,
-            )
-        else:
-            static_facts = merge_profile_entries([], cleaned_static)
-            dynamic_context = merge_profile_entries([], cleaned_dynamic)
+        async with self.worker.subject_sync_guard(ctx.tenant_id, space_id, subject_id):
+            if req.merge:
+                existing = await self.repo.get_profile(ctx, space_id, subject_id)
+                static_facts = merge_profile_entries(
+                    existing.static_facts if existing is not None else [],
+                    cleaned_static,
+                )
+                dynamic_context = merge_profile_entries(
+                    existing.dynamic_context if existing is not None else [],
+                    cleaned_dynamic,
+                )
+            else:
+                static_facts = merge_profile_entries([], cleaned_static)
+                dynamic_context = merge_profile_entries([], cleaned_dynamic)
 
-        space = await self.repo.get_space(ctx, space_id)
-        if space is not None:
-            is_personal = space.kind == SpaceKind.PERSONAL
-        else:
-            is_personal = space_id == "personal" or space_id.startswith("personal:")
+            space = await self.repo.get_space(ctx, space_id)
+            if space is not None:
+                is_personal = space.kind == SpaceKind.PERSONAL
+            else:
+                is_personal = space_id == "personal" or space_id.startswith("personal:")
 
-        profile = UserProfile(
-            tenant_id=ctx.tenant_id,
-            space_id=space_id,
-            subject_id=subject_id,
-            static_facts=static_facts,
-            dynamic_context=dynamic_context,
-            updated_at=utc_now(),
-        )
-        profile.rendered_md = self.projector.render_profile_md(profile)
-        saved = await self.repo.save_profile(ctx, profile)
-        if self.cfg.mode == "personal" and is_personal:
-            self.projector.sync_personal_profile_md(saved)
-        return saved
+            profile = UserProfile(
+                tenant_id=ctx.tenant_id,
+                space_id=space_id,
+                subject_id=subject_id,
+                static_facts=static_facts,
+                dynamic_context=dynamic_context,
+                updated_at=utc_now(),
+            )
+            profile.rendered_md = self.projector.render_profile_md(profile)
+            saved = await self.repo.save_profile(ctx, profile)
+            if self.cfg.mode == "personal" and is_personal:
+                self.projector.sync_personal_profile_md(saved)
+            return saved
 
     async def recall(
         self, ctx: RequestContext, space_id: str, req: RecallRequest
@@ -413,6 +414,17 @@ class MemoHubEngine:
             provenance_map=provenance_map,
         )
 
+    async def _sync_space_workspace_unlocked(
+        self, ctx: RequestContext, space_id: str, subject_id: str
+    ) -> None:
+        active_items = await self.repo.list_active_memories_for_subject(
+            ctx, space_id, subject_id, limit=500
+        )
+        current_profile = await self.repo.get_profile(ctx, space_id, subject_id)
+        self.projector.sync_personal_workspace(
+            current_profile, active_items, subject_id, space_id
+        )
+
     async def _resync_personal_projection_if_exists(self, ctx: RequestContext) -> None:
         if self.cfg.mode != "personal" or not self.projector.enable_local_md:
             return
@@ -420,21 +432,23 @@ class MemoHubEngine:
             personal_dir = self.projector._safe_personal_dir(ctx.user_id)
         except ValueError:
             return
-        if not personal_dir.exists():
-            return
-        personal_space_id = f"personal:{ctx.user_id}"
-        if (
-            await self.repo.get_space(ctx, personal_space_id) is None
-            and await self.repo.get_space(ctx, "personal") is not None
-        ):
-            personal_space_id = "personal"
-        active_items = await self.repo.list_active_memories_for_subject(
-            ctx, personal_space_id, ctx.user_id, limit=500
-        )
-        current_profile = await self.repo.get_profile(ctx, personal_space_id, ctx.user_id)
-        self.projector.sync_personal_workspace(
-            current_profile, active_items, ctx.user_id, personal_space_id
-        )
+        primary_space_id = f"personal:{ctx.user_id}"
+        fallback_to_legacy = False
+        async with self.worker.subject_sync_guard(ctx.tenant_id, primary_space_id, ctx.user_id):
+            if not personal_dir.exists():
+                return
+            if (
+                await self.repo.get_space(ctx, primary_space_id) is None
+                and await self.repo.get_space(ctx, "personal") is not None
+            ):
+                fallback_to_legacy = True
+            else:
+                await self._sync_space_workspace_unlocked(ctx, primary_space_id, ctx.user_id)
+        if fallback_to_legacy:
+            async with self.worker.subject_sync_guard(ctx.tenant_id, "personal", ctx.user_id):
+                if not personal_dir.exists():
+                    return
+                await self._sync_space_workspace_unlocked(ctx, "personal", ctx.user_id)
 
     async def invalidate(
         self, ctx: RequestContext, memory_id: str, valid_to: datetime, reason: str = ""
@@ -456,26 +470,28 @@ class MemoHubEngine:
                 f"Write access denied for personal Markdown sync on space {space_id!r}"
             )
 
-        fm, raw_static, raw_dynamic = self.projector.parse_personal_profile_md(subject_id)
-        if fm.get("subject_id") != subject_id or fm.get("space_id") != space_id:
-            raise ValueError("Frontmatter subject_id or space_id does not match request target")
-
-        existing_space = await self.repo.get_space(ctx, space_id)
-        inferred_kind, default_vis = _infer_space_defaults(space_id)
-        effective_kind = existing_space.kind if existing_space is not None else inferred_kind
-        if effective_kind != SpaceKind.PERSONAL:
-            raise ValueError("Personal Markdown sync only supports personal spaces")
-
-        sanitized_static, static_redacted, static_rules = self._guard_bullets_with_audit(
-            raw_static
-        )
-        sanitized_dynamic, dynamic_redacted, dynamic_rules = self._guard_bullets_with_audit(
-            raw_dynamic
-        )
-        any_redacted = static_redacted or dynamic_redacted
-        matched_rules = list(dict.fromkeys([*static_rules, *dynamic_rules]))
-
         async with self.worker.subject_sync_guard(ctx.tenant_id, space_id, subject_id):
+            fm, raw_static, raw_dynamic = self.projector.parse_personal_profile_md(subject_id)
+            if fm.get("subject_id") != subject_id or fm.get("space_id") != space_id:
+                raise ValueError(
+                    "Frontmatter subject_id or space_id does not match request target"
+                )
+
+            existing_space = await self.repo.get_space(ctx, space_id)
+            inferred_kind, default_vis = _infer_space_defaults(space_id)
+            effective_kind = existing_space.kind if existing_space is not None else inferred_kind
+            if effective_kind != SpaceKind.PERSONAL:
+                raise ValueError("Personal Markdown sync only supports personal spaces")
+
+            sanitized_static, static_redacted, static_rules = self._guard_bullets_with_audit(
+                raw_static
+            )
+            sanitized_dynamic, dynamic_redacted, dynamic_rules = self._guard_bullets_with_audit(
+                raw_dynamic
+            )
+            any_redacted = static_redacted or dynamic_redacted
+            matched_rules = list(dict.fromkeys([*static_rules, *dynamic_rules]))
+
             await self.repo.ensure_space(
                 ctx,
                 SpaceRecord(

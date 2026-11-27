@@ -19,6 +19,7 @@ from memohub.models import (
     ExtractionResult,
     ExtractStatus,
     FactType,
+    ProfileUpdateRequest,
     RequestContext,
     RetainRequest,
 )
@@ -523,3 +524,266 @@ def test_cascade_erase_subject_removes_all_db_and_local_md_files_zero_residue(
     finally:
         app.dependency_overrides.clear()
         asyncio.run(repo.close())
+
+
+async def test_concurrent_erase_overlapping_invalidate_resurrects_zero_md_files(
+    tmp_path: Path,
+) -> None:
+    engine, repo, export_dir = _build_engine(tmp_path, db_name="race_invalidate.db")
+    await repo.init_schema()
+    alice = RequestContext(tenant_id="t_race1", user_id="alice", agent_id="claude", roles=["owner"])
+    entered_resync = asyncio.Event()
+    release_resync = asyncio.Event()
+    entered_erase = asyncio.Event()
+    release_erase = asyncio.Event()
+
+    try:
+        # Case A: invalidate enters _resync_personal_projection_if_exists and pauses on DB read;
+        # overlapping erase_subject MUST wait for the guard rather than deleting mid-resync.
+        await engine.retain(
+            alice, "personal:alice", RetainRequest(content="我常驻北京海淀，喜欢无糖冰美式")
+        )
+        assert await engine.flush_buffer(alice, "personal:alice", "alice") == 2
+        alice_dir = export_dir / "personal" / "alice"
+        assert (alice_dir / "persona.md").is_file()
+
+        items = await repo.list_active_memories_for_subject(
+            alice, "personal:alice", "alice", limit=10
+        )
+        target_id = items[0].id
+        orig_list_active = repo.list_active_memories_for_subject
+
+        async def paused_list_active(*args, **kwargs):
+            entered_resync.set()
+            await release_resync.wait()
+            return await orig_list_active(*args, **kwargs)
+
+        repo.list_active_memories_for_subject = paused_list_active  # type: ignore[method-assign]
+        try:
+            inv_task = asyncio.create_task(
+                engine.invalidate(alice, target_id, datetime(2026, 9, 1, tzinfo=UTC), "changed")
+            )
+            await entered_resync.wait()
+
+            erase_task = asyncio.create_task(
+                engine.erase_subject(alice, "personal:alice", "alice")
+            )
+            await asyncio.sleep(0.02)
+            assert not erase_task.done(), "erase_subject must serialize with invalidate resync"
+
+            release_resync.set()
+            assert await inv_task is True
+            erased = await erase_task
+            assert erased["sources"] == 1
+            assert not alice_dir.exists()
+        finally:
+            release_resync.set()
+            repo.list_active_memories_for_subject = orig_list_active  # type: ignore[method-assign]
+
+        # Case B: erase_subject starts FIRST and pauses before cascade delete;
+        # concurrent invalidate completes DB invalidate_memory and waits on subject_sync_guard,
+        # then observes personal_dir gone and resurrects ZERO .md files.
+        await engine.retain(
+            alice, "personal:alice", RetainRequest(content="我常驻北京海淀，喜欢无糖冰美式")
+        )
+        assert await engine.flush_buffer(alice, "personal:alice", "alice") == 2
+        assert (alice_dir / "persona.md").is_file()
+        items2 = await repo.list_active_memories_for_subject(
+            alice, "personal:alice", "alice", limit=10
+        )
+        target_id2 = items2[0].id
+        orig_cascade = repo.cascade_erase_subject
+
+        async def paused_cascade(*args, **kwargs):
+            entered_erase.set()
+            await release_erase.wait()
+            return await orig_cascade(*args, **kwargs)
+
+        repo.cascade_erase_subject = paused_cascade  # type: ignore[method-assign]
+        try:
+            erase_task2 = asyncio.create_task(
+                engine.erase_subject(alice, "personal:alice", "alice")
+            )
+            await entered_erase.wait()
+
+            inv_task2 = asyncio.create_task(
+                engine.invalidate(alice, target_id2, datetime(2026, 9, 2, tzinfo=UTC), "race")
+            )
+            await asyncio.sleep(0.02)
+            assert not inv_task2.done(), "invalidate resync must block behind erasure barrier"
+
+            release_erase.set()
+            erased2 = await erase_task2
+            assert await inv_task2 is True
+            assert erased2["md_files"] >= 5
+            assert not alice_dir.exists()
+        finally:
+            release_erase.set()
+            repo.cascade_erase_subject = orig_cascade  # type: ignore[method-assign]
+    finally:
+        await engine.stop()
+        await repo.close()
+
+
+async def test_concurrent_erase_overlapping_sync_from_personal_md_resurrects_zero_data(
+    tmp_path: Path,
+) -> None:
+    engine, repo, export_dir = _build_engine(tmp_path, db_name="race_sync_md.db")
+    await repo.init_schema()
+    alice = RequestContext(tenant_id="t_race2", user_id="alice", agent_id="claude", roles=["owner"])
+    alice_dir = export_dir / "personal" / "alice"
+
+    try:
+        # Case A: pause inside get_space during sync_from_personal_md;
+        # with TOCTOU fixed, get_space runs inside subject_sync_guard so erase_subject waits
+        # and cleanly removes everything afterward (zero DB & disk resurrection).
+        await engine.retain(alice, "personal:alice", RetainRequest(content="我常驻北京海淀"))
+        assert await engine.flush_buffer(alice, "personal:alice", "alice") == 1
+        persona_md = alice_dir / "persona.md"
+        persona_md.write_text(
+            "---\n"
+            "subject_id: alice\n"
+            "space_id: personal:alice\n"
+            "updated_at: 2026-09-01T00:00:00+00:00\n"
+            "source_of_truth: memohub_db\n"
+            "---\n\n"
+            "# User Profile (alice)\n\n"
+            "## Static Facts\n"
+            "- 新增并发测试事实 A\n\n"
+            "## Dynamic Context\n"
+            "- (暂无)\n",
+            encoding="utf-8",
+        )
+
+        entered_get_space = asyncio.Event()
+        release_get_space = asyncio.Event()
+        orig_get_space = repo.get_space
+
+        async def paused_get_space(*args, **kwargs):
+            entered_get_space.set()
+            await release_get_space.wait()
+            return await orig_get_space(*args, **kwargs)
+
+        repo.get_space = paused_get_space  # type: ignore[method-assign]
+        try:
+            sync_task = asyncio.create_task(
+                engine.sync_from_personal_md(alice, "personal:alice", "alice")
+            )
+            await entered_get_space.wait()
+
+            erase_task = asyncio.create_task(
+                engine.erase_subject(alice, "personal:alice", "alice")
+            )
+            await asyncio.sleep(0.02)
+            assert not erase_task.done(), "erase_subject must wait while sync holds guard"
+
+            release_get_space.set()
+            sync_resp = await sync_task
+            assert sync_resp.profile.static_facts == ["新增并发测试事实 A"]
+            erased = await erase_task
+            assert erased["profiles"] == 1
+            assert not alice_dir.exists()
+            assert await repo.get_profile(alice, "personal:alice", "alice") is None
+        finally:
+            release_get_space.set()
+            repo.get_space = orig_get_space  # type: ignore[method-assign]
+
+        # Case B: pause at pre-guard can_write_space, run erase_subject to completion,
+        # then release can_write_space -> sync enters guard, sees persona.md deleted, raises
+        # ValueError instead of resurrecting pre-erasure snapshot!
+        await engine.retain(alice, "personal:alice", RetainRequest(content="我常驻北京海淀"))
+        assert await engine.flush_buffer(alice, "personal:alice", "alice") == 1
+        assert persona_md.is_file()
+
+        entered_acl = asyncio.Event()
+        release_acl = asyncio.Event()
+        orig_can_write = repo.can_write_space
+
+        async def paused_can_write(*args, **kwargs):
+            entered_acl.set()
+            await release_acl.wait()
+            return await orig_can_write(*args, **kwargs)
+
+        repo.can_write_space = paused_can_write  # type: ignore[method-assign]
+        try:
+            sync_task2 = asyncio.create_task(
+                engine.sync_from_personal_md(alice, "personal:alice", "alice")
+            )
+            await entered_acl.wait()
+
+            erased2 = await engine.erase_subject(alice, "personal:alice", "alice")
+            assert erased2["sources"] == 1
+            assert not alice_dir.exists()
+
+            release_acl.set()
+            with pytest.raises(ValueError, match="not found"):
+                await sync_task2
+        finally:
+            release_acl.set()
+            repo.can_write_space = orig_can_write  # type: ignore[method-assign]
+
+        assert not alice_dir.exists()
+        assert await repo.get_profile(alice, "personal:alice", "alice") is None
+        assert repo._conn is not None
+        for table in ("memory_items", "memory_sources", "user_profiles"):
+            cnt = repo._conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE tenant_id = ?",
+                ("t_race2",),
+            ).fetchone()[0]
+            assert cnt == 0, f"Unexpected resurrected rows in {table}: {cnt}"
+    finally:
+        await engine.stop()
+        await repo.close()
+
+
+async def test_concurrent_erase_overlapping_update_profile_resurrects_zero_data(
+    tmp_path: Path,
+) -> None:
+    engine, repo, export_dir = _build_engine(tmp_path, db_name="race_update_prof.db")
+    await repo.init_schema()
+    alice = RequestContext(tenant_id="t_race3", user_id="alice", agent_id="claude", roles=["owner"])
+    alice_dir = export_dir / "personal" / "alice"
+
+    try:
+        await engine.retain(alice, "personal:alice", RetainRequest(content="我常驻北京海淀"))
+        assert await engine.flush_buffer(alice, "personal:alice", "alice") == 1
+
+        entered_get_space = asyncio.Event()
+        release_get_space = asyncio.Event()
+        orig_get_space = repo.get_space
+
+        async def paused_get_space(*args, **kwargs):
+            entered_get_space.set()
+            await release_get_space.wait()
+            return await orig_get_space(*args, **kwargs)
+
+        repo.get_space = paused_get_space  # type: ignore[method-assign]
+        try:
+            upd_task = asyncio.create_task(
+                engine.update_profile(
+                    alice,
+                    "personal:alice",
+                    "alice",
+                    ProfileUpdateRequest(static_facts=["并发画像更新"], merge=True),
+                )
+            )
+            await entered_get_space.wait()
+
+            erase_task = asyncio.create_task(
+                engine.erase_subject(alice, "personal:alice", "alice")
+            )
+            await asyncio.sleep(0.02)
+            assert not erase_task.done(), "erase_subject must wait while update_profile holds guard"
+
+            release_get_space.set()
+            await upd_task
+            await erase_task
+        finally:
+            release_get_space.set()
+            repo.get_space = orig_get_space  # type: ignore[method-assign]
+
+        assert not alice_dir.exists()
+        assert await repo.get_profile(alice, "personal:alice", "alice") is None
+    finally:
+        await engine.stop()
+        await repo.close()

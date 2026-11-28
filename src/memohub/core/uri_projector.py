@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import uuid
 from collections import Counter, defaultdict
@@ -37,6 +38,9 @@ _WINDOWS_RESERVED_NAMES = frozenset(
     }
 )
 _WINDOWS_INVALID_CHARS = ("/", "\\", ":", "\x00", "<", ">", '"', "|", "?", "*")
+_PROFILE_URI_RE = re.compile(
+    r"^mem://(?:personal/[^/]+/)?(?:profile/)?(?:static|dynamic|persona)\.md\Z"
+)
 
 
 def _is_canonical_personal_space(space_id: str, subject_id: str) -> bool:
@@ -97,14 +101,7 @@ class UriProjector:
     @staticmethod
     def is_profile_uri(normalized_uri: str) -> bool:
         """Return True if normalized_uri points to a virtual profile Markdown leaf."""
-        return (
-            normalized_uri in {"mem://profile/static.md", "mem://profile/dynamic.md"}
-            or normalized_uri in {"mem://profile/persona.md", "mem://persona.md"}
-            or normalized_uri.endswith("/profile/static.md")
-            or normalized_uri.endswith("/profile/dynamic.md")
-            or normalized_uri.endswith("/profile/persona.md")
-            or normalized_uri.endswith("/persona.md")
-        )
+        return _PROFILE_URI_RE.fullmatch(normalized_uri) is not None
 
     @classmethod
     def _match_scope(cls, target_uri: str, item_uri: str) -> bool:
@@ -376,23 +373,18 @@ class UriProjector:
     ) -> str:
         norm_uri = self.normalize_uri(uri)
 
-        if norm_uri == "mem://profile/static.md" or norm_uri.endswith("/profile/static.md"):
-            if profile is None or not profile.static_facts:
-                return f"# {norm_uri} (Static Profile)\n\n(空)"
-            bullets = "\n".join(f"- {fact}" for fact in profile.static_facts)
-            return f"# {norm_uri} (Static Profile)\n\n{bullets}"
-
-        if norm_uri == "mem://profile/dynamic.md" or norm_uri.endswith("/profile/dynamic.md"):
-            if profile is None or not profile.dynamic_context:
-                return f"# {norm_uri} (Dynamic Profile)\n\n(空)"
-            bullets = "\n".join(f"- {entry}" for entry in profile.dynamic_context)
-            return f"# {norm_uri} (Dynamic Profile)\n\n{bullets}"
-
-        if (
-            norm_uri in {"mem://profile/persona.md", "mem://persona.md"}
-            or norm_uri.endswith("/profile/persona.md")
-            or norm_uri.endswith("/persona.md")
-        ):
+        if self.is_profile_uri(norm_uri):
+            leaf = norm_uri.rsplit("/", 1)[-1]
+            if leaf == "static.md":
+                if profile is None or not profile.static_facts:
+                    return f"# {norm_uri} (Static Profile)\n\n(空)"
+                bullets = "\n".join(f"- {fact}" for fact in profile.static_facts)
+                return f"# {norm_uri} (Static Profile)\n\n{bullets}"
+            if leaf == "dynamic.md":
+                if profile is None or not profile.dynamic_context:
+                    return f"# {norm_uri} (Dynamic Profile)\n\n(空)"
+                bullets = "\n".join(f"- {entry}" for entry in profile.dynamic_context)
+                return f"# {norm_uri} (Dynamic Profile)\n\n{bullets}"
             if profile is None:
                 return f"# {norm_uri} (Persona Profile)\n\n(空)"
             return self.render_profile_md(profile)

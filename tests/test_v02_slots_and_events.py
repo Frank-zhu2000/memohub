@@ -1576,3 +1576,380 @@ async def test_engine_ingest_event_order_ticket_ci_guard_and_idempotency(
     finally:
         await engine.stop()
         await repo.close()
+
+
+async def test_engine_concurrent_erase_overlapping_slots_and_slot_only_erasure(
+    tmp_path: Path,
+) -> None:
+    # 1. Slot-only Personal user (0 items, 0 profile) clears personal/alice/slots/*.md & DB
+    engine1, repo1, export1 = _make_engine(
+        tmp_path, db_name="slot_only_erase.db", mode="personal", enable_local_md=True
+    )
+    await repo1.init_schema()
+    alice = RequestContext(tenant_id="t_so", user_id="alice", agent_id="claude", roles=["owner"])
+    try:
+        await engine1.upsert_slot(
+            alice,
+            "personal:alice",
+            "account.tier",
+            SlotUpsertRequest(value="pro"),
+        )
+        alice_dir = export1 / "personal" / "alice"
+        assert (alice_dir / "slots" / "account.tier.md").is_file()
+        assert not (alice_dir / "persona.md").exists()
+
+        erased = await engine1.erase_subject(alice, "personal:alice", "alice")
+        assert erased["slots"] == 1
+        assert erased["md_files"] == 1
+        assert not alice_dir.exists()
+    finally:
+        await engine1.stop()
+        await repo1.close()
+
+    # 2. Concurrent erase_subject overlapping upsert_slot & invalidate_slot: 0 resurrected .md
+    engine2, repo2, export2 = _make_engine(
+        tmp_path, db_name="slot_race_erase.db", mode="personal", enable_local_md=True
+    )
+    await repo2.init_schema()
+    try:
+        await engine2.upsert_slot(
+            alice,
+            "personal:alice",
+            "race.key",
+            SlotUpsertRequest(value="v1"),
+        )
+        alice_dir2 = export2 / "personal" / "alice"
+        assert (alice_dir2 / "slots" / "race.key.md").is_file()
+
+        entered_upsert = asyncio.Event()
+        release_upsert = asyncio.Event()
+        orig_upsert_slot = repo2.upsert_slot
+
+        async def paused_upsert_slot(*args, **kwargs):
+            entered_upsert.set()
+            await release_upsert.wait()
+            return await orig_upsert_slot(*args, **kwargs)
+
+        repo2.upsert_slot = paused_upsert_slot  # type: ignore[method-assign]
+        try:
+            up_task = asyncio.create_task(
+                engine2.upsert_slot(
+                    alice,
+                    "personal:alice",
+                    "race.key",
+                    SlotUpsertRequest(value="v2", expected_version=1),
+                )
+            )
+            await entered_upsert.wait()
+
+            erase_task = asyncio.create_task(
+                engine2.erase_subject(alice, "personal:alice", "alice")
+            )
+            await asyncio.sleep(0.02)
+            assert not erase_task.done(), "erase_subject must wait behind subject_sync_guard"
+
+            release_upsert.set()
+            await up_task
+            erased2 = await erase_task
+            assert erased2["slots"] >= 2
+            assert not alice_dir2.exists()
+        finally:
+            release_upsert.set()
+            repo2.upsert_slot = orig_upsert_slot  # type: ignore[method-assign]
+
+        # Re-seed & test erase_subject overlapping invalidate_slot
+        await engine2.upsert_slot(
+            alice,
+            "personal:alice",
+            "race.inv",
+            SlotUpsertRequest(value="keep"),
+        )
+        assert (alice_dir2 / "slots" / "race.inv.md").is_file()
+
+        entered_inv = asyncio.Event()
+        release_inv = asyncio.Event()
+        orig_inv_slot = repo2.invalidate_slot
+
+        async def paused_inv_slot(*args, **kwargs):
+            entered_inv.set()
+            await release_inv.wait()
+            return await orig_inv_slot(*args, **kwargs)
+
+        repo2.invalidate_slot = paused_inv_slot  # type: ignore[method-assign]
+        try:
+            inv_task = asyncio.create_task(
+                engine2.invalidate_slot(
+                    alice,
+                    "personal:alice",
+                    "race.inv",
+                    SlotInvalidateRequest(expected_version=1),
+                )
+            )
+            await entered_inv.wait()
+
+            erase_task2 = asyncio.create_task(
+                engine2.erase_subject(alice, "personal:alice", "alice")
+            )
+            await asyncio.sleep(0.02)
+            assert not erase_task2.done()
+
+            release_inv.set()
+            assert await inv_task is True
+            erased3 = await erase_task2
+            assert erased3["slots"] >= 1
+            assert not alice_dir2.exists()
+        finally:
+            release_inv.set()
+            repo2.invalidate_slot = orig_inv_slot  # type: ignore[method-assign]
+    finally:
+        await engine2.stop()
+        await repo2.close()
+
+
+async def test_engine_event_atomicity_default_vis_shared_recall_persona_slot_and_empty_subject(
+    tmp_path: Path,
+) -> None:
+    engine, repo, _ = _make_engine(
+        tmp_path, db_name="fix1_minor_checks.db", mode="personal", enable_local_md=False
+    )
+    await repo.init_schema()
+    alice = RequestContext(tenant_id="t_fix", user_id="alice", agent_id="claude", roles=["owner"])
+    bob = RequestContext(tenant_id="t_fix", user_id="bob", agent_id="claude", roles=["member"])
+    try:
+        # 1. subject_id="" raises InvalidInputError on upsert_slot/get_slot/invalidate/recall
+        with pytest.raises(InvalidInputError):
+            await engine.upsert_slot(
+                alice, "personal:alice", "k", SlotUpsertRequest(subject_id="", value="x")
+            )
+        with pytest.raises(InvalidInputError):
+            await engine.get_slot(alice, "personal:alice", "k", subject_id="")
+        with pytest.raises(InvalidInputError):
+            await engine.invalidate_slot(
+                alice, "personal:alice", "k", SlotInvalidateRequest(subject_id="")
+            )
+        with pytest.raises(InvalidInputError):
+            await engine.recall(
+                alice, "personal:alice", RecallRequest(query="x", subject_id="")
+            )
+
+        # 2. browse_uri on slots/persona.md (personal & team) renders L2 slot details, NOT profile
+        await engine.update_profile(
+            alice,
+            "personal:alice",
+            "alice",
+            ProfileUpdateRequest(static_facts=["UserProfile static fact"], merge=False),
+        )
+        await engine.upsert_slot(
+            alice,
+            "personal:alice",
+            "persona",
+            SlotUpsertRequest(value={"role": "architect", "level": "L8"}),
+        )
+        personal_persona_slot = await engine.browse_uri(
+            alice, "personal:alice", "mem://personal/alice/slots/persona.md", tier=UriTier.L2
+        )
+        assert "L2 Details" in personal_persona_slot
+        assert "architect" in personal_persona_slot
+        assert "UserProfile static fact" not in personal_persona_slot
+
+        await repo.ensure_space(
+            alice,
+            SpaceRecord(
+                id="team:eng",
+                tenant_id="t_fix",
+                kind=SpaceKind.TEAM,
+                owner_id="alice",
+                default_visibility=Visibility.TEAM,
+            ),
+        )
+        await repo.grant_acl(
+            alice,
+            AclEntry(
+                id="acl_bob_write_team",
+                tenant_id="t_fix",
+                space_id="team:eng",
+                resource_uri_prefix="mem://team/eng/memories/",
+                principal_id="bob",
+                permission=AclPermission.WRITE,
+            ),
+        )
+        await engine.upsert_slot(
+            alice,
+            "team:eng",
+            "persona",
+            SlotUpsertRequest(value="team-persona-slot", visibility=Visibility.TEAM),
+        )
+        team_persona_slot = await engine.browse_uri(
+            alice, "team:eng", "mem://team/eng/slots/persona.md", tier=UriTier.L2
+        )
+        assert "L2 Details" in team_persona_slot
+        assert "team-persona-slot" in team_persona_slot
+        assert "UserProfile static fact" not in team_persona_slot
+
+        # 3. ingest_event with visibility=None resolves space.default_visibility
+        #    (team:eng -> TEAM; personal:alice -> PRIVATE)
+        team_evt = await engine.ingest_event(
+            alice,
+            "team:eng",
+            BusinessEventRequest(
+                adapter=BusinessEventKind.ORDER,
+                external_event_id="evt-vis-team",
+                visibility=None,
+                payload={"order_id": "ORD-77", "status": "paid", "customer_id": "cust_42"},
+            ),
+        )
+        assert team_evt.applied_slots[0].visibility == Visibility.TEAM
+
+        # Shared-space recall with subject_id=None returns non-caller slot (cust_42 != alice/bob)
+        bob_shared_recall = await engine.recall(
+            bob,
+            "team:eng",
+            RecallRequest(query="order", subject_id=None, include_profile=False),
+        )
+        assert any(
+            s.subject_id == "cust_42" and s.slot_key == "order.ORD-77.status"
+            for s in bob_shared_recall.slots
+        )
+
+        pers_evt = await engine.ingest_event(
+            alice,
+            "personal:alice",
+            BusinessEventRequest(
+                adapter=BusinessEventKind.ORDER,
+                external_event_id="evt-vis-pers",
+                visibility=None,
+                payload={"order_id": "ORD-88", "status": "paid"},
+            ),
+        )
+        assert pers_evt.applied_slots[0].visibility == Visibility.PRIVATE
+
+        # 4. ingest_event atomicity: failure on slot #2 (schema mismatch OR hidden PRIVATE/ACL)
+        #    rolls back L0 memory_sources & slot #1 so authorized retry works (deduplicated=False)
+        await engine.upsert_slot(
+            alice,
+            "team:eng",
+            "account.tier",
+            SlotUpsertRequest(
+                subject_id="cust_42",
+                value="pro",
+                visibility=Visibility.TEAM,
+                schema_spec=SlotSchemaSpec(
+                    value_type=SlotValueType.STRING,
+                    allowed_values=["free", "pro", "enterprise"],
+                ),
+            ),
+        )
+        # Slot #1 ("order.ORD-99.status") would succeed, slot #2 ("account.tier"="diamond") fails!
+        with pytest.raises(InvalidInputError):
+            await engine.ingest_event(
+                alice,
+                "team:eng",
+                BusinessEventRequest(
+                    adapter=BusinessEventKind.ORDER,
+                    external_event_id="evt-atomic-schema",
+                    visibility=Visibility.TEAM,
+                    payload={
+                        "order_id": "ORD-99",
+                        "status": "paid",
+                        "customer_id": "cust_42",
+                        "tier": "diamond",
+                    },
+                ),
+            )
+        assert repo._conn is not None
+        assert (
+            repo._conn.execute(
+                "SELECT COUNT(*) FROM memory_sources WHERE external_ref = ?",
+                ("evt-atomic-schema",),
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            await engine.get_slot(alice, "team:eng", "order.ORD-99.status", subject_id="cust_42")
+            is None
+        )
+        # Retrying with valid enum now succeeds with deduplicated=False!
+        retry_ok = await engine.ingest_event(
+            alice,
+            "team:eng",
+            BusinessEventRequest(
+                adapter=BusinessEventKind.ORDER,
+                external_event_id="evt-atomic-schema",
+                visibility=Visibility.TEAM,
+                payload={
+                    "order_id": "ORD-99",
+                    "status": "paid",
+                    "customer_id": "cust_42",
+                    "tier": "enterprise",
+                },
+            ),
+        )
+        assert retry_ok.deduplicated is False
+        assert {s.slot_key for s in retry_ok.applied_slots} == {
+            "order.ORD-99.status",
+            "account.tier",
+        }
+
+        # Unauthorized RESTRICTED slot write inside ingest_event also rolls back L0 cleanly
+        with pytest.raises(PermissionError):
+            await engine.ingest_event(
+                bob,
+                "team:eng",
+                BusinessEventRequest(
+                    adapter=BusinessEventKind.ORDER,
+                    external_event_id="evt-atomic-acl",
+                    visibility=Visibility.RESTRICTED,
+                    payload={"order_id": "ORD-101", "status": "paid", "customer_id": "cust_42"},
+                ),
+            )
+        assert (
+            repo._conn.execute(
+                "SELECT COUNT(*) FROM memory_sources WHERE external_ref = ?",
+                ("evt-atomic-acl",),
+            ).fetchone()[0]
+            == 0
+        )
+
+        # Hidden PRIVATE slot owned by Alice cannot be overwritten by Bob via ingest_event,
+        # and L0 external_event_id is NOT poisoned!
+        await engine.upsert_slot(
+            alice,
+            "team:eng",
+            "order.ORD-PRIV.status",
+            SlotUpsertRequest(subject_id="alice", value="pending", visibility=Visibility.PRIVATE),
+        )
+        with pytest.raises(PermissionError):
+            await engine.ingest_event(
+                bob,
+                "team:eng",
+                BusinessEventRequest(
+                    adapter=BusinessEventKind.ORDER,
+                    external_event_id="evt-atomic-priv",
+                    visibility=Visibility.TEAM,
+                    subject_id="alice",
+                    payload={"order_id": "ORD-PRIV", "status": "hijacked"},
+                ),
+            )
+        assert (
+            repo._conn.execute(
+                "SELECT COUNT(*) FROM memory_sources WHERE external_ref = ?",
+                ("evt-atomic-priv",),
+            ).fetchone()[0]
+            == 0
+        )
+        alice_retry_priv = await engine.ingest_event(
+            alice,
+            "team:eng",
+            BusinessEventRequest(
+                adapter=BusinessEventKind.ORDER,
+                external_event_id="evt-atomic-priv",
+                subject_id="alice",
+                payload={"order_id": "ORD-PRIV", "status": "paid"},
+            ),
+        )
+        assert alice_retry_priv.deduplicated is False
+        assert alice_retry_priv.applied_slots[0].value == "paid"
+        assert alice_retry_priv.applied_slots[0].visibility == Visibility.PRIVATE
+    finally:
+        await engine.stop()
+        await repo.close()

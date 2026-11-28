@@ -1,6 +1,7 @@
 """Abstract StorageRepository defining the single-core dual-profile contract."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
@@ -13,10 +14,22 @@ from memohub.models import (
     MemorySource,
     RecallFilters,
     RequestContext,
+    SlotSchemaSpec,
     SpaceKind,
     SpaceRecord,
     UserProfile,
+    Visibility,
 )
+
+
+def validate_slot_write_preconditions(ctx: RequestContext, slot: MemorySlot) -> None:
+    """Verify tenant, PRIVATE subject, and AGENT caller identity before slot mutation."""
+    if slot.tenant_id != ctx.tenant_id:
+        raise PermissionError("Cross-tenant slot write denied")
+    if slot.visibility == Visibility.PRIVATE and slot.subject_id != ctx.user_id:
+        raise PermissionError("Cannot write another user's private slot")
+    if slot.visibility == Visibility.AGENT and slot.agent_id != ctx.agent_id:
+        raise PermissionError("Cannot write another agent's slot")
 
 
 def eval_space_write_access(
@@ -359,3 +372,16 @@ class StorageRepository(ABC):
         reason: str = "",
     ) -> bool:
         """Bi-temporal soft invalidation of an active structured slot with optional CAS check."""
+
+    @abstractmethod
+    async def save_event_and_slots(
+        self,
+        ctx: RequestContext,
+        space: SpaceRecord,
+        source: MemorySource,
+        slots: list[MemorySlot],
+        *,
+        reason: str = "",
+        schema_validator: Callable[[MemorySlot, SlotSchemaSpec | None], None] | None = None,
+    ) -> tuple[MemorySource, bool, list[MemorySlot]]:
+        """Atomically persist L0 external-ref source and upsert all event slots in one tx."""

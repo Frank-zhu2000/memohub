@@ -241,13 +241,13 @@ def test_docker_compose_uses_named_volume_and_no_host_bind_mount() -> None:
 
 
 async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -> None:
-    # All 28 abstract methods of StorageRepository must be concrete on PostgresRepository
+    # All 29 abstract methods of StorageRepository must be concrete on PostgresRepository
     abstract_methods = {
         name
         for name, val in inspect.getmembers(StorageRepository)
         if getattr(val, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 28
+    assert len(abstract_methods) == 29
     for method_name in abstract_methods:
         impl = getattr(PostgresRepository, method_name)
         assert impl is not getattr(StorageRepository, method_name)
@@ -1255,6 +1255,179 @@ async def test_postgres_slot_advisory_lock_key_is_psycopg_text_safe() -> None:
         seen_keys.update(upsert_keys)
 
     assert len(seen_keys) == len(cases)
+
+
+async def test_postgres_save_event_and_slots_advisory_locks_and_rollback_hygiene() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    alice = RequestContext(
+        tenant_id="tenant_ev_pg", user_id="alice", agent_id="agent_a", roles=["member"]
+    )
+    t1 = datetime(2026, 4, 1, 10, 0, tzinfo=UTC)
+    space = SpaceRecord(
+        id="team:ops",
+        tenant_id="tenant_ev_pg",
+        kind=SpaceKind.TEAM,
+        owner_id="alice",
+        default_visibility=Visibility.TEAM,
+    )
+    source = MemorySource(
+        id="src_ev_pg_1",
+        tenant_id="tenant_ev_pg",
+        space_id="team:ops",
+        subject_id="alice",
+        kind="event",
+        external_ref="evt-pg-atomic-1",
+        content="Order paid",
+        content_hash="h_ev_pg_1",
+        visibility=Visibility.TEAM,
+        occurred_at=t1,
+        operation_id="op_ev_pg_1",
+    )
+    # Intentionally unsorted order ("z.key", "a.key") -> PG advisory locks MUST sort!
+    slot_z = MemorySlot(
+        id="slot_pg_z",
+        tenant_id="tenant_ev_pg",
+        space_id="team:ops",
+        subject_id="bob",
+        slot_key="z.key",
+        value="zv",
+        value_type=SlotValueType.STRING,
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/ops/slots/z.key.md",
+        valid_from=t1,
+        updated_by="alice",
+    )
+    slot_a = MemorySlot(
+        id="slot_pg_a",
+        tenant_id="tenant_ev_pg",
+        space_id="team:ops",
+        subject_id="alice",
+        slot_key="a.key",
+        value="av",
+        value_type=SlotValueType.STRING,
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/ops/slots/a.key.md",
+        valid_from=t1,
+        updated_by="alice",
+    )
+
+    def _fake_source_row(src: MemorySource) -> dict[str, Any]:
+        return {
+            "id": src.id,
+            "tenant_id": src.tenant_id,
+            "space_id": src.space_id,
+            "subject_id": src.subject_id,
+            "agent_id": src.agent_id,
+            "kind": src.kind,
+            "external_ref": src.external_ref,
+            "content": src.content,
+            "content_hash": src.content_hash,
+            "pii_redacted": src.pii_redacted,
+            "matched_guard_rules_json": list(src.matched_guard_rules),
+            "trust_level": src.trust_level,
+            "visibility": src.visibility.value,
+            "uri_hint": src.uri_hint,
+            "occurred_at": src.occurred_at,
+            "operation_id": src.operation_id,
+            "extract_status": src.extract_status.value,
+            "metadata_json": dict(src.metadata),
+            "created_at": src.created_at,
+            "deleted_at": src.deleted_at,
+        }
+
+    # 1. Commit path: sorted advisory locks acquired BEFORE queries; _source_tenants cached
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "alice", "has_write_acl": True},  # space write row
+            {
+                "id": "team:ops",
+                "tenant_id": "tenant_ev_pg",
+                "kind": "team",
+                "owner_id": "alice",
+                "default_visibility": "team",
+                "config_json": {},
+                "created_at": t1,
+            },  # _ensure_space_in_tx SELECT
+            None,  # _save_source_by_external_ref_in_tx pre-check
+            _fake_source_row(source),  # INSERT INTO memory_sources RETURNING *
+            None,  # slot_z active FOR UPDATE
+            None,  # slot_z id collision check
+            _fake_slot_row(slot_z.model_copy(update={"source_id": source.id})),
+            None,  # slot_a active FOR UPDATE
+            None,  # slot_a id collision check
+            _fake_slot_row(slot_a.model_copy(update={"source_id": source.id})),
+        ]
+    )
+    saved_src, created, saved_slots = await repo.save_event_and_slots(
+        alice, space, source, [slot_z, slot_a], reason="pg_atomic"
+    )
+    assert created is True
+    assert saved_src.id == "src_ev_pg_1"
+    assert [s.slot_key for s in saved_slots] == ["z.key", "a.key"]
+    assert pool.tx_events == ["begin", "commit"]
+    assert repo._source_tenants.get("src_ev_pg_1") == "tenant_ev_pg"
+
+    lock_keys = [
+        json.loads(params[0])
+        for sql, params in pool.executed
+        if "pg_advisory_xact_lock" in sql
+    ]
+    assert lock_keys == [
+        ["memohub:slot", "tenant_ev_pg", "team:ops", "alice", "a.key"],
+        ["memohub:slot", "tenant_ev_pg", "team:ops", "bob", "z.key"],
+    ]
+    first_lock_idx = next(
+        i for i, (sql, _) in enumerate(pool.executed) if "pg_advisory_xact_lock" in sql
+    )
+    first_space_idx = next(
+        i for i, (sql, _) in enumerate(pool.executed) if "FROM spaces" in sql
+    )
+    assert first_lock_idx < first_space_idx
+
+    # 2. Rollback path: failure on slot #2 rolls back tx and MUST NOT cache _source_tenants
+    pool.executed.clear()
+    pool.tx_events.clear()
+    bad_source = source.model_copy(update={"id": "src_ev_pg_rolled_back", "external_ref": "evt-rb"})
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "alice", "has_write_acl": True},
+            {
+                "id": "team:ops",
+                "tenant_id": "tenant_ev_pg",
+                "kind": "team",
+                "owner_id": "alice",
+                "default_visibility": "team",
+                "config_json": {},
+                "created_at": t1,
+            },
+            None,
+            _fake_source_row(bad_source),
+            None,  # slot_z active FOR UPDATE
+            None,  # slot_z id collision check
+            _fake_slot_row(slot_z.model_copy(update={"source_id": bad_source.id})),
+            None,  # slot_a active FOR UPDATE
+        ]
+    )
+
+    def _fail_slot_a_validator(_slot: MemorySlot, _schema: SlotSchemaSpec | None) -> None:
+        if _slot.slot_key == "a.key":
+            raise ValueError("simulated slot #2 failure")
+
+    with pytest.raises(ValueError, match="simulated slot #2 failure"):
+        await repo.save_event_and_slots(
+            alice,
+            space,
+            bad_source,
+            [slot_z, slot_a],
+            schema_validator=_fail_slot_a_validator,
+        )
+    assert pool.tx_events == ["begin", "rollback"]
+    assert "src_ev_pg_rolled_back" not in repo._source_tenants
 
 
 @pytest.mark.postgres

@@ -30,6 +30,7 @@ from memohub.exceptions import InvalidInputError, WriteBlockedError
 from memohub.models import (
     AclEntry,
     AclGrantRequest,
+    BusinessEventKind,
     BusinessEventRequest,
     BusinessEventResponse,
     ExtractStatus,
@@ -182,6 +183,12 @@ class MemoHubEngine:
         return await self.worker.flush_subject(ctx, space_id, target_subject)
 
     @staticmethod
+    def _resolve_target_subject(subject_id: str | None, fallback: str) -> str:
+        if subject_id is not None:
+            return _validate_subject_id(subject_id)
+        return _validate_subject_id(fallback)
+
+    @staticmethod
     def _append_unique_rules(target: list[str], additions: list[str]) -> None:
         for rule in additions:
             if rule not in target:
@@ -278,7 +285,7 @@ class MemoHubEngine:
         if not await self.repo.can_write_space(ctx, space_id):
             raise PermissionError(f"Slot write access denied for space {space_id!r}")
         validated_key = validate_slot_key(slot_key)
-        subject = _validate_subject_id(req.subject_id or ctx.user_id)
+        subject = self._resolve_target_subject(req.subject_id, ctx.user_id)
 
         existing_space = await self.repo.get_space(ctx, space_id)
         space_kind, default_vis = _infer_space_defaults(space_id)
@@ -378,7 +385,7 @@ class MemoHubEngine:
     ) -> MemorySlot | None:
         """Fetch a single structured slot by key (enforcing tenant, ACL & bi-temporal as_of)."""
         validated_key = validate_slot_key(slot_key)
-        subject = _validate_subject_id(subject_id or ctx.user_id)
+        subject = self._resolve_target_subject(subject_id, ctx.user_id)
         normalized_as_of = _normalize_utc(as_of) if as_of is not None else None
         return await self.repo.get_slot(
             ctx, space_id, subject, validated_key, as_of=normalized_as_of
@@ -415,7 +422,7 @@ class MemoHubEngine:
         if not await self.repo.can_write_space(ctx, space_id):
             raise PermissionError(f"Slot write access denied for space {space_id!r}")
         validated_key = validate_slot_key(slot_key)
-        subject = _validate_subject_id(req.subject_id or ctx.user_id)
+        subject = self._resolve_target_subject(req.subject_id, ctx.user_id)
         valid_to = _normalize_utc(req.valid_to) if req.valid_to is not None else utc_now()
 
         async with self.worker.subject_sync_guard(ctx.tenant_id, space_id, subject):
@@ -451,7 +458,7 @@ class MemoHubEngine:
         space_id: str,
         req: BusinessEventRequest,
     ) -> BusinessEventResponse:
-        """Guard, idempotently persist L0 event source, and deterministically upsert slots."""
+        """Guard, atomically persist L0 event + slots, and optionally enqueue narrative."""
         if not await self.repo.can_write_space(ctx, space_id):
             raise PermissionError(f"Write access denied for space {space_id!r}")
 
@@ -480,7 +487,7 @@ class MemoHubEngine:
         )
 
         # Guard adapted slot values strictly (reject prompt injection even in permissive mode)
-        guarded_slot_updates: list[SlotUpsertRequest] = []
+        guarded_pairs: list[tuple[str, SlotUpsertRequest]] = []
         any_redacted = False
         matched_rules: list[str] = []
         for slot_key, slot_req in zip(
@@ -491,24 +498,15 @@ class MemoHubEngine:
             )
             any_redacted = any_redacted or slot_red
             self._append_unique_rules(matched_rules, slot_rules)
-
-            # Pre-validate against any existing slot schema before persisting L0
-            existing_slot = await self.repo.get_slot(
-                ctx, space_id, normalized.subject_id, slot_key
-            )
-            existing_schema = existing_slot.schema_spec if existing_slot is not None else None
-            if existing_schema is not None:
-                eff_t = self._resolve_slot_value_type(
-                    guarded_val, slot_req.value_type, existing_schema
-                )
-                validate_slot_value(guarded_val, eff_t, existing_schema)
-
-            guarded_slot_updates.append(
-                slot_req.model_copy(
-                    update={
-                        "value": guarded_val,
-                        "valid_from": slot_req.valid_from or occurred_at,
-                    }
+            guarded_pairs.append(
+                (
+                    slot_key,
+                    slot_req.model_copy(
+                        update={
+                            "value": guarded_val,
+                            "valid_from": slot_req.valid_from or occurred_at,
+                        }
+                    ),
                 )
             )
 
@@ -521,9 +519,10 @@ class MemoHubEngine:
         any_redacted = any_redacted or sum_red or pay_red
         self._append_unique_rules(matched_rules, [*sum_rules, *pay_rules])
 
+        ext_ref = req.external_event_id.strip()
         event_doc = {
             "adapter": req.adapter.value,
-            "external_event_id": req.external_event_id.strip(),
+            "external_event_id": ext_ref,
             "subject_id": normalized.subject_id,
             "summary": guarded_summary,
             "payload": guarded_payload,
@@ -539,18 +538,13 @@ class MemoHubEngine:
             else "normal"
         )
 
-        await self.repo.ensure_space(
-            ctx,
-            SpaceRecord(
-                id=space_id,
-                tenant_id=ctx.tenant_id,
-                kind=space_kind,
-                owner_id=ctx.user_id,
-                default_visibility=default_vis,
-            ),
+        space_record = SpaceRecord(
+            id=space_id,
+            tenant_id=ctx.tenant_id,
+            kind=space_kind,
+            owner_id=ctx.user_id,
+            default_visibility=default_vis,
         )
-
-        ext_ref = req.external_event_id.strip()
         operation_id = f"op_{uuid.uuid4().hex[:12]}"
         source = MemorySource(
             id=f"src_{uuid.uuid4().hex[:12]}",
@@ -581,27 +575,97 @@ class MemoHubEngine:
                 "slot_keys": list(normalized.slot_keys),
             },
         )
-        saved_source, created = await self.repo.save_source_by_external_ref(ctx, source)
-        if not created:
-            return BusinessEventResponse(
-                source_id=saved_source.id,
-                external_event_id=saved_source.external_ref or ext_ref,
-                deduplicated=True,
-                pii_redacted=saved_source.pii_redacted,
-                matched_rules=list(saved_source.matched_guard_rules),
-                applied_slots=[],
-                narrative_enqueued=False,
-            )
 
-        applied_slots: list[MemorySlot] = []
-        for slot_key, slot_req in zip(normalized.slot_keys, guarded_slot_updates, strict=True):
-            saved_slot = await self.upsert_slot(
-                ctx,
-                space_id,
-                slot_key,
-                slot_req.model_copy(update={"source_id": saved_source.id}),
+        def _validate_event_slot(
+            candidate: MemorySlot, effective_schema: SlotSchemaSpec | None
+        ) -> None:
+            requested_t = (
+                None if req.adapter == BusinessEventKind.GENERIC else candidate.value_type
             )
-            applied_slots.append(saved_slot)
+            eff_t = self._resolve_slot_value_type(
+                candidate.value, requested_t, effective_schema
+            )
+            validate_slot_value(candidate.value, eff_t, effective_schema)
+
+        async with self.worker.subject_sync_guard(
+            ctx.tenant_id, space_id, normalized.subject_id
+        ):
+            slots_to_apply: list[MemorySlot] = []
+            for slot_key, slot_req in guarded_pairs:
+                existing_slot = await self.repo.get_slot(
+                    ctx, space_id, normalized.subject_id, slot_key
+                )
+                slot_vis = (
+                    req.visibility
+                    if req.visibility is not None
+                    else (
+                        existing_slot.visibility
+                        if existing_slot is not None
+                        else effective_vis
+                    )
+                )
+                existing_schema = (
+                    existing_slot.schema_spec if existing_slot is not None else None
+                )
+                requested_t = (
+                    None if req.adapter == BusinessEventKind.GENERIC else slot_req.value_type
+                )
+                eff_type = self._resolve_slot_value_type(
+                    slot_req.value, requested_t, existing_schema
+                )
+                slots_to_apply.append(
+                    MemorySlot(
+                        id=f"slot_{uuid.uuid4().hex[:12]}",
+                        tenant_id=ctx.tenant_id,
+                        space_id=space_id,
+                        subject_id=normalized.subject_id,
+                        slot_key=slot_key,
+                        value=slot_req.value,
+                        value_type=eff_type,
+                        schema_spec=existing_schema,
+                        visibility=slot_vis,
+                        uri_path=self.projector.slot_uri(
+                            space_id, normalized.subject_id, slot_key
+                        ),
+                        agent_id=ctx.agent_id,
+                        source_id=source.id,
+                        valid_from=_normalize_utc(slot_req.valid_from or occurred_at),
+                        updated_by=ctx.user_id,
+                    )
+                )
+
+            saved_source, created, applied_slots = await self.repo.save_event_and_slots(
+                ctx,
+                space_record,
+                source,
+                slots_to_apply,
+                reason=f"event:{req.adapter.value}:{ext_ref}",
+                schema_validator=_validate_event_slot,
+            )
+            if not created:
+                return BusinessEventResponse(
+                    source_id=saved_source.id,
+                    external_event_id=saved_source.external_ref or ext_ref,
+                    deduplicated=True,
+                    pii_redacted=saved_source.pii_redacted,
+                    matched_rules=list(saved_source.matched_guard_rules),
+                    applied_slots=[],
+                    narrative_enqueued=False,
+                )
+
+            if (
+                self.cfg.mode == "personal"
+                and self.projector.enable_local_md
+                and effective_kind == SpaceKind.PERSONAL
+                and _is_canonical_personal_space(space_id, normalized.subject_id)
+                and normalized.subject_id == ctx.user_id
+            ):
+                active_slots = await self.repo.list_slots(
+                    ctx, space_id, subject_id=normalized.subject_id
+                )
+                self.projector.sync_personal_slots(
+                    normalized.subject_id, space_id, active_slots
+                )
 
         narrative_enqueued = False
         if req.enqueue_narrative:
@@ -758,8 +822,15 @@ class MemoHubEngine:
         self, ctx: RequestContext, space_id: str, req: RecallRequest
     ) -> RecallResponse:
         t0 = time.perf_counter()
-        subject = req.subject_id or ctx.user_id
-        profile = await self.get_profile(ctx, space_id, subject) if req.include_profile else None
+        if req.subject_id is not None:
+            profile_subject = _validate_subject_id(req.subject_id)
+            slot_subject_filter: str | None = profile_subject
+        else:
+            profile_subject = ctx.user_id
+            slot_subject_filter = None
+        profile = (
+            await self.get_profile(ctx, space_id, profile_subject) if req.include_profile else None
+        )
         budget = (
             req.budget_tokens if req.budget_tokens > 0 else self.cfg.default_recall_budget_tokens
         )
@@ -770,7 +841,7 @@ class MemoHubEngine:
             raw_slots = await self.repo.list_slots(
                 ctx,
                 space_id,
-                subject_id=req.subject_id,
+                subject_id=slot_subject_filter,
                 as_of=normalized_as_of,
             )
             if req.uri_prefix:
@@ -819,7 +890,7 @@ class MemoHubEngine:
                 latency_ms,
                 self.cfg.recall_timeout_ms,
                 space_id,
-                subject,
+                profile_subject,
             )
             return RecallResponse(
                 profile=profile,

@@ -6,7 +6,7 @@ import asyncio
 import json
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,7 +19,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
-from memohub.exceptions import ConflictError, EmbeddingDimensionError
+from memohub.exceptions import ConflictError, EmbeddingDimensionError, InvalidInputError
 from memohub.models import (
     AclEntry,
     AclPermission,
@@ -50,6 +50,7 @@ from memohub.storage.base import (
     eval_space_write_access,
     eval_subject_erase_access,
     recall_filters_are_empty,
+    validate_slot_write_preconditions,
 )
 from memohub.storage.tokenizer import build_pg_tsquery, tokenize_for_fts
 
@@ -508,34 +509,39 @@ class PostgresRepository(StorageRepository):
             await self._pool.close()
             self._pool = None
 
+    async def _ensure_space_in_tx(
+        self, cur: Any, ctx: RequestContext, space: SpaceRecord
+    ) -> SpaceRecord:
+        await cur.execute(
+            """
+            INSERT INTO spaces (
+                id, tenant_id, kind, owner_id, default_visibility, config_json, created_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (tenant_id, id) DO NOTHING
+            """,
+            (
+                space.id,
+                ctx.tenant_id,
+                space.kind.value,
+                space.owner_id,
+                space.default_visibility.value,
+                json.dumps(space.config, ensure_ascii=False),
+                _ensure_utc(space.created_at) or utc_now(),
+            ),
+        )
+        await cur.execute(
+            "SELECT * FROM spaces WHERE tenant_id = %s AND id = %s",
+            (ctx.tenant_id, space.id),
+        )
+        row = await cur.fetchone()
+        assert row is not None
+        return _row_to_space(row)
+
     async def ensure_space(self, ctx: RequestContext, space: SpaceRecord) -> SpaceRecord:
         if space.tenant_id != ctx.tenant_id:
             raise PermissionError("Cross-tenant space operation denied")
         async with self._tenant_tx(ctx.tenant_id) as cur:
-            await cur.execute(
-                """
-                INSERT INTO spaces (
-                    id, tenant_id, kind, owner_id, default_visibility, config_json, created_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (tenant_id, id) DO NOTHING
-                """,
-                (
-                    space.id,
-                    ctx.tenant_id,
-                    space.kind.value,
-                    space.owner_id,
-                    space.default_visibility.value,
-                    json.dumps(space.config, ensure_ascii=False),
-                    _ensure_utc(space.created_at) or utc_now(),
-                ),
-            )
-            await cur.execute(
-                "SELECT * FROM spaces WHERE tenant_id = %s AND id = %s",
-                (ctx.tenant_id, space.id),
-            )
-            row = await cur.fetchone()
-            assert row is not None
-            return _row_to_space(row)
+            return await self._ensure_space_in_tx(cur, ctx, space)
 
     async def get_space(self, ctx: RequestContext, space_id: str) -> SpaceRecord | None:
         async with self._tenant_tx(ctx.tenant_id) as cur:
@@ -625,6 +631,171 @@ class PostgresRepository(StorageRepository):
             rows = await cur.fetchall()
             return [_row_to_acl(r) for r in rows]
 
+    async def _save_source_no_ref_in_tx(
+        self, cur: Any, ctx: RequestContext, source: MemorySource
+    ) -> tuple[MemorySource, bool]:
+        normalized_source = (
+            source.model_copy(update={"external_ref": None})
+            if source.external_ref is not None
+            else source
+        )
+        await cur.execute(
+            """
+            SELECT * FROM memory_sources
+            WHERE tenant_id = %s AND space_id = %s AND subject_id = %s
+              AND content_hash = %s AND external_ref IS NULL AND deleted_at IS NULL
+            LIMIT 1
+            """,
+            (
+                ctx.tenant_id,
+                normalized_source.space_id,
+                normalized_source.subject_id,
+                normalized_source.content_hash,
+            ),
+        )
+        pre_existing = await cur.fetchone()
+        if pre_existing is not None:
+            return _row_to_source(pre_existing), False
+
+        await cur.execute(
+            """
+            INSERT INTO memory_sources (
+                id, tenant_id, space_id, subject_id, agent_id, kind, external_ref,
+                content, content_hash, pii_redacted, matched_guard_rules_json,
+                trust_level, visibility, uri_hint, occurred_at, operation_id,
+                extract_status, metadata_json, created_at, deleted_at
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            )
+            ON CONFLICT (tenant_id, space_id, subject_id, content_hash)
+            WHERE external_ref IS NULL AND deleted_at IS NULL
+            DO NOTHING
+            RETURNING *
+            """,
+            (
+                normalized_source.id,
+                ctx.tenant_id,
+                normalized_source.space_id,
+                normalized_source.subject_id,
+                normalized_source.agent_id,
+                normalized_source.kind,
+                None,
+                normalized_source.content,
+                normalized_source.content_hash,
+                bool(normalized_source.pii_redacted),
+                json.dumps(normalized_source.matched_guard_rules, ensure_ascii=False),
+                normalized_source.trust_level,
+                normalized_source.visibility.value,
+                normalized_source.uri_hint,
+                _ensure_utc(normalized_source.occurred_at) or utc_now(),
+                normalized_source.operation_id,
+                normalized_source.extract_status.value,
+                json.dumps(normalized_source.metadata, ensure_ascii=False),
+                _ensure_utc(normalized_source.created_at) or utc_now(),
+                _ensure_utc(normalized_source.deleted_at),
+            ),
+        )
+        inserted = await cur.fetchone()
+        if inserted is not None:
+            return _row_to_source(inserted), True
+
+        await cur.execute(
+            """
+            SELECT * FROM memory_sources
+            WHERE tenant_id = %s AND space_id = %s AND subject_id = %s
+              AND content_hash = %s AND external_ref IS NULL AND deleted_at IS NULL
+            LIMIT 1
+            """,
+            (
+                ctx.tenant_id,
+                normalized_source.space_id,
+                normalized_source.subject_id,
+                normalized_source.content_hash,
+            ),
+        )
+        existing = await cur.fetchone()
+        assert existing is not None
+        return _row_to_source(existing), False
+
+    async def _save_source_by_external_ref_in_tx(
+        self, cur: Any, ctx: RequestContext, source: MemorySource
+    ) -> tuple[MemorySource, bool]:
+        ext_ref = _normalize_external_ref(source.external_ref)
+        if ext_ref is None:
+            return await self._save_source_no_ref_in_tx(cur, ctx, source)
+        normalized_source = (
+            source.model_copy(update={"external_ref": ext_ref})
+            if ext_ref != source.external_ref
+            else source
+        )
+        await cur.execute(
+            """
+            SELECT * FROM memory_sources
+            WHERE tenant_id = %s AND space_id = %s AND kind = %s
+              AND external_ref = %s AND deleted_at IS NULL
+            LIMIT 1
+            """,
+            (ctx.tenant_id, normalized_source.space_id, normalized_source.kind, ext_ref),
+        )
+        pre_existing = await cur.fetchone()
+        if pre_existing is not None:
+            return _row_to_source(pre_existing), False
+
+        await cur.execute(
+            """
+            INSERT INTO memory_sources (
+                id, tenant_id, space_id, subject_id, agent_id, kind, external_ref,
+                content, content_hash, pii_redacted, matched_guard_rules_json,
+                trust_level, visibility, uri_hint, occurred_at, operation_id,
+                extract_status, metadata_json, created_at, deleted_at
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            )
+            ON CONFLICT (tenant_id, space_id, kind, external_ref)
+            WHERE external_ref IS NOT NULL AND deleted_at IS NULL
+            DO NOTHING
+            RETURNING *
+            """,
+            (
+                normalized_source.id,
+                ctx.tenant_id,
+                normalized_source.space_id,
+                normalized_source.subject_id,
+                normalized_source.agent_id,
+                normalized_source.kind,
+                ext_ref,
+                normalized_source.content,
+                normalized_source.content_hash,
+                bool(normalized_source.pii_redacted),
+                json.dumps(normalized_source.matched_guard_rules, ensure_ascii=False),
+                normalized_source.trust_level,
+                normalized_source.visibility.value,
+                normalized_source.uri_hint,
+                _ensure_utc(normalized_source.occurred_at) or utc_now(),
+                normalized_source.operation_id,
+                normalized_source.extract_status.value,
+                json.dumps(normalized_source.metadata, ensure_ascii=False),
+                _ensure_utc(normalized_source.created_at) or utc_now(),
+                _ensure_utc(normalized_source.deleted_at),
+            ),
+        )
+        inserted = await cur.fetchone()
+        if inserted is not None:
+            return _row_to_source(inserted), True
+
+        await cur.execute(
+            """
+            SELECT * FROM memory_sources
+            WHERE tenant_id = %s AND space_id = %s AND kind = %s
+              AND external_ref = %s AND deleted_at IS NULL
+            LIMIT 1
+            """,
+            (ctx.tenant_id, normalized_source.space_id, normalized_source.kind, ext_ref),
+        )
+        existing = await cur.fetchone()
+        assert existing is not None
+        return _row_to_source(existing), False
+
     async def save_source(
         self, ctx: RequestContext, source: MemorySource
     ) -> tuple[MemorySource, bool]:
@@ -638,188 +809,20 @@ class PostgresRepository(StorageRepository):
                 else source
             )
             return await self.save_source_by_external_ref(ctx, normalized)
-        normalized_source = (
-            source.model_copy(update={"external_ref": None})
-            if source.external_ref is not None
-            else source
-        )
         async with self._tenant_tx(ctx.tenant_id) as cur:
-            await cur.execute(
-                """
-                SELECT * FROM memory_sources
-                WHERE tenant_id = %s AND space_id = %s AND subject_id = %s
-                  AND content_hash = %s AND external_ref IS NULL AND deleted_at IS NULL
-                LIMIT 1
-                """,
-                (
-                    ctx.tenant_id,
-                    normalized_source.space_id,
-                    normalized_source.subject_id,
-                    normalized_source.content_hash,
-                ),
-            )
-            pre_existing = await cur.fetchone()
-            if pre_existing is not None:
-                saved_existing = _row_to_source(pre_existing)
-                self._remember_source_tenant(saved_existing.id, ctx.tenant_id)
-                return saved_existing, False
-
-            await cur.execute(
-                """
-                INSERT INTO memory_sources (
-                    id, tenant_id, space_id, subject_id, agent_id, kind, external_ref,
-                    content, content_hash, pii_redacted, matched_guard_rules_json,
-                    trust_level, visibility, uri_hint, occurred_at, operation_id,
-                    extract_status, metadata_json, created_at, deleted_at
-                ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
-                )
-                ON CONFLICT (tenant_id, space_id, subject_id, content_hash)
-                WHERE external_ref IS NULL AND deleted_at IS NULL
-                DO NOTHING
-                RETURNING *
-                """,
-                (
-                    normalized_source.id,
-                    ctx.tenant_id,
-                    normalized_source.space_id,
-                    normalized_source.subject_id,
-                    normalized_source.agent_id,
-                    normalized_source.kind,
-                    None,
-                    normalized_source.content,
-                    normalized_source.content_hash,
-                    bool(normalized_source.pii_redacted),
-                    json.dumps(normalized_source.matched_guard_rules, ensure_ascii=False),
-                    normalized_source.trust_level,
-                    normalized_source.visibility.value,
-                    normalized_source.uri_hint,
-                    _ensure_utc(normalized_source.occurred_at) or utc_now(),
-                    normalized_source.operation_id,
-                    normalized_source.extract_status.value,
-                    json.dumps(normalized_source.metadata, ensure_ascii=False),
-                    _ensure_utc(normalized_source.created_at) or utc_now(),
-                    _ensure_utc(normalized_source.deleted_at),
-                ),
-            )
-            inserted = await cur.fetchone()
-            if inserted is not None:
-                saved = _row_to_source(inserted)
-                self._remember_source_tenant(saved.id, ctx.tenant_id)
-                return saved, True
-
-            await cur.execute(
-                """
-                SELECT * FROM memory_sources
-                WHERE tenant_id = %s AND space_id = %s AND subject_id = %s
-                  AND content_hash = %s AND external_ref IS NULL AND deleted_at IS NULL
-                LIMIT 1
-                """,
-                (
-                    ctx.tenant_id,
-                    normalized_source.space_id,
-                    normalized_source.subject_id,
-                    normalized_source.content_hash,
-                ),
-            )
-            existing = await cur.fetchone()
-            assert existing is not None
-            saved_existing = _row_to_source(existing)
-            self._remember_source_tenant(saved_existing.id, ctx.tenant_id)
-            return saved_existing, False
+            saved, created = await self._save_source_no_ref_in_tx(cur, ctx, source)
+        self._remember_source_tenant(saved.id, ctx.tenant_id)
+        return saved, created
 
     async def save_source_by_external_ref(
         self, ctx: RequestContext, source: MemorySource
     ) -> tuple[MemorySource, bool]:
         if source.tenant_id != ctx.tenant_id:
             raise PermissionError("Cross-tenant source write denied")
-        ext_ref = _normalize_external_ref(source.external_ref)
-        if ext_ref is None:
-            normalized = (
-                source.model_copy(update={"external_ref": None})
-                if source.external_ref is not None
-                else source
-            )
-            return await self.save_source(ctx, normalized)
-        normalized_source = (
-            source.model_copy(update={"external_ref": ext_ref})
-            if ext_ref != source.external_ref
-            else source
-        )
         async with self._tenant_tx(ctx.tenant_id) as cur:
-            await cur.execute(
-                """
-                SELECT * FROM memory_sources
-                WHERE tenant_id = %s AND space_id = %s AND kind = %s
-                  AND external_ref = %s AND deleted_at IS NULL
-                LIMIT 1
-                """,
-                (ctx.tenant_id, normalized_source.space_id, normalized_source.kind, ext_ref),
-            )
-            pre_existing = await cur.fetchone()
-            if pre_existing is not None:
-                saved_existing = _row_to_source(pre_existing)
-                self._remember_source_tenant(saved_existing.id, ctx.tenant_id)
-                return saved_existing, False
-
-            await cur.execute(
-                """
-                INSERT INTO memory_sources (
-                    id, tenant_id, space_id, subject_id, agent_id, kind, external_ref,
-                    content, content_hash, pii_redacted, matched_guard_rules_json,
-                    trust_level, visibility, uri_hint, occurred_at, operation_id,
-                    extract_status, metadata_json, created_at, deleted_at
-                ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
-                )
-                ON CONFLICT (tenant_id, space_id, kind, external_ref)
-                WHERE external_ref IS NOT NULL AND deleted_at IS NULL
-                DO NOTHING
-                RETURNING *
-                """,
-                (
-                    normalized_source.id,
-                    ctx.tenant_id,
-                    normalized_source.space_id,
-                    normalized_source.subject_id,
-                    normalized_source.agent_id,
-                    normalized_source.kind,
-                    ext_ref,
-                    normalized_source.content,
-                    normalized_source.content_hash,
-                    bool(normalized_source.pii_redacted),
-                    json.dumps(normalized_source.matched_guard_rules, ensure_ascii=False),
-                    normalized_source.trust_level,
-                    normalized_source.visibility.value,
-                    normalized_source.uri_hint,
-                    _ensure_utc(normalized_source.occurred_at) or utc_now(),
-                    normalized_source.operation_id,
-                    normalized_source.extract_status.value,
-                    json.dumps(normalized_source.metadata, ensure_ascii=False),
-                    _ensure_utc(normalized_source.created_at) or utc_now(),
-                    _ensure_utc(normalized_source.deleted_at),
-                ),
-            )
-            inserted = await cur.fetchone()
-            if inserted is not None:
-                saved = _row_to_source(inserted)
-                self._remember_source_tenant(saved.id, ctx.tenant_id)
-                return saved, True
-
-            await cur.execute(
-                """
-                SELECT * FROM memory_sources
-                WHERE tenant_id = %s AND space_id = %s AND kind = %s
-                  AND external_ref = %s AND deleted_at IS NULL
-                LIMIT 1
-                """,
-                (ctx.tenant_id, normalized_source.space_id, normalized_source.kind, ext_ref),
-            )
-            existing = await cur.fetchone()
-            assert existing is not None
-            saved_existing = _row_to_source(existing)
-            self._remember_source_tenant(saved_existing.id, ctx.tenant_id)
-            return saved_existing, False
+            saved, created = await self._save_source_by_external_ref_in_tx(cur, ctx, source)
+        self._remember_source_tenant(saved.id, ctx.tenant_id)
+        return saved, created
 
     async def claim_pending_sources(
         self, tenant_id: str, space_id: str, subject_id: str, limit: int = 20
@@ -1756,6 +1759,193 @@ class PostgresRepository(StorageRepository):
                 cur, ctx, existing["space_id"], existing["uri_path"]
             )
 
+    async def _upsert_slot_in_tx(
+        self,
+        cur: Any,
+        ctx: RequestContext,
+        slot: MemorySlot,
+        *,
+        expected_version: int | None = None,
+        reason: str = "",
+        acquire_lock: bool = True,
+        schema_validator: Callable[[MemorySlot, SlotSchemaSpec | None], None] | None = None,
+    ) -> MemorySlot:
+        now_utc = utc_now()
+        new_valid_from = _ensure_utc(slot.valid_from) or now_utc
+        updated_by = slot.updated_by or ctx.user_id
+
+        verified_restricted_uri: str | None = None
+        if slot.visibility == Visibility.RESTRICTED:
+            await self._assert_restricted_slot_writable(cur, ctx, slot.space_id, slot.uri_path)
+            verified_restricted_uri = slot.uri_path
+
+        if acquire_lock:
+            slot_lock_key = _slot_advisory_lock_key(
+                ctx.tenant_id, slot.space_id, slot.subject_id, slot.slot_key
+            )
+            await cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (slot_lock_key,),
+            )
+
+        await cur.execute(
+            """
+            SELECT s.*
+            FROM memory_slots s
+            WHERE s.tenant_id = %s AND s.space_id = %s
+              AND s.subject_id = %s AND s.slot_key = %s
+              AND s.status = 'active' AND s.valid_to IS NULL
+            LIMIT 1
+            FOR UPDATE
+            """,
+            (ctx.tenant_id, slot.space_id, slot.subject_id, slot.slot_key),
+        )
+        existing = await cur.fetchone()
+
+        if existing is not None:
+            await self._assert_existing_slot_writable(
+                cur, ctx, existing, verified_restricted_uri=verified_restricted_uri
+            )
+
+        current_version = int(existing["version"]) if existing is not None else 0
+        if expected_version is not None and expected_version != current_version:
+            raise ConflictError(
+                f"Slot {slot.slot_key!r} version conflict: "
+                f"expected {expected_version}, actual {current_version}",
+                expected_version=expected_version,
+                actual_version=current_version,
+            )
+
+        existing_schema: SlotSchemaSpec | None = None
+        if existing is not None and existing["schema_spec_json"] is not None:
+            raw_spec = existing["schema_spec_json"]
+            if isinstance(raw_spec, str):
+                raw_spec = json.loads(raw_spec)
+            existing_schema = SlotSchemaSpec.model_validate(raw_spec)
+        effective_schema = slot.schema_spec if slot.schema_spec is not None else existing_schema
+        if schema_validator is not None:
+            schema_validator(slot, effective_schema)
+
+        before_json: str | None = None
+        if existing is not None:
+            prev_valid_from = _parse_dt(existing["valid_from"]) or new_valid_from
+            old_valid_to = max(prev_valid_from, new_valid_from)
+            await cur.execute(
+                """
+                UPDATE memory_slots
+                SET status = 'invalidated', valid_to = %s, expired_at = %s
+                WHERE id = %s AND tenant_id = %s
+                """,
+                (old_valid_to, now_utc, existing["id"], ctx.tenant_id),
+            )
+            before_json = json.dumps(
+                {
+                    "slot_id": existing["id"],
+                    "slot_key": existing["slot_key"],
+                    "value": existing["value_json"],
+                    "version": current_version,
+                    "status": existing["status"],
+                },
+                ensure_ascii=False,
+            )
+
+        next_version = current_version + 1
+        if not slot.id or (existing is not None and slot.id == existing["id"]):
+            new_id = f"slot_{uuid.uuid4().hex[:12]}"
+        else:
+            await cur.execute(
+                "SELECT 1 FROM memory_slots WHERE id = %s LIMIT 1",
+                (slot.id,),
+            )
+            id_taken = await cur.fetchone()
+            new_id = f"slot_{uuid.uuid4().hex[:12]}" if id_taken is not None else slot.id
+        schema_spec_param = (
+            Jsonb(effective_schema.model_dump(mode="json"))
+            if effective_schema is not None
+            else None
+        )
+        try:
+            await cur.execute(
+                """
+                INSERT INTO memory_slots (
+                    id, tenant_id, space_id, subject_id, agent_id, slot_key,
+                    value_json, value_type, schema_spec_json, visibility, uri_path,
+                    source_id, valid_from, valid_to, recorded_at, expired_at,
+                    status, version, updated_by
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s,
+                    %s, %s, NULL, %s, NULL,
+                    'active', %s, %s
+                )
+                RETURNING *
+                """,
+                (
+                    new_id,
+                    ctx.tenant_id,
+                    slot.space_id,
+                    slot.subject_id,
+                    slot.agent_id,
+                    slot.slot_key,
+                    Jsonb(slot.value),
+                    slot.value_type.value,
+                    schema_spec_param,
+                    slot.visibility.value,
+                    slot.uri_path,
+                    slot.source_id,
+                    new_valid_from,
+                    now_utc,
+                    next_version,
+                    updated_by,
+                ),
+            )
+        except psycopg.errors.InsufficientPrivilege as exc:
+            raise PermissionError("Cross-tenant slot write denied") from exc
+        except psycopg.errors.UniqueViolation as exc:
+            diag = getattr(exc, "diag", None)
+            constraint_name = getattr(diag, "constraint_name", None)
+            if constraint_name == "uq_slots_active" or "uq_slots_active" in str(exc):
+                raise ConflictError(
+                    f"Slot {slot.slot_key!r} concurrent active version conflict",
+                    expected_version=expected_version,
+                    actual_version=current_version + 1,
+                ) from exc
+            raise
+
+        stored = await cur.fetchone()
+        assert stored is not None
+
+        after_json = json.dumps(
+            {
+                "slot_id": new_id,
+                "slot_key": slot.slot_key,
+                "value": slot.value,
+                "version": next_version,
+                "status": MemoryStatus.ACTIVE.value,
+            },
+            ensure_ascii=False,
+        )
+        await cur.execute(
+            """
+            INSERT INTO memory_revisions (
+                id, tenant_id, memory_id, action, reason, actor_id,
+                before_json, after_json, created_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                f"rev_{uuid.uuid4().hex[:12]}",
+                ctx.tenant_id,
+                new_id,
+                "slot_update" if existing is not None else "slot_create",
+                reason,
+                ctx.user_id,
+                before_json,
+                after_json,
+                now_utc,
+            ),
+        )
+        return _row_to_slot(stored)
+
     async def upsert_slot(
         self,
         ctx: RequestContext,
@@ -1764,17 +1954,7 @@ class PostgresRepository(StorageRepository):
         expected_version: int | None = None,
         reason: str = "",
     ) -> MemorySlot:
-        if slot.tenant_id != ctx.tenant_id:
-            raise PermissionError("Cross-tenant slot write denied")
-        if slot.visibility == Visibility.PRIVATE and slot.subject_id != ctx.user_id:
-            raise PermissionError("Cannot write another user's private slot")
-        if slot.visibility == Visibility.AGENT and slot.agent_id != ctx.agent_id:
-            raise PermissionError("Cannot write another agent's slot")
-
-        now_utc = utc_now()
-        new_valid_from = _ensure_utc(slot.valid_from) or now_utc
-        updated_by = slot.updated_by or ctx.user_id
-
+        validate_slot_write_preconditions(ctx, slot)
         async with self._tenant_tx(ctx.tenant_id) as cur:
             space_row = await self._fetch_space_write_row(cur, ctx, slot.space_id)
             if not eval_space_write_access(ctx, slot.space_id, space_row):
@@ -1786,167 +1966,14 @@ class PostgresRepository(StorageRepository):
             )
             if is_personal and slot.subject_id != ctx.user_id:
                 raise PermissionError("Cannot write another subject's slot in a personal space")
-
-            verified_restricted_uri: str | None = None
-            if slot.visibility == Visibility.RESTRICTED:
-                await self._assert_restricted_slot_writable(cur, ctx, slot.space_id, slot.uri_path)
-                verified_restricted_uri = slot.uri_path
-
-            slot_lock_key = _slot_advisory_lock_key(
-                ctx.tenant_id, slot.space_id, slot.subject_id, slot.slot_key
+            return await self._upsert_slot_in_tx(
+                cur,
+                ctx,
+                slot,
+                expected_version=expected_version,
+                reason=reason,
+                acquire_lock=True,
             )
-            await cur.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                (slot_lock_key,),
-            )
-
-            await cur.execute(
-                """
-                SELECT s.*
-                FROM memory_slots s
-                WHERE s.tenant_id = %s AND s.space_id = %s
-                  AND s.subject_id = %s AND s.slot_key = %s
-                  AND s.status = 'active' AND s.valid_to IS NULL
-                LIMIT 1
-                FOR UPDATE
-                """,
-                (ctx.tenant_id, slot.space_id, slot.subject_id, slot.slot_key),
-            )
-            existing = await cur.fetchone()
-
-            if existing is not None:
-                await self._assert_existing_slot_writable(
-                    cur, ctx, existing, verified_restricted_uri=verified_restricted_uri
-                )
-
-            current_version = int(existing["version"]) if existing is not None else 0
-            if expected_version is not None and expected_version != current_version:
-                raise ConflictError(
-                    f"Slot {slot.slot_key!r} version conflict: "
-                    f"expected {expected_version}, actual {current_version}",
-                    expected_version=expected_version,
-                    actual_version=current_version,
-                )
-
-            before_json: str | None = None
-            if existing is not None:
-                prev_valid_from = _parse_dt(existing["valid_from"]) or new_valid_from
-                old_valid_to = max(prev_valid_from, new_valid_from)
-                await cur.execute(
-                    """
-                    UPDATE memory_slots
-                    SET status = 'invalidated', valid_to = %s, expired_at = %s
-                    WHERE id = %s AND tenant_id = %s
-                    """,
-                    (old_valid_to, now_utc, existing["id"], ctx.tenant_id),
-                )
-                before_json = json.dumps(
-                    {
-                        "slot_id": existing["id"],
-                        "slot_key": existing["slot_key"],
-                        "value": existing["value_json"],
-                        "version": current_version,
-                        "status": existing["status"],
-                    },
-                    ensure_ascii=False,
-                )
-
-            next_version = current_version + 1
-            if not slot.id or (existing is not None and slot.id == existing["id"]):
-                new_id = f"slot_{uuid.uuid4().hex[:12]}"
-            else:
-                await cur.execute(
-                    "SELECT 1 FROM memory_slots WHERE id = %s LIMIT 1",
-                    (slot.id,),
-                )
-                id_taken = await cur.fetchone()
-                new_id = f"slot_{uuid.uuid4().hex[:12]}" if id_taken is not None else slot.id
-            schema_spec_param = (
-                Jsonb(slot.schema_spec.model_dump(mode="json"))
-                if slot.schema_spec is not None
-                else None
-            )
-            try:
-                await cur.execute(
-                    """
-                    INSERT INTO memory_slots (
-                        id, tenant_id, space_id, subject_id, agent_id, slot_key,
-                        value_json, value_type, schema_spec_json, visibility, uri_path,
-                        source_id, valid_from, valid_to, recorded_at, expired_at,
-                        status, version, updated_by
-                    ) VALUES (
-                        %s, %s, %s, %s, %s, %s,
-                        %s, %s, %s, %s, %s,
-                        %s, %s, NULL, %s, NULL,
-                        'active', %s, %s
-                    )
-                    RETURNING *
-                    """,
-                    (
-                        new_id,
-                        ctx.tenant_id,
-                        slot.space_id,
-                        slot.subject_id,
-                        slot.agent_id,
-                        slot.slot_key,
-                        Jsonb(slot.value),
-                        slot.value_type.value,
-                        schema_spec_param,
-                        slot.visibility.value,
-                        slot.uri_path,
-                        slot.source_id,
-                        new_valid_from,
-                        now_utc,
-                        next_version,
-                        updated_by,
-                    ),
-                )
-            except psycopg.errors.InsufficientPrivilege as exc:
-                raise PermissionError("Cross-tenant slot write denied") from exc
-            except psycopg.errors.UniqueViolation as exc:
-                diag = getattr(exc, "diag", None)
-                constraint_name = getattr(diag, "constraint_name", None)
-                if constraint_name == "uq_slots_active" or "uq_slots_active" in str(exc):
-                    raise ConflictError(
-                        f"Slot {slot.slot_key!r} concurrent active version conflict",
-                        expected_version=expected_version,
-                        actual_version=current_version + 1,
-                    ) from exc
-                raise
-
-            stored = await cur.fetchone()
-            assert stored is not None
-
-            after_json = json.dumps(
-                {
-                    "slot_id": new_id,
-                    "slot_key": slot.slot_key,
-                    "value": slot.value,
-                    "version": next_version,
-                    "status": MemoryStatus.ACTIVE.value,
-                },
-                ensure_ascii=False,
-            )
-            await cur.execute(
-                """
-                INSERT INTO memory_revisions (
-                    id, tenant_id, memory_id, action, reason, actor_id,
-                    before_json, after_json, created_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (
-                    f"rev_{uuid.uuid4().hex[:12]}",
-                    ctx.tenant_id,
-                    new_id,
-                    "slot_update" if existing is not None else "slot_create",
-                    reason,
-                    ctx.user_id,
-                    before_json,
-                    after_json,
-                    now_utc,
-                ),
-            )
-            return _row_to_slot(stored)
 
     async def get_slot(
         self,
@@ -2151,3 +2178,74 @@ class PostgresRepository(StorageRepository):
                 ),
             )
             return True
+
+    async def save_event_and_slots(
+        self,
+        ctx: RequestContext,
+        space: SpaceRecord,
+        source: MemorySource,
+        slots: list[MemorySlot],
+        *,
+        reason: str = "",
+        schema_validator: Callable[[MemorySlot, SlotSchemaSpec | None], None] | None = None,
+    ) -> tuple[MemorySource, bool, list[MemorySlot]]:
+        if space.tenant_id != ctx.tenant_id or source.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant event write denied")
+        for slot in slots:
+            validate_slot_write_preconditions(ctx, slot)
+            if slot.space_id != space.id:
+                raise InvalidInputError("Slot space_id does not match target event space_id")
+
+        lock_keys = [
+            _slot_advisory_lock_key(ctx.tenant_id, space.id, subj, key)
+            for subj, key in sorted({(s.subject_id, s.slot_key) for s in slots})
+        ]
+
+        saved_source: MemorySource
+        created: bool
+        applied_slots: list[MemorySlot] = []
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            for lock_key in lock_keys:
+                await cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (lock_key,),
+                )
+            space_row = await self._fetch_space_write_row(cur, ctx, space.id)
+            if not eval_space_write_access(ctx, space.id, space_row):
+                raise PermissionError(f"Write access denied for space {space.id!r}")
+            is_personal = (
+                (space_row is not None and space_row["kind"] == SpaceKind.PERSONAL.value)
+                or space.id == "personal"
+                or space.id.startswith("personal:")
+            )
+            if is_personal and source.subject_id != ctx.user_id:
+                raise PermissionError(
+                    "Personal space event ingest requires subject_id == caller user_id"
+                )
+            if source.visibility == Visibility.PRIVATE and source.subject_id != ctx.user_id:
+                raise PermissionError("PRIVATE visibility requires subject_id == caller user_id")
+
+            await self._ensure_space_in_tx(cur, ctx, space)
+            saved_source, created = await self._save_source_by_external_ref_in_tx(
+                cur, ctx, source
+            )
+            if created:
+                for slot in slots:
+                    prepared_slot = (
+                        slot.model_copy(update={"source_id": saved_source.id})
+                        if slot.source_id != saved_source.id
+                        else slot
+                    )
+                    saved_slot = await self._upsert_slot_in_tx(
+                        cur,
+                        ctx,
+                        prepared_slot,
+                        expected_version=None,
+                        reason=reason or f"event:{saved_source.external_ref or saved_source.id}",
+                        acquire_lock=False,
+                        schema_validator=schema_validator,
+                    )
+                    applied_slots.append(saved_slot)
+
+        self._remember_source_tenant(saved_source.id, ctx.tenant_id)
+        return saved_source, created, applied_slots

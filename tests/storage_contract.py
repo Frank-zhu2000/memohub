@@ -1997,10 +1997,92 @@ async def assert_slots_and_event_idempotency_contract(
     with pytest.raises(PermissionError):
         await repo.save_source_by_external_ref(other_tenant_admin, evt_src_1)
 
-    # 6. cascade_erase_subject leaves 0 residue for subject's slots (active + historical)
+    # 6. save_event_and_slots atomicity: failure on slot #2 or ACL rolls back L0 & slot #1
+    ev_space = SpaceRecord(
+        id="team:slots_acl",
+        tenant_id="tenant_slots",
+        kind=SpaceKind.TEAM,
+        owner_id="boss",
+        default_visibility=Visibility.TEAM,
+    )
+    atomic_src = MemorySource(
+        id="src_atomic_fail",
+        tenant_id="tenant_slots",
+        space_id="team:slots_acl",
+        subject_id="service_prod",
+        kind="event",
+        external_ref="evt-atomic-1",
+        content="Atomic event test",
+        content_hash="hash_atomic_1",
+        visibility=Visibility.TEAM,
+        operation_id="op_atomic_1",
+    )
+    ok_slot = MemorySlot(
+        id="slot_atomic_1",
+        tenant_id="tenant_slots",
+        space_id="team:slots_acl",
+        subject_id="service_prod",
+        slot_key="atomic.first",
+        value="ok",
+        value_type=SlotValueType.STRING,
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/slots_acl/slots/atomic.first.md",
+        updated_by="dave",
+    )
+    bad_rest_slot = MemorySlot(
+        id="slot_atomic_2",
+        tenant_id="tenant_slots",
+        space_id="team:slots_acl",
+        subject_id="service_prod",
+        slot_key="atomic.second",
+        value="blocked",
+        value_type=SlotValueType.STRING,
+        visibility=Visibility.RESTRICTED,
+        uri_path="mem://team/slots_acl/secret_1/atomic.second.md",
+        updated_by="dave",
+    )
+    # Dave lacks RESTRICTED write on secret_1/ -> slot #2 fails -> slot #1 & L0 must roll back!
+    with pytest.raises(PermissionError):
+        await repo.save_event_and_slots(
+            dave, ev_space, atomic_src, [ok_slot, bad_rest_slot], reason="atomic_acl_fail"
+        )
+    assert await repo.get_slot(dave, "team:slots_acl", "service_prod", "atomic.first") is None
+    assert await repo.get_slot(dave, "team:slots_acl", "service_prod", "atomic.second") is None
+
+    # Now retry with authorized Alice & SAME external_ref="evt-atomic-1": MUST NOT be poisoned!
+    saved_ev_src, ev_created, ev_slots = await repo.save_event_and_slots(
+        alice,
+        ev_space,
+        atomic_src.model_copy(update={"id": "src_atomic_retry"}),
+        [
+            ok_slot.model_copy(update={"id": "slot_atomic_ok_1"}),
+            bad_rest_slot.model_copy(
+                update={"id": "slot_atomic_ok_2", "value": "allowed"}
+            ),
+        ],
+        reason="atomic_retry_ok",
+    )
+    assert ev_created is True
+    assert saved_ev_src.id == "src_atomic_retry"
+    assert [s.slot_key for s in ev_slots] == ["atomic.first", "atomic.second"]
+
+    # Replay with same external_ref deduplicates cleanly with 0 slot mutations
+    replay_ev_src, replay_created, replay_slots = await repo.save_event_and_slots(
+        alice,
+        ev_space,
+        atomic_src.model_copy(update={"id": "src_atomic_dup"}),
+        [ok_slot.model_copy(update={"id": "slot_atomic_dup", "value": "mutated"})],
+    )
+    assert replay_created is False
+    assert replay_ev_src.id == "src_atomic_retry"
+    assert replay_slots == []
+    unchanged_first = await repo.get_slot(alice, "team:slots_acl", "service_prod", "atomic.first")
+    assert unchanged_first is not None and unchanged_first.value == "ok"
+
+    # 7. cascade_erase_subject leaves 0 residue for subject's slots (active + historical)
     erased_prod = await repo.cascade_erase_subject(admin_same, "team:slots_acl", "service_prod")
-    # ts_team (v1 inv) + recreated + ts_rest_hit + ts_rest_trap + 2 sibling traps
-    assert erased_prod["slots"] == 6
+    # ts_team (v1 inv) + recreated + ts_rest_hit + ts_rest_trap + 2 sibling traps + 2 atomic slots
+    assert erased_prod["slots"] == 8
     assert await repo.list_slots(admin_same, "team:slots_acl", subject_id="service_prod") == []
     assert (
         await repo.list_slots(

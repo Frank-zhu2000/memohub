@@ -84,6 +84,165 @@
         "title": "AclPermission",
         "type": "string"
       },
+      "BusinessEventKind": {
+        "enum": [
+          "order",
+          "ticket",
+          "github_ci",
+          "generic"
+        ],
+        "title": "BusinessEventKind",
+        "type": "string"
+      },
+      "BusinessEventRequest": {
+        "properties": {
+          "adapter": {
+            "$ref": "#/components/schemas/BusinessEventKind",
+            "default": "generic"
+          },
+          "enqueue_narrative": {
+            "default": false,
+            "title": "Enqueue Narrative",
+            "type": "boolean"
+          },
+          "external_event_id": {
+            "title": "External Event Id",
+            "type": "string"
+          },
+          "occurred_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Occurred At"
+          },
+          "payload": {
+            "additionalProperties": true,
+            "title": "Payload",
+            "type": "object"
+          },
+          "subject_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Subject Id"
+          },
+          "visibility": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Visibility"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "external_event_id",
+          "payload"
+        ],
+        "title": "BusinessEventRequest",
+        "type": "object"
+      },
+      "BusinessEventResponse": {
+        "properties": {
+          "applied_slots": {
+            "items": {
+              "$ref": "#/components/schemas/MemorySlot"
+            },
+            "title": "Applied Slots",
+            "type": "array"
+          },
+          "deduplicated": {
+            "default": false,
+            "title": "Deduplicated",
+            "type": "boolean"
+          },
+          "external_event_id": {
+            "title": "External Event Id",
+            "type": "string"
+          },
+          "matched_rules": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Matched Rules",
+            "type": "array"
+          },
+          "narrative_enqueued": {
+            "default": false,
+            "title": "Narrative Enqueued",
+            "type": "boolean"
+          },
+          "pii_redacted": {
+            "default": false,
+            "title": "Pii Redacted",
+            "type": "boolean"
+          },
+          "source_id": {
+            "title": "Source Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_id",
+          "external_event_id"
+        ],
+        "title": "BusinessEventResponse",
+        "type": "object"
+      },
+      "ConflictErrorResponse": {
+        "properties": {
+          "actual_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Current active slot version stored in DB.",
+            "title": "Actual Version"
+          },
+          "detail": {
+            "description": "Optimistic-locking (CAS) conflict explanation.",
+            "title": "Detail",
+            "type": "string"
+          },
+          "expected_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-supplied expected slot version.",
+            "title": "Expected Version"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "ConflictErrorResponse",
+        "type": "object"
+      },
       "EraseSubjectResponse": {
         "properties": {
           "erased": {
@@ -1850,6 +2009,64 @@
         "title": "RetainResponse",
         "type": "object"
       },
+      "SlotInvalidateRequest": {
+        "properties": {
+          "expected_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Version"
+          },
+          "reason": {
+            "default": "",
+            "title": "Reason",
+            "type": "string"
+          },
+          "subject_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject Id"
+          },
+          "valid_to": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Valid To"
+          }
+        },
+        "title": "SlotInvalidateRequest",
+        "type": "object"
+      },
+      "SlotListResponse": {
+        "properties": {
+          "slots": {
+            "items": {
+              "$ref": "#/components/schemas/MemorySlot"
+            },
+            "title": "Slots",
+            "type": "array"
+          }
+        },
+        "title": "SlotListResponse",
+        "type": "object"
+      },
       "SlotSchemaSpec": {
         "properties": {
           "allowed_values": {
@@ -1886,6 +2103,98 @@
           "value_type"
         ],
         "title": "SlotSchemaSpec",
+        "type": "object"
+      },
+      "SlotUpsertRequest": {
+        "properties": {
+          "expected_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Version"
+          },
+          "reason": {
+            "default": "",
+            "title": "Reason",
+            "type": "string"
+          },
+          "schema_spec": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SlotSchemaSpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Id"
+          },
+          "subject_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject Id"
+          },
+          "valid_from": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Valid From"
+          },
+          "value": {
+            "title": "Value"
+          },
+          "value_type": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SlotValueType"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "visibility": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Visibility"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "title": "SlotUpsertRequest",
         "type": "object"
       },
       "SlotValueType": {
@@ -4116,6 +4425,150 @@
         ]
       }
     },
+    "/v1/spaces/{space_id}/events": {
+      "post": {
+        "description": "Verify optional `X-MemoHub-Signature-256` / `X-Hub-Signature-256` HMAC-SHA256 against exact raw request bytes before payload parsing, enforce L0 idempotency by `(kind, external_event_id)`, and atomically project adapted structured slots.",
+        "operationId": "ingest_event_v1_spaces__space_id__events_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional HMAC-SHA256 webhook signature (`sha256=<64-hex>`) over exact raw request body bytes.",
+            "in": "header",
+            "name": "X-MemoHub-Signature-256",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional HMAC-SHA256 webhook signature (`sha256=<64-hex>`) over exact raw request body bytes.",
+              "title": "X-Memohub-Signature-256"
+            }
+          },
+          {
+            "description": "GitHub-compatible HMAC-SHA256 webhook signature (`sha256=<64-hex>`) over exact raw request body bytes.",
+            "in": "header",
+            "name": "X-Hub-Signature-256",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "GitHub-compatible HMAC-SHA256 webhook signature (`sha256=<64-hex>`) over exact raw request body bytes.",
+              "title": "X-Hub-Signature-256"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BusinessEventRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BusinessEventResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key or webhook HMAC-SHA256 signature (`X-MemoHub-Signature-256` / `X-Hub-Signature-256`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WriteBlockedErrorResponse"
+                }
+              }
+            },
+            "description": "Blocked by WriteGuard (prompt injection) or invalid input."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Ingest signed idempotent business event",
+        "tags": [
+          "events"
+        ]
+      }
+    },
     "/v1/spaces/{space_id}/profile/{subject_id}": {
       "get": {
         "description": "Fetch precomputed static facts and dynamic context for `subject_id` in `space_id` (ACL-isolated; returns an empty profile envelope when unauthorized or absent).",
@@ -4544,6 +4997,544 @@
         ]
       }
     },
+    "/v1/spaces/{space_id}/slots": {
+      "get": {
+        "description": "Enumerate structured slots in `space_id` with SQL-pushed tenant and four-tier ACL isolation, optional `subject_id`, `prefix`, and bi-temporal `as_of` filters.",
+        "operationId": "list_slots_v1_spaces__space_id__slots_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "subject_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Subject Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "prefix",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Prefix"
+            }
+          },
+          {
+            "in": "query",
+            "name": "as_of",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "As Of"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SlotListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List structured slots in a space",
+        "tags": [
+          "slots"
+        ]
+      }
+    },
+    "/v1/spaces/{space_id}/slots/{slot_key}": {
+      "get": {
+        "description": "Fetch a structured slot by `slot_key` enforcing tenant isolation, four-tier SQL ACL, optional `subject_id` filter, and bi-temporal `as_of` replay.",
+        "operationId": "get_slot_v1_spaces__space_id__slots__slot_key__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "slot_key",
+            "required": true,
+            "schema": {
+              "title": "Slot Key",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "subject_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Subject Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "as_of",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "As Of"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemorySlot"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target memory item not found or invisible under caller ACL."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Read a single structured slot by key",
+        "tags": [
+          "slots"
+        ]
+      },
+      "put": {
+        "description": "Validate `slot_key` and runtime value/schema, run WriteGuard PII redaction and prompt-injection checks, enforce optional CAS `expected_version` optimistic locking (`409` on mismatch), and sync Personal Markdown slot views if applicable.",
+        "operationId": "upsert_slot_v1_spaces__space_id__slots__slot_key__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "slot_key",
+            "required": true,
+            "schema": {
+              "title": "Slot Key",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SlotUpsertRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemorySlot"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictErrorResponse"
+                }
+              }
+            },
+            "description": "Optimistic-locking (CAS) expected_version mismatch."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WriteBlockedErrorResponse"
+                }
+              }
+            },
+            "description": "Blocked by WriteGuard (prompt injection) or invalid input."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Create or CAS-update a structured slot",
+        "tags": [
+          "slots"
+        ]
+      }
+    },
+    "/v1/spaces/{space_id}/slots/{slot_key}:invalidate": {
+      "post": {
+        "description": "Soft-invalidate an active structured slot at `valid_to` with optional CAS `expected_version` check (`409` on mismatch), record an audit revision, and refresh Personal Markdown slot projections if active.",
+        "operationId": "invalidate_slot_v1_spaces__space_id__slots__slot_key__invalidate_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "slot_key",
+            "required": true,
+            "schema": {
+              "title": "Slot Key",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SlotInvalidateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidateResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target memory item not found or invisible under caller ACL."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictErrorResponse"
+                }
+              }
+            },
+            "description": "Optimistic-locking (CAS) expected_version mismatch."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Bi-temporally invalidate a structured slot",
+        "tags": [
+          "slots"
+        ]
+      }
+    },
     "/v1/subjects/{subject_id}/erasure": {
       "delete": {
         "description": "Transactionally erase all L0 sources, L1 facts, vector rows, FTS entries, provenance, revisions, dual-layer profile, and Personal Markdown files for `subject_id`.",
@@ -4922,6 +5913,14 @@
     {
       "description": "Validated Personal-mode Markdown projection sync back into DB truth.",
       "name": "personal-md"
+    },
+    {
+      "description": "Deterministic bi-temporal structured `memory_slot` CRUD, CAS optimistic locking, and soft invalidation.",
+      "name": "slots"
+    },
+    {
+      "description": "HMAC-SHA256 verified, idempotent business event adapters (`order`, `ticket`, `github_ci`, `generic`) projecting into structured slots and optional narratives.",
+      "name": "events"
     },
     {
       "description": "Thin Mem0 v1 / SDK v3 compatibility router delegating exclusively to `MemoHubEngine`.",

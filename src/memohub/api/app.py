@@ -5,10 +5,12 @@ from datetime import UTC, datetime
 from typing import Annotated, Any
 
 import uvicorn
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+from pydantic.json_schema import models_json_schema
 
 from memohub import __version__
 from memohub.api.compat_mem0 import build_mem0_router
@@ -17,14 +19,23 @@ from memohub.core.engine import MemoHubEngine
 from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
 from memohub.core.uri_projector import UriProjector
-from memohub.exceptions import ConfigurationError, InvalidInputError, WriteBlockedError
+from memohub.exceptions import (
+    ConfigurationError,
+    ConflictError,
+    InvalidInputError,
+    SignatureVerificationError,
+    WriteBlockedError,
+)
 from memohub.models import (
     AclEntry,
     AclGrantRequest,
+    BusinessEventRequest,
+    BusinessEventResponse,
     MdSyncRequest,
     MdSyncResponse,
     MemoryItem,
     MemoryRevision,
+    MemorySlot,
     MemorySource,
     ProfileUpdateRequest,
     RecallRequest,
@@ -32,6 +43,9 @@ from memohub.models import (
     RequestContext,
     RetainRequest,
     RetainResponse,
+    SlotInvalidateRequest,
+    SlotListResponse,
+    SlotUpsertRequest,
     UriNode,
     UriTier,
     UserProfile,
@@ -76,6 +90,20 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
     {
         "name": "personal-md",
         "description": "Validated Personal-mode Markdown projection sync back into DB truth.",
+    },
+    {
+        "name": "slots",
+        "description": (
+            "Deterministic bi-temporal structured `memory_slot` CRUD, CAS optimistic locking, "
+            "and soft invalidation."
+        ),
+    },
+    {
+        "name": "events",
+        "description": (
+            "HMAC-SHA256 verified, idempotent business event adapters (`order`, `ticket`, "
+            "`github_ci`, `generic`) projecting into structured slots and optional narratives."
+        ),
     },
     {
         "name": "mem0-compat",
@@ -197,6 +225,25 @@ async def handle_invalid_input_error(_request: Request, exc: InvalidInputError) 
     return JSONResponse(status_code=422, content={"detail": str(exc)})
 
 
+@app.exception_handler(ConflictError)
+async def handle_conflict_error(_request: Request, exc: ConflictError) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": str(exc),
+            "expected_version": exc.expected_version,
+            "actual_version": exc.actual_version,
+        },
+    )
+
+
+@app.exception_handler(SignatureVerificationError)
+async def handle_signature_verification_error(
+    _request: Request, exc: SignatureVerificationError
+) -> JSONResponse:
+    return JSONResponse(status_code=401, content={"detail": str(exc)})
+
+
 class InvalidatePayload(BaseModel):
     valid_to: datetime | None = Field(
         default=None,
@@ -248,10 +295,27 @@ class WriteBlockedErrorResponse(BaseModel):
     )
 
 
+class ConflictErrorResponse(BaseModel):
+    detail: str = Field(description="Optimistic-locking (CAS) conflict explanation.")
+    expected_version: int | None = Field(
+        default=None, description="Caller-supplied expected slot version."
+    )
+    actual_version: int | None = Field(
+        default=None, description="Current active slot version stored in DB."
+    )
+
+
 _ERR_401: dict[str, Any] = {
     "model": ErrorResponse,
     "description": (
         "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+    ),
+}
+_ERR_401_WEBHOOK: dict[str, Any] = {
+    "model": ErrorResponse,
+    "description": (
+        "Invalid or missing Team Bearer API key or webhook HMAC-SHA256 signature "
+        "(`X-MemoHub-Signature-256` / `X-Hub-Signature-256`)."
     ),
 }
 _ERR_403: dict[str, Any] = {
@@ -261,6 +325,10 @@ _ERR_403: dict[str, Any] = {
 _ERR_404: dict[str, Any] = {
     "model": ErrorResponse,
     "description": "Target memory item not found or invisible under caller ACL.",
+}
+_ERR_409: dict[str, Any] = {
+    "model": ConflictErrorResponse,
+    "description": "Optimistic-locking (CAS) expected_version mismatch.",
 }
 _ERR_422: dict[str, Any] = {
     "model": ErrorResponse,
@@ -439,6 +507,184 @@ async def recall(
     return await engine.recall(ctx, space_id, req)
 
 
+@app.put(
+    "/v1/spaces/{space_id}/slots/{slot_key}",
+    tags=["slots"],
+    response_model=MemorySlot,
+    summary="Create or CAS-update a structured slot",
+    description=(
+        "Validate `slot_key` and runtime value/schema, run WriteGuard PII redaction and "
+        "prompt-injection checks, enforce optional CAS `expected_version` optimistic locking "
+        "(`409` on mismatch), and sync Personal Markdown slot views if applicable."
+    ),
+    responses={
+        401: _ERR_401,
+        403: _ERR_403,
+        409: _ERR_409,
+        422: _ERR_422_GUARD,
+    },
+)
+async def upsert_slot(
+    space_id: str,
+    slot_key: str,
+    req: SlotUpsertRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> MemorySlot:
+    return await engine.upsert_slot(ctx, space_id, slot_key, req)
+
+
+@app.get(
+    "/v1/spaces/{space_id}/slots/{slot_key}",
+    tags=["slots"],
+    response_model=MemorySlot,
+    summary="Read a single structured slot by key",
+    description=(
+        "Fetch a structured slot by `slot_key` enforcing tenant isolation, four-tier SQL ACL, "
+        "optional `subject_id` filter, and bi-temporal `as_of` replay."
+    ),
+    responses={401: _ERR_401, 404: _ERR_404, 422: _ERR_422},
+)
+async def get_slot(
+    space_id: str,
+    slot_key: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    subject_id: Annotated[str | None, Query()] = None,
+    as_of: Annotated[datetime | None, Query()] = None,
+) -> MemorySlot:
+    slot = await engine.get_slot(
+        ctx, space_id, slot_key, subject_id=subject_id, as_of=as_of
+    )
+    if slot is None:
+        raise HTTPException(status_code=404, detail="Slot not found")
+    return slot
+
+
+@app.get(
+    "/v1/spaces/{space_id}/slots",
+    tags=["slots"],
+    response_model=SlotListResponse,
+    summary="List structured slots in a space",
+    description=(
+        "Enumerate structured slots in `space_id` with SQL-pushed tenant and four-tier ACL "
+        "isolation, optional `subject_id`, `prefix`, and bi-temporal `as_of` filters."
+    ),
+    responses={401: _ERR_401, 422: _ERR_422},
+)
+async def list_slots(
+    space_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    subject_id: Annotated[str | None, Query()] = None,
+    prefix: Annotated[str | None, Query()] = None,
+    as_of: Annotated[datetime | None, Query()] = None,
+) -> SlotListResponse:
+    slots = await engine.list_slots(
+        ctx, space_id, subject_id=subject_id, prefix=prefix, as_of=as_of
+    )
+    return SlotListResponse(slots=slots)
+
+
+@app.post(
+    "/v1/spaces/{space_id}/slots/{slot_key}:invalidate",
+    tags=["slots"],
+    response_model=InvalidateResponse,
+    summary="Bi-temporally invalidate a structured slot",
+    description=(
+        "Soft-invalidate an active structured slot at `valid_to` with optional CAS "
+        "`expected_version` check (`409` on mismatch), record an audit revision, and refresh "
+        "Personal Markdown slot projections if active."
+    ),
+    responses={
+        401: _ERR_401,
+        403: _ERR_403,
+        404: _ERR_404,
+        409: _ERR_409,
+        422: _ERR_422,
+    },
+)
+async def invalidate_slot(
+    space_id: str,
+    slot_key: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    payload: Annotated[
+        SlotInvalidateRequest, Body(default_factory=SlotInvalidateRequest)
+    ],
+) -> InvalidateResponse:
+    ok = await engine.invalidate_slot(ctx, space_id, slot_key, payload)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Slot not found")
+    return InvalidateResponse(invalidated=True)
+
+
+@app.post(
+    "/v1/spaces/{space_id}/events",
+    tags=["events"],
+    response_model=BusinessEventResponse,
+    summary="Ingest signed idempotent business event",
+    description=(
+        "Verify optional `X-MemoHub-Signature-256` / `X-Hub-Signature-256` HMAC-SHA256 against "
+        "exact raw request bytes before payload parsing, enforce L0 idempotency by "
+        "`(kind, external_event_id)`, and atomically project adapted structured slots."
+    ),
+    responses={
+        401: _ERR_401_WEBHOOK,
+        403: _ERR_403,
+        422: _ERR_422_GUARD,
+    },
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {
+                    "schema": {"$ref": "#/components/schemas/BusinessEventRequest"}
+                }
+            },
+        }
+    },
+)
+async def ingest_event(
+    space_id: str,
+    request: Request,
+    engine: EngineDep,
+    ctx: ContextDep,
+    x_memohub_signature_256: Annotated[
+        str | None,
+        Header(
+            alias="X-MemoHub-Signature-256",
+            description=(
+                "Optional HMAC-SHA256 webhook signature (`sha256=<64-hex>`) "
+                "over exact raw request body bytes."
+            ),
+        ),
+    ] = None,
+    x_hub_signature_256: Annotated[
+        str | None,
+        Header(
+            alias="X-Hub-Signature-256",
+            description=(
+                "GitHub-compatible HMAC-SHA256 webhook signature (`sha256=<64-hex>`) "
+                "over exact raw request body bytes."
+            ),
+        ),
+    ] = None,
+) -> BusinessEventResponse:
+    raw_body = await request.body()
+    signature_header = (
+        x_memohub_signature_256
+        if x_memohub_signature_256 is not None
+        else x_hub_signature_256
+    )
+    engine.verify_event_signature(raw_body, signature_header)
+    try:
+        req = BusinessEventRequest.model_validate_json(raw_body)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors()) from exc
+    return await engine.ingest_event(ctx, space_id, req)
+
+
 @app.get(
     "/v1/uri/ls",
     tags=["uri"],
@@ -595,6 +841,14 @@ def _custom_openapi() -> dict[str, Any]:
         routes=app.routes,
     )
     components = schema.setdefault("components", {})
+    schemas = components.setdefault("schemas", {})
+    if "BusinessEventRequest" not in schemas:
+        _, extra_defs = models_json_schema(
+            [(BusinessEventRequest, "validation")],
+            ref_template="#/components/schemas/{model}",
+        )
+        for def_name, def_schema in extra_defs.get("$defs", {}).items():
+            schemas.setdefault(def_name, def_schema)
     security_schemes = components.setdefault("securitySchemes", {})
     security_schemes["BearerAuth"] = {
         "type": "http",

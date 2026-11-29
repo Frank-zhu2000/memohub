@@ -24,6 +24,7 @@ from memohub.core.slot_service import (
     infer_slot_value_type,
     validate_slot_key,
     validate_slot_value,
+    verify_webhook_signature,
 )
 from memohub.core.uri_projector import UriProjector, _is_canonical_personal_space
 from memohub.exceptions import InvalidInputError, WriteBlockedError
@@ -451,6 +452,14 @@ class MemoHubEngine:
                     active_slots = await self.repo.list_slots(ctx, space_id, subject_id=subject)
                     self.projector.sync_personal_slots(subject, space_id, active_slots)
             return ok
+
+    def verify_event_signature(
+        self, raw_body: bytes, signature_header: str | None
+    ) -> None:
+        """Verify HMAC-SHA256 webhook signature against configured webhook_signing_secret."""
+        verify_webhook_signature(
+            raw_body, signature_header, self.cfg.webhook_signing_secret
+        )
 
     async def ingest_event(
         self,

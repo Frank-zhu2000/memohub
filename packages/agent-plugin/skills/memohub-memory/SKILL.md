@@ -67,6 +67,24 @@ description: Use MemoHub MCP tools for persistent personal and team memory: fast
 - `reason` (`str`, 默认 `"user_requested"`): 失效或擦除原因审计备注。
 - `valid_to` (`str | None`): 仅单条失效时可选指定事件结束时间（ISO-8601）。
 
+### 2.6 `memory_slot_get` — 读取或列举确定性结构化槽位（`memory_slot`）
+读取单条强类型状态槽位（如 `account.tier`、`order.ORD-42.status`、`ci.repo.last_status`），或在未指定 `slot_key` 时按前缀与主体列举当前/历史槽位快照（SQL 层强制执行租户与四档 ACL 隔离）。
+- `space_id` (`str | None`): 目标空间 ID，默认取 `MEMOHUB_SPACE_ID`（团队共享槽位请显式传入 `"team:<project>"`）。
+- `slot_key` (`str`, 默认 `""`): 精确槽位键（如 `"account.tier"`）；非空时执行单键查询，留空（`""`）时走列表查询模式返回 `slots` 列表。
+- `subject_id` (`str | None`): 目标主体 ID（单键模式默认取当前用户；列表模式传入可按主体过滤，切勿传入空字符串 `""`）。
+- `prefix` (`str | None`): 仅列表模式生效，按 `slot_key` 前缀过滤（如 `"order."` 或 `"billing."`）。
+- `as_of` (`str | None`): ISO-8601 双时间轴历史快照时间点；为空时仅返回当前有效槽位，指定后返回该历史时刻有效的版本。
+
+### 2.7 `memory_slot_set` — 写入或 CAS 乐观锁更新结构化槽位
+以确定性结构化键值写入或更新 `memory_slot`（经 WriteGuard 校验与脱敏，且不会被普通对话自动抽取覆盖）。
+- `slot_key` (`str`, 必填): 结构化槽位键（允许字母/数字/`.`/`_`/`-`，禁止 `..`、斜杠或保留路径名，如 `"account.tier"`）。
+- `value` (`Any`, 必填): 结构化槽位值（支持字符串、整数、数值、布尔、JSON 对象或数组，将自动校验或沿用已有 `schema_spec` 类型/枚举约束）。
+- `space_id` (`str | None`): 目标空间 ID（Personal 模式写 `personal:<user_id>` 会同步更新本地 `./data/markdown_view/personal/{subject_id}/slots/{slot_key}.md`；Team 模式写 `"team:<project>"` 走 PostgreSQL + `FORCE RLS` 与四档 ACL，不产生本地 `.md`）。
+- `subject_id` (`str | None`): 归属主体 ID；Personal 空间或 `private` 可见性仅允许写入本人主体。
+- `expected_version` (`int | None`): **CAS 乐观锁版本号（强烈推荐）**：首次新建且不允许覆盖时传 `0`；更新前先调 `memory_slot_get` 读取当前 `version` 并传入 `expected_version=current.version`，若并发冲突服务端返回 HTTP `409 Conflict`（含 `expected_version` 与 `actual_version`），请重新读取最新版本后再重试。
+- `visibility` (`str | None`): 四档 ACL 可见性（`private` / `team` / `restricted` / `agent`）；在 Team 空间共享状态时建议显式指定 `"team"` 或 `"restricted"`，更新已有槽位留空时沿用原可见性。
+- `reason` (`str`, 默认 `""`): 写入或变更原因审计备注，将持久化至 `memory_revisions`。
+
 ---
 
 ## 3. 核心工作流最佳实践

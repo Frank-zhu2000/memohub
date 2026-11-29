@@ -192,6 +192,8 @@ async def test_mcp_memory_streams_all_five_tools_roundtrip(
                 "memory_retain",
                 "memory_browse",
                 "memory_forget",
+                "memory_slot_get",
+                "memory_slot_set",
             }
 
             # 2. memory_retain with Chinese PII redaction + occurred_at
@@ -488,6 +490,8 @@ async def test_mcp_streamable_http_transport_roundtrip(
                     "memory_retain",
                     "memory_browse",
                     "memory_forget",
+                    "memory_slot_get",
+                    "memory_slot_set",
                 }
 
                 # 3. JSON-RPC tools/call memory_retain -> flush -> memory_profile
@@ -659,6 +663,8 @@ async def test_mcp_streamable_http_team_bearer_auth_enforcement(
                         "memory_retain",
                         "memory_browse",
                         "memory_forget",
+                        "memory_slot_get",
+                        "memory_slot_set",
                     }
 
                     retain_resp = await http_client.post(

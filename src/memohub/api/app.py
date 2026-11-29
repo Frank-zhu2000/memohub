@@ -619,6 +619,23 @@ async def invalidate_slot(
     return InvalidateResponse(invalidated=True)
 
 
+def _sanitize_validation_value(value: Any) -> Any:
+    """Decode any raw bytes inside Pydantic error payloads so 422 JSON encoding never fails."""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, dict):
+        return {k: _sanitize_validation_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_validation_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_validation_value(item) for item in value)
+    return value
+
+
+def _sanitize_validation_errors(exc: ValidationError) -> list[Any]:
+    return [_sanitize_validation_value(err) for err in exc.errors()]
+
+
 @app.post(
     "/v1/spaces/{space_id}/events",
     tags=["events"],
@@ -679,9 +696,33 @@ async def ingest_event(
     )
     engine.verify_event_signature(raw_body, signature_header)
     try:
-        req = BusinessEventRequest.model_validate_json(raw_body)
+        raw_text = raw_body.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RequestValidationError(
+            [
+                {
+                    "type": "json_invalid",
+                    "loc": ("body",),
+                    "msg": f"Invalid UTF-8 request body: {exc.reason}",
+                    "input": raw_body.decode("utf-8", errors="replace"),
+                }
+            ]
+        ) from exc
+    try:
+        req = BusinessEventRequest.model_validate_json(raw_text)
     except ValidationError as exc:
-        raise RequestValidationError(exc.errors()) from exc
+        raise RequestValidationError(_sanitize_validation_errors(exc)) from exc
+    except ValueError as exc:
+        raise RequestValidationError(
+            [
+                {
+                    "type": "value_error",
+                    "loc": ("body",),
+                    "msg": str(exc),
+                    "input": raw_text,
+                }
+            ]
+        ) from exc
     return await engine.ingest_event(ctx, space_id, req)
 
 

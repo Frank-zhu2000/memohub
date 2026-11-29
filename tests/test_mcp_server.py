@@ -162,7 +162,7 @@ def _error_text(result: Any) -> str:
 async def test_mcp_memory_streams_all_five_tools_roundtrip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Connect real ClientSession over memory streams and exercise all 5 MCP tools end-to-end."""
+    """Connect real ClientSession over memory streams and verify 7 MCP tools + core roundtrip."""
     monkeypatch.setattr(app_module.settings, "mode", "personal")
     monkeypatch.setattr(app_module.settings, "api_key", "")
     engine, repo = await _build_backend(tmp_path, mode="personal")
@@ -183,7 +183,7 @@ async def test_mcp_memory_streams_all_five_tools_roundtrip(
 
     try:
         async with _open_mcp_client(mcp_srv) as session:
-            # 1. Exact 5 registered MCP tools
+            # 1. Exact 7 registered MCP tools
             listed = await session.list_tools()
             tool_names = {tool.name for tool in listed.tools}
             assert tool_names == {

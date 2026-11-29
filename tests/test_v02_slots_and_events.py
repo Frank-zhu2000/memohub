@@ -2516,6 +2516,86 @@ async def test_rest_slots_crud_cas_bitemporal_acl_dotted_keys_and_events_hmac(
         await repo.close()
 
 
+async def test_events_non_utf8_bytes_with_valid_hmac_returns_422(
+    tmp_path: Path,
+) -> None:
+    """Task 5 review fix: valid-HMAC non-UTF8 payloads must yield HTTP 422, never 500."""
+    import hashlib
+    import hmac
+
+    from memohub.api.app import app, get_engine, get_request_context
+    from tests.test_week2_acceptance import _header_request_context
+
+    webhook_secret = "whsec_non_utf8_test"
+    export_dir = tmp_path / "md_non_utf8"
+    cfg = Settings(
+        _env_file=None,
+        mode="personal",
+        embedding_dim=16,
+        buffer_turns=10,
+        md_export_dir=str(export_dir),
+        enable_md_projection=False,
+        webhook_signing_secret=webhook_secret,
+    )
+    repo = SqliteRepository(str(tmp_path / "events_non_utf8.db"), embedding_dim=16)
+    await repo.init_schema()
+    engine = MemoHubEngine(
+        cfg,
+        repo,
+        WriteGuard(block_prompt_injection=True),
+        FakeModelRouter(dim=16),
+        UriProjector(str(export_dir), enable_local_md=False),
+    )
+    await engine.start()
+
+    headers = {
+        "X-Tenant-Id": "t_non_utf8",
+        "X-User-Id": "alice",
+        "X-Agent-Id": "claude",
+        "X-Roles": "owner",
+        "Content-Type": "application/json",
+    }
+
+    app.dependency_overrides[get_engine] = lambda: engine
+    app.dependency_overrides[get_request_context] = _header_request_context
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://testserver",
+        ) as client:
+            for raw_payload, sig_header in (
+                (b"\xff\xfe", "X-MemoHub-Signature-256"),
+                (b'{"adapter":"order"\x80}', "X-Hub-Signature-256"),
+            ):
+                # Invalid signature still rejects on raw wire bytes before decoding
+                bad_resp = await client.post(
+                    "/v1/spaces/personal:alice/events",
+                    headers={**headers, sig_header: "sha256=" + ("0" * 64)},
+                    content=raw_payload,
+                )
+                assert bad_resp.status_code == 401
+
+                # Valid signature over raw non-UTF8 bytes must return clean 422 JSON
+                valid_sig = (
+                    "sha256="
+                    + hmac.new(
+                        webhook_secret.encode("utf-8"), raw_payload, hashlib.sha256
+                    ).hexdigest()
+                )
+                resp = await client.post(
+                    "/v1/spaces/personal:alice/events",
+                    headers={**headers, sig_header: valid_sig},
+                    content=raw_payload,
+                )
+                assert resp.status_code == 422, resp.text
+                body = resp.json()
+                assert isinstance(body.get("detail"), list) and body["detail"]
+    finally:
+        app.dependency_overrides.clear()
+        await engine.stop()
+        await repo.close()
+
+
 async def test_mcp_slot_tools_roundtrip_cas_conflict_and_thin_shell(
     tmp_path: Path,
 ) -> None:
@@ -2620,6 +2700,8 @@ async def test_mcp_slot_tools_roundtrip_cas_conflict_and_thin_shell(
             )
             err_msg = _error_text(cas_err)
             assert "409" in err_msg
+            assert "expected_version" in err_msg
+            assert "actual_version" in err_msg
 
             # 4. Single-key GET via memory_slot_get
             got_single = _parse_tool_payload(

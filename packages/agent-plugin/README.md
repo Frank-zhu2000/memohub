@@ -7,7 +7,7 @@
 - `plugin.json`：Agent Plugins 1.0 清单文件，声明 `skills/memohub-memory` 与默认 `mcp.json`。
 - `mcp.json`：**Personal 模式（`stdio`）** MCP 启动配置，通过 `uv run --directory "../.." python -X utf8 -m memohub.mcp_server.server --transport stdio` 启动，默认连接本地 `http://127.0.0.1:8765`。
 - `mcp.team.json`：**Team / Infra 模式（`streamable-http`）** MCP 模板配置，指向团队统一 MCP 端点 `http://127.0.0.1:8766/mcp`，使用 `Authorization: Bearer ${MEMOHUB_API_KEY}` 鉴权。
-- `skills/memohub-memory/SKILL.md`：便携记忆技能说明（覆盖 5 个 MCP 工具、L0/L1/L2 渐进浏览、四档 ACL 与双时间轴 `as_of`）。
+- `skills/memohub-memory/SKILL.md`：便携记忆技能说明（覆盖 7 个 MCP 工具：`memory_profile` / `memory_recall` / `memory_retain` / `memory_browse` / `memory_forget` / `memory_slot_get` / `memory_slot_set`，含 L0/L1/L2 渐进浏览、四档 ACL 与双时间轴 `as_of`）。
 
 ---
 

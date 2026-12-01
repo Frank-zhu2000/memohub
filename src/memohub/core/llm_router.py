@@ -161,6 +161,13 @@ and a new conversation/note snippet, output ONLY a strict JSON object with these
   that are no longer valid.
 - "profile_static": array of durable long-term user attributes/preferences inferred or stated.
 - "profile_dynamic": array of current short-term goals, projects, or active context.
+- "slot_proposals": optional array of structured slot update proposals when the conversation
+  explicitly contradicts or updates an item in the provided `existing_active_slots` list
+  `[S1]..[SK]`. Each proposal object has:
+  - "slot_index": 1-based integer matching `[Sk]` (NEVER invent indices not in the list)
+  - "proposed_value": new JSON value matching the slot's type
+  - "reason": short explanation for the proposed change
+  - "confidence": float between 0.0 and 1.0
 
 Language rule: Preserve the original language and exact proper nouns, code tokens, file paths,
 and identifiers from the input (output Chinese facts in Chinese and English facts in English;
@@ -176,6 +183,22 @@ def _strip_json_fences(raw: str) -> str:
     if match:
         return match.group(1).strip()
     return text
+
+
+def _coerce_slot_index(raw: Any) -> int | None:
+    """Coerce 1-based slot index from int or 'S<k>'/'<k>' string while rejecting bools."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if isinstance(raw, str):
+        cleaned = raw.strip().upper()
+        if cleaned.startswith("S"):
+            cleaned = cleaned[1:]
+        if cleaned.isdigit():
+            val = int(cleaned)
+            return val if val > 0 else None
+    return None
 
 
 def _normalize_extraction_payload(payload: Any) -> dict[str, Any]:
@@ -247,6 +270,35 @@ def _normalize_extraction_payload(payload: Any) -> dict[str, Any]:
         cleaned_facts.append(fact)
 
     normalized["add"] = cleaned_facts
+
+    cleaned_proposals: list[dict[str, Any]] = []
+    raw_proposals = payload.get("slot_proposals")
+    if isinstance(raw_proposals, list):
+        for raw_prop in raw_proposals:
+            if not isinstance(raw_prop, dict) or "proposed_value" not in raw_prop:
+                continue
+            slot_idx = _coerce_slot_index(raw_prop.get("slot_index"))
+            if slot_idx is None:
+                continue
+            raw_conf = raw_prop.get("confidence")
+            if raw_conf is None or isinstance(raw_conf, bool):
+                conf = 0.8
+            else:
+                try:
+                    conf = max(0.0, min(1.0, float(raw_conf)))
+                except (TypeError, ValueError):
+                    conf = 0.8
+            raw_reason = raw_prop.get("reason")
+            reason = raw_reason.strip() if isinstance(raw_reason, str) else ""
+            cleaned_proposals.append(
+                {
+                    "slot_index": slot_idx,
+                    "proposed_value": raw_prop["proposed_value"],
+                    "reason": reason,
+                    "confidence": conf,
+                }
+            )
+    normalized["slot_proposals"] = cleaned_proposals
     return normalized
 
 
@@ -332,8 +384,9 @@ class ModelRouter:
         conversation_text: str,
         existing_indexed_facts: list[tuple[int, str]],
         reference_time: datetime | None = None,
+        existing_slots: list[tuple[int, str, Any, str]] | None = None,
     ) -> ExtractionResult:
-        """Extract atomic facts, conflict indices (1..N), and dual-layer profile updates."""
+        """Extract atomic facts, conflict indices (1..N), slot proposals (S1..SK), and profile."""
         api_key = self.cfg.llm_api_key.strip()
         if not api_key:
             raise ConfigurationError("MEMOHUB_LLM_API_KEY is required for memory extraction.")
@@ -353,9 +406,18 @@ class ModelRouter:
         else:
             formatted_existing = "(none)"
 
+        slot_section = ""
+        if existing_slots:
+            formatted_slots = "\n".join(
+                f"[S{idx}] {slot_key} = {json.dumps(val, ensure_ascii=False)} ({vtype})"
+                for idx, slot_key, val, vtype in existing_slots
+            )
+            slot_section = f"\n\nexisting_active_slots:\n{formatted_slots}"
+
         user_prompt = (
             f"reference_time_utc: {ref_dt.isoformat()}\n\n"
-            f"existing_active_facts:\n{formatted_existing}\n\n"
+            f"existing_active_facts:\n{formatted_existing}"
+            f"{slot_section}\n\n"
             f"conversation:\n{conversation_text}"
         )
 

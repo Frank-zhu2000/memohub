@@ -204,3 +204,343 @@ def test_v02_m2_review_models_policy_helpers_and_dual_003_migrations() -> None:
     assert len(abstracts) == 35
     with pytest.raises(TypeError):
         StorageRepository()  # type: ignore[abstract]
+
+
+async def test_model_router_prompt_injects_s_indices_and_parses_slot_proposals() -> None:
+    """Task 3.1: ModelRouter injects S1..SK active slots and tolerantly parses slot_proposals."""
+    import json
+
+    import httpx
+
+    from memohub.config import Settings
+    from memohub.core.llm_router import ModelRouter
+
+    captured: dict[str, object] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured["messages"] = body["messages"]
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "add": [],
+                                    "invalidate_indices": [],
+                                    "profile_static": [],
+                                    "profile_dynamic": [],
+                                    "slot_proposals": [
+                                        {
+                                            "slot_index": "S1",
+                                            "proposed_value": "free",
+                                            "reason": "user downgraded",
+                                            "confidence": 0.92,
+                                        },
+                                        {
+                                            "slot_index": 2,
+                                            "proposed_value": False,
+                                            "reason": "disabled flag",
+                                            "confidence": 0.88,
+                                        },
+                                        {
+                                            "slot_index": True,
+                                            "proposed_value": "bad_bool_index",
+                                        },
+                                        {
+                                            "slot_index": "invalid",
+                                            "proposed_value": "bad_str_index",
+                                        },
+                                    ],
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    cfg = Settings(
+        llm_api_key="test-key",
+        embedding_api_key="test-key",
+        llm_base_url="http://127.0.0.1:9999/v1",
+    )
+    router = ModelRouter(cfg, transport=httpx.MockTransport(_handler))
+    res = await router.extract_facts_and_profile(
+        "My account downgraded to free and beta_flag is now false.",
+        [(1, "Existing fact")],
+        existing_slots=[
+            (1, "account.tier", "pro", "string"),
+            (2, "feature.beta_flag", True, "boolean"),
+        ],
+    )
+    msgs = captured["messages"]
+    assert isinstance(msgs, list) and len(msgs) == 2
+    assert "[S1] account.tier" in msgs[1]["content"]
+    assert "[S2] feature.beta_flag" in msgs[1]["content"]
+    assert "slot_proposals" in msgs[0]["content"]
+    assert len(res.slot_proposals) == 2
+    assert res.slot_proposals[0].slot_index == 1
+    assert res.slot_proposals[0].proposed_value == "free"
+    assert res.slot_proposals[1].slot_index == 2
+    assert res.slot_proposals[1].proposed_value is False
+
+
+async def test_buffer_worker_review_policy_private_exemption_and_slot_proposals(
+    tmp_path: Path,
+) -> None:
+    """Task 3.1: BufferWorker routes policy hits & S1..SK slot conflicts to review_queue."""
+    from datetime import UTC, datetime
+
+    from memohub.config import Settings
+    from memohub.core.engine import MemoHubEngine
+    from memohub.core.guard import WriteGuard
+    from memohub.core.uri_projector import UriProjector
+    from memohub.models import (
+        AclEntry,
+        AclPermission,
+        ExtractedFact,
+        ExtractionResult,
+        FactType,
+        MemorySlot,
+        RequestContext,
+        RetainRequest,
+        ReviewKind,
+        ReviewPolicy,
+        ReviewStatus,
+        SlotProposal,
+        SlotValueType,
+        SpaceKind,
+        SpaceRecord,
+        Visibility,
+    )
+    from memohub.storage.sqlite_repo import SqliteRepository
+    from tests.conftest import deterministic_embed
+
+    class _SlotProposalRouter:
+        model_name = "fake-review-router"
+
+        def __init__(self) -> None:
+            self.embed_calls = 0
+            self.seen_slots: list[list[tuple[int, str, object, str]]] = []
+            self.next_proposals: list[SlotProposal] = []
+
+        async def embed(self, texts: list[str]) -> list[list[float]]:
+            self.embed_calls += 1
+            return [deterministic_embed(t, 16) for t in texts]
+
+        async def extract_facts_and_profile(
+            self,
+            conversation_text: str,
+            existing_indexed_facts: list[tuple[int, str]],
+            reference_time: datetime | None = None,
+            existing_slots: list[tuple[int, str, object, str]] | None = None,
+        ) -> ExtractionResult:
+            if existing_slots is not None:
+                self.seen_slots.append(list(existing_slots))
+            proposals = list(self.next_proposals)
+            self.next_proposals.clear()
+            facts = [
+                ExtractedFact(
+                    text=conversation_text.strip(),
+                    summary_l0=conversation_text.strip()[:40],
+                    fact_type=FactType.WORLD,
+                    uri_subpath="incidents",
+                    valid_from=reference_time,
+                )
+            ]
+            return ExtractionResult(
+                add=facts,
+                profile_static=["不应污染共享画像"],
+                slot_proposals=proposals,
+            )
+
+    cfg = Settings(
+        mode="personal",
+        sqlite_path=str(tmp_path / "m2_buffer.db"),
+        md_export_dir=str(tmp_path / "md"),
+        embedding_dim=16,
+        buffer_max_turns=50,
+    )
+    repo = SqliteRepository(cfg.sqlite_path, embedding_dim=16)
+    await repo.init_schema()
+    router = _SlotProposalRouter()
+    engine = MemoHubEngine(
+        cfg=cfg,
+        repo=repo,
+        router=router,  # type: ignore[arg-type]
+        guard=WriteGuard(block_prompt_injection=True),
+        projector=UriProjector(cfg.md_export_dir, enable_local_md=False),
+    )
+
+    owner = RequestContext(tenant_id="t_buf", user_id="owner", agent_id="claude", roles=["owner"])
+    admin = RequestContext(tenant_id="t_buf", user_id="admin", agent_id="codex", roles=["admin"])
+    bob = RequestContext(tenant_id="t_buf", user_id="bob", agent_id="claude", roles=["member"])
+
+    try:
+        await repo.ensure_space(
+            owner,
+            SpaceRecord(
+                id="team:eng",
+                tenant_id="t_buf",
+                kind=SpaceKind.TEAM,
+                owner_id="owner",
+                default_visibility=Visibility.TEAM,
+            ),
+        )
+        await repo.grant_acl(
+            owner,
+            AclEntry(
+                id="acl_bob_write_all",
+                tenant_id="t_buf",
+                space_id="team:eng",
+                resource_uri_prefix="mem://",
+                principal_id="bob",
+                permission=AclPermission.WRITE,
+            ),
+        )
+
+        # 1. Default team policy=restricted_only: bob's restricted write routes to review_queue
+        embed_before = router.embed_calls
+        await engine.retain(
+            bob,
+            "team:eng",
+            RetainRequest(
+                content="敏感机密事故报告：待审核内容",
+                visibility=Visibility.RESTRICTED,
+                uri_hint="mem://team/eng/incidents/r1.md",
+            ),
+        )
+        written = await engine.flush_buffer(bob, "team:eng", "bob")
+        assert written == 0
+        assert router.embed_calls == embed_before  # zero vector pollution/cost before approval
+        revs = await repo.list_reviews(owner, "team:eng", status=ReviewStatus.PENDING)
+        assert len(revs) == 1
+        assert revs[0].kind == ReviewKind.MEMORY_ITEM
+        assert revs[0].visibility == Visibility.RESTRICTED
+        assert revs[0].submitted_by == "bob"
+        assert await repo.get_profile(owner, "team:eng", "bob") is None
+        # Pending item NEVER appears in recall
+        rec = await engine.recall(
+            admin,
+            "team:eng",
+            __import__("memohub.models", fromlist=["RecallRequest"]).RecallRequest(
+                query="敏感机密事故报告", include_profile=False, include_slots=False
+            ),
+        )
+        assert rec.items == []
+
+        # 2. Approver (owner) default pass-through vs review_require_self_approval=True
+        await engine.retain(
+            owner,
+            "team:eng",
+            RetainRequest(
+                content="审批人直通受限记录",
+                visibility=Visibility.RESTRICTED,
+                uri_hint="mem://team/eng/incidents/owner_direct.md",
+            ),
+        )
+        assert await engine.flush_buffer(owner, "team:eng", "owner") == 1
+
+        await repo.update_space_config(
+            owner,
+            "team:eng",
+            {"review_policy": ReviewPolicy.ALL.value, "review_require_self_approval": True},
+        )
+        await engine.retain(
+            owner,
+            "team:eng",
+            RetainRequest(
+                content="严格自审模式下的受限记录",
+                visibility=Visibility.RESTRICTED,
+                uri_hint="mem://team/eng/incidents/owner_queued.md",
+            ),
+        )
+        assert await engine.flush_buffer(owner, "team:eng", "owner") == 0
+
+        # 3. Under review_policy=ALL, bob's PRIVATE regular fact STILL bypasses team review!
+        await engine.retain(
+            bob,
+            "team:eng",
+            RetainRequest(
+                content="Bob 的个人私密草稿：绝不进入团队审批流",
+                visibility=Visibility.PRIVATE,
+            ),
+        )
+        assert await engine.flush_buffer(bob, "team:eng", "bob") == 1
+        # Admin still sees zero private items in review_queue
+        admin_all_revs = await repo.list_reviews(admin, "team:eng")
+        assert all(r.visibility != Visibility.PRIVATE for r in admin_all_revs)
+
+        # 4. Active slot S1..SK conflict -> forces review_queue(slot_update), NEVER overwrites slot!
+        await repo.upsert_slot(
+            owner,
+            MemorySlot(
+                id="slot_tier_orig",
+                tenant_id="t_buf",
+                space_id="team:eng",
+                subject_id="bob",
+                slot_key="account.tier",
+                value="pro",
+                value_type=SlotValueType.STRING,
+                visibility=Visibility.TEAM,
+                uri_path="mem://team/eng/slots/account.tier.md",
+                valid_from=datetime(2026, 7, 1, tzinfo=UTC),
+                updated_by="owner",
+            ),
+            expected_version=0,
+        )
+        await repo.upsert_slot(
+            bob,
+            MemorySlot(
+                id="slot_priv_pin",
+                tenant_id="t_buf",
+                space_id="team:eng",
+                subject_id="bob",
+                slot_key="private.code",
+                value="1234",
+                value_type=SlotValueType.STRING,
+                visibility=Visibility.PRIVATE,
+                uri_path="mem://team/eng/slots/private.code.md",
+                valid_from=datetime(2026, 7, 1, tzinfo=UTC),
+                updated_by="bob",
+            ),
+            expected_version=0,
+        )
+        # Slots sorted by slot_key: [S1] account.tier, [S2] private.code
+        router.next_proposals = [
+            SlotProposal(slot_index=1, proposed_value="free", reason="downgraded"),
+            SlotProposal(slot_index=1, proposed_value="pro", reason="no_op_same_value"),
+            SlotProposal(slot_index=2, proposed_value="5678", reason="changed_pin"),
+            SlotProposal(slot_index=99, proposed_value="hallucinated", reason="out_of_range"),
+        ]
+        await engine.retain(
+            bob,
+            "team:eng",
+            RetainRequest(content="账号降级为 free 且更改私密口令", visibility=Visibility.TEAM),
+        )
+        await engine.flush_buffer(bob, "team:eng", "bob")
+
+        # Existing slots MUST remain untouched at v1!
+        s_tier = await repo.get_slot(owner, "team:eng", "bob", "account.tier")
+        assert s_tier is not None and s_tier.version == 1 and s_tier.value == "pro"
+        s_pin = await repo.get_slot(bob, "team:eng", "bob", "private.code")
+        assert s_pin is not None and s_pin.version == 1 and s_pin.value == "1234"
+
+        # Slot proposals landed in review_queue; admin sees team slot proposal ONLY (never private!)
+        admin_slot_revs = await repo.list_reviews(
+            admin, "team:eng", kind=ReviewKind.SLOT_UPDATE, status=ReviewStatus.PENDING
+        )
+        assert len(admin_slot_revs) == 1
+        assert admin_slot_revs[0].target_key == "account.tier"
+        assert admin_slot_revs[0].expected_version == 1
+        assert admin_slot_revs[0].payload["proposed_value"] == "free"
+
+        bob_slot_revs = await repo.list_reviews(
+            bob, "team:eng", kind=ReviewKind.SLOT_UPDATE, status=ReviewStatus.PENDING
+        )
+        assert {r.target_key for r in bob_slot_revs} == {"account.tier", "private.code"}
+    finally:
+        await repo.close()

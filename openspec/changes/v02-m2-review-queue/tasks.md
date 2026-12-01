@@ -12,8 +12,8 @@
 
 ## 3. BufferWorker 批抽分流与 S1..SK 槽位冲突提案（TDD）
 
-- [ ] 3.1 在 `tests/test_v02_review_queue.py` 与 `tests/test_guard_and_router.py` 编写失败测试（RED）：覆盖空间 `review_policy`（`none`/`restricted_only`/`team_and_restricted`/`all` + `review_require_self_approval`）、`visibility="private"` 普通记忆永久豁免、批抽 Prompt 注入 `S1..SK` 活跃槽位映射输出 `slot_proposals` 强制入队而不覆写 `memory_slots`、越界 `slot_index` 安全丢弃、以及并发擦除纪元变更中止提交。
-- [ ] 3.2 扩展 `src/memohub/core/llm_router.py`（`extract_facts_and_profile` 支持可选 `existing_slots` 参数与 `slot_proposals` 容错解析）和 `src/memohub/core/buffer_worker.py`（实现 `requires_review` 策略分流、槽位冲突入队与离线确定性触发），验证新测试与既有 `tests/test_buffer_and_bitemporal.py`、`tests/test_week2_acceptance.py` 全绿（GREEN）。
+- [x] 3.1 在 `tests/test_v02_review_queue.py` 与 `tests/test_guard_and_router.py` 编写失败测试（RED）：覆盖空间 `review_policy`（`none`/`restricted_only`/`team_and_restricted`/`all` + `review_require_self_approval`）、`visibility="private"` 普通记忆永久豁免、批抽 Prompt 注入 `S1..SK` 活跃槽位映射输出 `slot_proposals` 强制入队而不覆写 `memory_slots`、越界 `slot_index` 安全丢弃、以及并发擦除纪元变更中止提交。
+- [x] 3.2 扩展 `src/memohub/core/llm_router.py`（`extract_facts_and_profile` 支持可选 `existing_slots` 参数与 `slot_proposals` 容错解析）和 `src/memohub/core/buffer_worker.py`（实现 `requires_review` 策略分流、槽位冲突入队与离线确定性触发），验证新测试与既有 `tests/test_buffer_and_bitemporal.py`、`tests/test_week2_acceptance.py` 全绿（GREEN）。
 
 ## 4. MemoHubEngine 审批物化与一键撤回编排（TDD）
 

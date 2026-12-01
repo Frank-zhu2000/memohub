@@ -366,6 +366,50 @@ def create_mcp_server(
         )
         return await _request_json(client_factory, cfg, "PUT", path, json_body=payload)
 
+    @server.tool()
+    async def memory_review_list(
+        space_id: str | None = None,
+        status: str | None = "pending",
+        kind: str | None = None,
+        subject_id: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """List caller-visible review_queue proposals in a space (SQL ACL isolated)."""
+        target_space = space_id or cfg.default_space
+        params: dict[str, Any] = {"limit": limit}
+        if status is not None and status.strip():
+            params["status"] = status.strip()
+        if kind is not None and kind.strip():
+            params["kind"] = kind.strip()
+        if subject_id is not None:
+            params["subject_id"] = subject_id
+        path = f"/v1/spaces/{_encode_segment(target_space)}/reviews"
+        return await _request_json(client_factory, cfg, "GET", path, params=params)
+
+    @server.tool()
+    async def memory_review_decide(
+        review_id: str,
+        action: str,
+        space_id: str | None = None,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Execute approve, reject, retract, or cancel on a review_queue item."""
+        if not review_id or not review_id.strip():
+            raise MemoHubToolError("memory_review_decide requires a non-empty 'review_id'.")
+        normalized_action = (action or "").strip().lower()
+        if normalized_action not in {"approve", "reject", "retract", "cancel"}:
+            raise MemoHubToolError(
+                "memory_review_decide 'action' must be one of: approve, reject, retract, cancel."
+            )
+        target_space = space_id or cfg.default_space
+        path = (
+            f"/v1/spaces/{_encode_segment(target_space)}"
+            f"/reviews/{_encode_segment(review_id)}:{normalized_action}"
+        )
+        return await _request_json(
+            client_factory, cfg, "POST", path, json_body={"reason": reason}
+        )
+
     return server
 
 

@@ -22,8 +22,8 @@
 
 ## 5. REST 路由、9 工具 MCP 薄壳、SKILL.md 与 OpenAPI 快照（TDD）
 
-- [ ] 5.1 在 `tests/test_v02_review_queue.py` 编写 REST（`PATCH /v1/spaces/{space_id}/config`、`POST/GET /v1/spaces/{space_id}/reviews`、`GET /v1/spaces/{space_id}/reviews/{review_id}`、`:approve`/`:reject`/`:cancel`/`:retract` 及 `401`/`403`/`404`/`409`/`422`）与 MCP（`memory_review_list`、`memory_review_decide` 及薄壳 AST 边界）失败测试，并同步更新 `tests/test_openapi_and_docker.py`、`tests/test_agent_plugin_package.py`、`tests/test_mcp_server.py`、`tests/test_week3_acceptance.py` 契约断言（RED）。
-- [ ] 5.2 在 `src/memohub/api/app.py` 新增 `"reviews"` 标签与全部空间配置/审批路由，在 `src/memohub/mcp_server/server.py` 新增纯 HTTP 转发工具 `memory_review_list` 与 `memory_review_decide`（严守零核心/存储导入），同步 `packages/agent-plugin/skills/memohub-memory/SKILL.md` 与 `packages/agent-plugin/README.md`，并执行 `$env:PYTHONUTF8=1; uv run memohub openapi --output docs/openapi.json` 重新生成快照（GREEN）。
+- [x] 5.1 在 `tests/test_v02_review_queue.py` 编写 REST（`PATCH /v1/spaces/{space_id}/config`、`POST/GET /v1/spaces/{space_id}/reviews`、`GET /v1/spaces/{space_id}/reviews/{review_id}`、`:approve`/`:reject`/`:cancel`/`:retract` 及 `401`/`403`/`404`/`409`/`422`）与 MCP（`memory_review_list`、`memory_review_decide` 及薄壳 AST 边界）失败测试，并同步更新 `tests/test_openapi_and_docker.py`、`tests/test_agent_plugin_package.py`、`tests/test_mcp_server.py`、`tests/test_week3_acceptance.py` 契约断言（RED）。
+- [x] 5.2 在 `src/memohub/api/app.py` 新增 `"reviews"` 标签与全部空间配置/审批路由，在 `src/memohub/mcp_server/server.py` 新增纯 HTTP 转发工具 `memory_review_list` 与 `memory_review_decide`（严守零核心/存储导入），同步 `packages/agent-plugin/skills/memohub-memory/SKILL.md` 与 `packages/agent-plugin/README.md`，并执行 `$env:PYTHONUTF8=1; uv run memohub openapi --output docs/openapi.json` 重新生成快照（GREEN）。
 
 ## 6. 全量门禁验证、PR 审校与归档交接
 

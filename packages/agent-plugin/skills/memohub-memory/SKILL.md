@@ -85,6 +85,21 @@ description: Use MemoHub MCP tools for persistent personal and team memory: fast
 - `visibility` (`str | None`): 四档 ACL 可见性（`private` / `team` / `restricted` / `agent`）；在 Team 空间共享状态时建议显式指定 `"team"` 或 `"restricted"`，更新已有槽位留空时沿用原可见性。
 - `reason` (`str`, 默认 `""`): 写入或变更原因审计备注，将持久化至 `memory_revisions`。
 
+### 2.8 `memory_review_list` — 列举待审或历史审批队列（`review_queue`）
+列举当前调用者在目标空间中可见的审批提案（普通记忆或对话槽位冲突提案）；服务端在 SQL 层严格隔离租户、审批权限与隐私边界（他人 `private` 槽位提案连 `admin`/`owner` 亦不可见）。
+- `space_id` (`str | None`): 目标空间 ID，默认取 `MEMOHUB_SPACE_ID`（团队空间通常传 `"team:<project>"`）。
+- `status` (`str | None`, 默认 `"pending"`): 按状态过滤（`pending` / `approved` / `rejected` / `cancelled` / `retracted`）；留空字符串或 `None` 列举全部状态。
+- `kind` (`str | None`): 按提案类型过滤（`memory_item` 或 `slot_update`）。
+- `subject_id` (`str | None`): 按归属主体 ID 过滤（切勿传入空字符串 `""`）。
+- `limit` (`int`, 默认 `50`): 最大返回条数（1–500）。
+
+### 2.9 `memory_review_decide` — 对审批队列条目执行审批、驳回、撤回或取消
+对 `review_queue` 中的单条提案执行状态流转：
+- `review_id` (`str`, 必填): 目标审批条目 ID（由 `memory_review_list` 返回）。
+- `action` (`str`, 必填): 决策动作，仅允许 `approve`（审批通过并原子落库/CAS 更新槽位）、`reject`（驳回 `pending` 提案）、`retract`（一键撤回已 `approved` 记忆或恢复未漂移槽位前值，若槽位版本已漂移返回 HTTP `409`）、`cancel`（仅原提交者可取消本人 `pending` 提案）。
+- `space_id` (`str | None`): 目标空间 ID，默认取 `MEMOHUB_SPACE_ID`。
+- `reason` (`str`, 默认 `""`): 审批、驳回、撤回或取消的审计原因备注。
+
 ---
 
 ## 3. 核心工作流最佳实践

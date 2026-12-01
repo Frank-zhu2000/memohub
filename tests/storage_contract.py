@@ -2319,7 +2319,7 @@ async def assert_review_queue_and_config_contract(repo: StorageRepository, dim: 
     await repo.upsert_slot(
         owner,
         MemorySlot(
-            id="slot_tier_v1",
+            id="slot_rev_tier_v1",
             tenant_id="tenant_rev",
             space_id="team:rev",
             subject_id="org_acme",
@@ -2375,7 +2375,7 @@ async def assert_review_queue_and_config_contract(repo: StorageRepository, dim: 
         action="approve",
         reason="verified_billing",
         materialized_slot=MemorySlot(
-            id="slot_tier_v2",
+            id="slot_rev_tier_v2",
             tenant_id="tenant_rev",
             space_id="team:rev",
             subject_id="org_acme",
@@ -2404,7 +2404,7 @@ async def assert_review_queue_and_config_contract(repo: StorageRepository, dim: 
             slot_rev_stale.id,
             action="approve",
             materialized_slot=MemorySlot(
-                id="slot_tier_stale",
+                id="slot_rev_tier_stale",
                 tenant_id="tenant_rev",
                 space_id="team:rev",
                 subject_id="org_acme",
@@ -2454,7 +2454,7 @@ async def assert_review_queue_and_config_contract(repo: StorageRepository, dim: 
         slot_rev_drift.id,
         action="approve",
         materialized_slot=MemorySlot(
-            id="slot_tier_v4",
+            id="slot_rev_tier_v4",
             tenant_id="tenant_rev",
             space_id="team:rev",
             subject_id="org_acme",
@@ -2470,7 +2470,7 @@ async def assert_review_queue_and_config_contract(repo: StorageRepository, dim: 
     await repo.upsert_slot(
         owner,
         MemorySlot(
-            id="slot_tier_v5",
+            id="slot_rev_tier_v5",
             tenant_id="tenant_rev",
             space_id="team:rev",
             subject_id="org_acme",
@@ -2498,7 +2498,7 @@ async def assert_review_queue_and_config_contract(repo: StorageRepository, dim: 
         priv_rev.id,
         action="approve",
         materialized_slot=MemorySlot(
-            id="slot_priv_pin_v1",
+            id="slot_rev_priv_pin_v1",
             tenant_id="tenant_rev",
             space_id="team:rev",
             subject_id="bob",

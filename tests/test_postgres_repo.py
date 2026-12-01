@@ -52,6 +52,7 @@ _TENANT_TABLES = (
     "memory_revisions",
     "memory_acl",
     "memory_slots",
+    "review_queue",
 )
 
 

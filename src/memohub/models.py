@@ -80,6 +80,26 @@ class BusinessEventKind(StrEnum):
     GENERIC = "generic"
 
 
+class ReviewPolicy(StrEnum):
+    NONE = "none"
+    RESTRICTED_ONLY = "restricted_only"
+    TEAM_AND_RESTRICTED = "team_and_restricted"
+    ALL = "all"
+
+
+class ReviewKind(StrEnum):
+    MEMORY_ITEM = "memory_item"
+    SLOT_UPDATE = "slot_update"
+
+
+class ReviewStatus(StrEnum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    CANCELLED = "cancelled"
+    RETRACTED = "retracted"
+
+
 class RequestContext(BaseModel):
     """Zero-trust identity envelope injected by gateway / auth middleware."""
 
@@ -187,11 +207,19 @@ class ExtractedFact(BaseModel):
     supersedes_indices: list[int] = Field(default_factory=list)
 
 
+class SlotProposal(BaseModel):
+    slot_index: int
+    proposed_value: Any
+    reason: str = ""
+    confidence: float = 0.8
+
+
 class ExtractionResult(BaseModel):
     add: list[ExtractedFact] = Field(default_factory=list)
     invalidate_indices: list[int] = Field(default_factory=list)
     profile_static: list[str] = Field(default_factory=list)
     profile_dynamic: list[str] = Field(default_factory=list)
+    slot_proposals: list[SlotProposal] = Field(default_factory=list)
 
 
 class UserProfile(BaseModel):
@@ -361,3 +389,51 @@ class RecallResponse(BaseModel):
     degraded: bool = False
     truncated_count: int = 0
     latency_ms: float = 0.0
+
+
+class SpaceConfigUpdateRequest(BaseModel):
+    review_policy: ReviewPolicy | None = None
+    review_require_self_approval: bool | None = None
+
+
+class ReviewItem(BaseModel):
+    """Pending, decided, or retracted review queue item for memory or slot mutations."""
+
+    id: str
+    tenant_id: str
+    space_id: str
+    subject_id: str
+    kind: ReviewKind
+    status: ReviewStatus = ReviewStatus.PENDING
+    visibility: Visibility = Visibility.TEAM
+    uri_path: str = ""
+    target_key: str = ""
+    expected_version: int | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+    snapshot: dict[str, Any] = Field(default_factory=dict)
+    submitted_by: str
+    submitted_agent_id: str = "default"
+    decided_by: str | None = None
+    decision_reason: str = ""
+    created_at: datetime = Field(default_factory=utc_now)
+    decided_at: datetime | None = None
+    retracted_at: datetime | None = None
+
+
+class ReviewSubmitRequest(BaseModel):
+    kind: ReviewKind
+    subject_id: str | None = None
+    visibility: Visibility | None = None
+    uri_path: str | None = None
+    target_key: str = ""
+    expected_version: int | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+    reason: str = ""
+
+
+class ReviewDecisionRequest(BaseModel):
+    reason: str = ""
+
+
+class ReviewListResponse(BaseModel):
+    reviews: list[ReviewItem] = Field(default_factory=list)

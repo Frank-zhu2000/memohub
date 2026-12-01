@@ -3,7 +3,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from memohub.models import (
     AclEntry,
@@ -14,6 +14,10 @@ from memohub.models import (
     MemorySource,
     RecallFilters,
     RequestContext,
+    ReviewItem,
+    ReviewKind,
+    ReviewPolicy,
+    ReviewStatus,
     SlotSchemaSpec,
     SpaceKind,
     SpaceRecord,
@@ -85,6 +89,82 @@ def eval_acl_manage_access(
     if space_row["kind"] == SpaceKind.PERSONAL.value:
         return bool(space_row["owner_id"] == ctx.user_id)
     return is_admin or bool(space_row["owner_id"] == ctx.user_id)
+
+
+def eval_review_approver_access(
+    ctx: RequestContext, space_id: str, space_row: Any | None
+) -> bool:
+    """Evaluate space-level review approver authorization (owner, admin role, or ADMIN ACL)."""
+    is_admin = "admin" in ctx.roles
+    if space_row is None:
+        if space_id == "personal" or space_id.startswith("personal:"):
+            return space_id == f"personal:{ctx.user_id}" or (
+                space_id == "personal" and is_admin
+            )
+        return is_admin
+    if space_row["kind"] == SpaceKind.PERSONAL.value:
+        return bool(space_row["owner_id"] == ctx.user_id)
+    has_admin_acl = bool(
+        space_row["has_admin_acl"]
+        if "has_admin_acl" in space_row.keys()
+        else False
+    )
+    return is_admin or bool(space_row["owner_id"] == ctx.user_id) or has_admin_acl
+
+
+def can_approve_review_item(
+    ctx: RequestContext,
+    review_visibility: Visibility,
+    review_subject_id: str,
+    space_is_approver: bool,
+) -> bool:
+    """Enforce AGENTS.md §2.3: private proposals are owner-only even against admin/owner."""
+    if review_visibility == Visibility.PRIVATE:
+        return ctx.user_id == review_subject_id
+    return space_is_approver
+
+
+def effective_review_policy(space: SpaceRecord | None, space_id: str) -> ReviewPolicy:
+    """Resolve effective ReviewPolicy from SpaceRecord.config with space-kind defaults."""
+    if space is not None:
+        raw = space.config.get("review_policy")
+        if isinstance(raw, str):
+            try:
+                return ReviewPolicy(raw)
+            except ValueError:
+                pass
+        if space.kind == SpaceKind.PERSONAL:
+            return ReviewPolicy.NONE
+        return ReviewPolicy.RESTRICTED_ONLY
+    if space_id == "personal" or space_id.startswith("personal:"):
+        return ReviewPolicy.NONE
+    return ReviewPolicy.RESTRICTED_ONLY
+
+
+def requires_review(
+    policy: ReviewPolicy,
+    visibility: Visibility,
+    *,
+    is_slot_conflict: bool,
+    actor_is_approver: bool,
+    require_self_approval: bool = False,
+) -> bool:
+    """Decide whether a batch-extracted fact or slot conflict must route to review_queue."""
+    if is_slot_conflict:
+        return True
+    if visibility == Visibility.PRIVATE:
+        return False
+    if actor_is_approver and not require_self_approval:
+        return False
+    if policy == ReviewPolicy.NONE:
+        return False
+    if policy == ReviewPolicy.RESTRICTED_ONLY:
+        return visibility == Visibility.RESTRICTED
+    if policy == ReviewPolicy.TEAM_AND_RESTRICTED:
+        return visibility in {Visibility.TEAM, Visibility.RESTRICTED}
+    if policy == ReviewPolicy.ALL:
+        return visibility in {Visibility.TEAM, Visibility.RESTRICTED, Visibility.AGENT}
+    return False
 
 
 def eval_subject_erase_access(
@@ -385,3 +465,55 @@ class StorageRepository(ABC):
         schema_validator: Callable[[MemorySlot, SlotSchemaSpec | None], None] | None = None,
     ) -> tuple[MemorySource, bool, list[MemorySlot]]:
         """Atomically persist L0 external-ref source and upsert all event slots in one tx."""
+
+    @abstractmethod
+    async def update_space_config(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        config_patch: dict[str, Any],
+    ) -> SpaceRecord:
+        """Persist validated space config updates (enforcing owner/admin/ADMIN-ACL access)."""
+
+    @abstractmethod
+    async def is_space_approver(self, ctx: RequestContext, space_id: str) -> bool:
+        """Return whether caller is an authorized reviewer/approver for shared items in space."""
+
+    @abstractmethod
+    async def create_review(self, ctx: RequestContext, review: ReviewItem) -> ReviewItem:
+        """Persist a new pending review_queue item under tenant/space isolation."""
+
+    @abstractmethod
+    async def get_review(
+        self, ctx: RequestContext, space_id: str, review_id: str
+    ) -> ReviewItem | None:
+        """Fetch a single review item if visible to caller (hiding other users' private items)."""
+
+    @abstractmethod
+    async def list_reviews(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        status: ReviewStatus | None = None,
+        kind: ReviewKind | None = None,
+        subject_id: str | None = None,
+        limit: int = 50,
+    ) -> list[ReviewItem]:
+        """List review_queue items visible to caller via SQL-pushed tenant & privacy predicates."""
+
+    @abstractmethod
+    async def decide_review(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        review_id: str,
+        *,
+        action: Literal["approve", "reject", "cancel", "retract"],
+        reason: str = "",
+        materialized_item: MemoryItem | None = None,
+        materialized_embedding: list[float] | None = None,
+        materialized_slot: MemorySlot | None = None,
+        schema_validator: Callable[[MemorySlot, SlotSchemaSpec | None], None] | None = None,
+    ) -> ReviewItem | None:
+        """Atomically transition a review item and apply/retract materialized memory or slot."""

@@ -2,8 +2,8 @@
 
 ## 1. 领域模型、策略配置与双库 003 迁移（TDD）
 
-- [ ] 1.1 在 `tests/test_v02_review_queue.py` 与 `tests/test_postgres_repo.py` 中先编写失败测试（RED）：覆盖 `ReviewPolicy`/`ReviewKind`/`ReviewStatus`/`ReviewItem`/`SlotProposal` 模型校验、`003_v02_review_queue.sql` 双库 DDL 与 PostgreSQL `ENABLE`/`FORCE ROW LEVEL SECURITY` 策略、以及 `StorageRepository` 新增抽象方法契约。
-- [ ] 1.2 在 `src/memohub/models.py`、`src/memohub/storage/migrations/sqlite/003_v02_review_queue.sql`、`src/memohub/storage/migrations/postgres/003_v02_review_queue.sql` 与 `src/memohub/storage/base.py` 实现最小完整定义，使任务 1 测试全绿（GREEN），并运行 `$env:PYTHONUTF8=1; uv run ruff check src tests`。
+- [x] 1.1 在 `tests/test_v02_review_queue.py` 与 `tests/test_postgres_repo.py` 中先编写失败测试（RED）：覆盖 `ReviewPolicy`/`ReviewKind`/`ReviewStatus`/`ReviewItem`/`SlotProposal` 模型校验、`003_v02_review_queue.sql` 双库 DDL 与 PostgreSQL `ENABLE`/`FORCE ROW LEVEL SECURITY` 策略、以及 `StorageRepository` 新增抽象方法契约。
+- [x] 1.2 在 `src/memohub/models.py`、`src/memohub/storage/migrations/sqlite/003_v02_review_queue.sql`、`src/memohub/storage/migrations/postgres/003_v02_review_queue.sql` 与 `src/memohub/storage/base.py` 实现最小完整定义，使任务 1 测试全绿（GREEN），并运行 `$env:PYTHONUTF8=1; uv run ruff check src tests`。
 
 ## 2. 双模 StorageRepository 审批队列与 9 表零残留擦除（TDD）
 

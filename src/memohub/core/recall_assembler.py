@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 
-from memohub.models import MemoryItem, UserProfile
+from memohub.models import MemoryItem, MemorySlot, UserProfile
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
@@ -34,24 +35,54 @@ def estimate_item_tokens(item: MemoryItem) -> int:
     return estimate_tokens(item.uri_path) + estimate_tokens(item.text) + 4
 
 
+def estimate_slot_tokens(slot: MemorySlot) -> int:
+    """Estimate token footprint of a recalled structured slot including key/URI overhead."""
+    return (
+        estimate_tokens(slot.slot_key)
+        + estimate_tokens(json.dumps(slot.value, ensure_ascii=False))
+        + estimate_tokens(slot.uri_path)
+        + 4
+    )
+
+
+def assemble_recall_with_slots(
+    profile: UserProfile | None,
+    slots: list[MemorySlot],
+    items: list[MemoryItem],
+    budget_tokens: int,
+) -> tuple[list[MemorySlot], list[MemoryItem], int, int]:
+    """Reserve profile tokens, pack slots at top priority, then pack items within budget."""
+    profile_tokens = estimate_profile_tokens(profile)
+    if budget_tokens <= 0 or profile_tokens >= budget_tokens:
+        return [], [], profile_tokens, len(items)
+
+    used = profile_tokens
+    selected_slots: list[MemorySlot] = []
+    for slot in slots:
+        slot_tok = estimate_slot_tokens(slot)
+        if used + slot_tok <= budget_tokens:
+            selected_slots.append(slot)
+            used += slot_tok
+
+    selected_items: list[MemoryItem] = []
+    truncated_items = 0
+    for item in items:
+        item_tok = estimate_item_tokens(item)
+        if used + item_tok <= budget_tokens:
+            selected_items.append(item)
+            used += item_tok
+        else:
+            truncated_items += 1
+    return selected_slots, selected_items, used, truncated_items
+
+
 def assemble_recall_budget(
     profile: UserProfile | None,
     items: list[MemoryItem],
     budget_tokens: int,
 ) -> tuple[list[MemoryItem], int, int]:
     """Reserve profile tokens and greedily pack ranked memory items within budget_tokens."""
-    profile_tokens = estimate_profile_tokens(profile)
-    if budget_tokens <= 0 or profile_tokens >= budget_tokens:
-        return [], profile_tokens, len(items)
-
-    used = profile_tokens
-    selected: list[MemoryItem] = []
-    truncated = 0
-    for item in items:
-        item_tokens = estimate_item_tokens(item)
-        if used + item_tokens <= budget_tokens:
-            selected.append(item)
-            used += item_tokens
-        else:
-            truncated += 1
-    return selected, used, truncated
+    _, selected_items, used, truncated = assemble_recall_with_slots(
+        profile, [], items, budget_tokens
+    )
+    return selected_items, used, truncated

@@ -32,9 +32,10 @@ MemoHub 是面向 **多 Harness × 个人日常 × 团队协作 × 企业 Agent 
 6. **协议合规红线**
    - 仅净室借鉴 `OpenViking` 虚拟目录分层理念，**严禁复制任何 AGPL 代码**。
    - 严禁引入 `memt-1.0`（PolyForm NC）任何代码。
-7. **MVP v0.1 范围红线**
-   - **实线必做（v0.1）**：双模存储、写入守卫、DB-backed `Per-User Buffer` 批抽 + MD5 去重 + UUID→整数映射、双时间轴 `as_of`、双层 User Profile 快路径、向量+中文 BM25 RRF 混合召回、`mem://` L0-L2 & MD 投影、四档 ACL/溯源/级联删除、MCP+Skill、Claude Code Hook、`/compat/mem0`。
-   - **虚线禁止提前实现（v0.2~v1.0）**：结构化槽位 `memory_slot`、业务事件适配器、LLM Proxy、实体轻图 `entity/memory_link`、Reflect 问答、夜间 Dream 归纳、`review_queue` 审批流、删除证明报告。仅允许在接口/文档层面预留扩展位。
+7. **版本范围红线（v0.1 已完成 / v0.2 已激活）**
+   - **实线已完成（v0.1）**：双模存储、写入守卫、DB-backed `Per-User Buffer` 批抽 + MD5 去重 + UUID→整数映射、双时间轴 `as_of`、双层 User Profile 快路径、向量+中文 BM25 RRF 混合召回、`mem://` L0-L2 & MD 投影、四档 ACL/溯源/级联删除、MCP+Skill、Claude Code Hook、`/compat/mem0`。
+   - **v0.2 范围（已激活）**：结构化槽位 `memory_slot`、业务事件适配器、团队审批流 `review_queue`、轻量零代码 `LLM Proxy`、多 Harness 原生薄壳、固定 Judge 评测。
+   - **虚线禁止提前实现（v0.3~v1.0）**：实体轻图 `entity/memory_link`、Reflect 问答、夜间 Dream 归纳、删除证明报告与 KMS 毁钥。仅允许在接口/文档层面预留扩展位。
 8. **同级只读参考库查阅原则**
    - 父目录 `..\` 下存放的参考源码库仅作只读参考，**必须按文件名/主题定点精准查阅，严禁全量递归扫描**，严禁修改父目录中任何非 `memohub` 文件。
 

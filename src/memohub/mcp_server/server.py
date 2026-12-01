@@ -138,16 +138,24 @@ async def _request_json(
     if resp.is_error:
         detail: Any = resp.text[:300]
         matched_rules: Any = None
+        expected_version: Any = None
+        actual_version: Any = None
         try:
             err_body = resp.json()
             if isinstance(err_body, dict):
                 detail = err_body.get("detail", detail)
                 matched_rules = err_body.get("matched_rules")
+                expected_version = err_body.get("expected_version")
+                actual_version = err_body.get("actual_version")
         except ValueError:
             pass
         message = f"MemoHub API error {resp.status_code}: {detail}"
         if matched_rules is not None:
             message = f"{message} (matched_rules={matched_rules})"
+        if expected_version is not None or actual_version is not None:
+            message = (
+                f"{message} (expected_version={expected_version}, actual_version={actual_version})"
+            )
         raise MemoHubToolError(_redact_secret(message, config.api_key))
 
     try:
@@ -169,7 +177,7 @@ def create_mcp_server(
     *,
     client_factory: Callable[[float], httpx.AsyncClient] | None = None,
 ) -> MCPServer:
-    """Create the thin MCPServer registering MemoHub's 5 memory tools."""
+    """Create the thin MCPServer registering MemoHub's 7 memory & slot tools."""
     cfg = config or McpServerConfig.from_env()
     server = MCPServer("memohub")
 
@@ -302,6 +310,61 @@ def create_mcp_server(
         params = {"space_id": space_id} if space_id is not None else None
         path = f"/v1/subjects/{_encode_segment(subject_id)}/erasure"
         return await _request_json(client_factory, cfg, "DELETE", path, params=params)
+
+    @server.tool()
+    async def memory_slot_get(
+        space_id: str | None = None,
+        slot_key: str = "",
+        subject_id: str | None = None,
+        prefix: str | None = None,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
+        """Read one structured slot by slot_key, or list slots by prefix/subject/as_of."""
+        target_space = space_id or cfg.default_space
+        params: dict[str, Any] = {}
+        if subject_id is not None:
+            params["subject_id"] = subject_id
+        if as_of is not None:
+            params["as_of"] = as_of
+        if slot_key.strip():
+            path = (
+                f"/v1/spaces/{_encode_segment(target_space)}"
+                f"/slots/{_encode_segment(slot_key)}"
+            )
+            return await _request_json(
+                client_factory, cfg, "GET", path, params=params or None
+            )
+        if prefix is not None:
+            params["prefix"] = prefix
+        path = f"/v1/spaces/{_encode_segment(target_space)}/slots"
+        return await _request_json(client_factory, cfg, "GET", path, params=params or None)
+
+    @server.tool()
+    async def memory_slot_set(
+        slot_key: str,
+        value: Any,
+        space_id: str | None = None,
+        subject_id: str | None = None,
+        expected_version: int | None = None,
+        visibility: str | None = None,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Write or CAS-update a structured memory_slot (pass expected_version for locking)."""
+        if not slot_key or not slot_key.strip():
+            raise MemoHubToolError("memory_slot_set requires a non-empty 'slot_key'.")
+        target_space = space_id or cfg.default_space
+        payload: dict[str, Any] = {"value": value, "reason": reason}
+        if subject_id is not None:
+            payload["subject_id"] = subject_id
+        if expected_version is not None:
+            payload["expected_version"] = expected_version
+        if visibility is not None:
+            payload["visibility"] = visibility
+        path = (
+            f"/v1/spaces/{_encode_segment(target_space)}"
+            f"/slots/{_encode_segment(slot_key)}"
+        )
+        return await _request_json(client_factory, cfg, "PUT", path, json_body=payload)
 
     return server
 

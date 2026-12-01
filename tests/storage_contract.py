@@ -7,16 +7,20 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from memohub.exceptions import ConflictError
 from memohub.models import (
     AclEntry,
     AclPermission,
     ExtractStatus,
     FactType,
     MemoryItem,
+    MemorySlot,
     MemorySource,
     MemoryStatus,
     RecallFilters,
     RequestContext,
+    SlotSchemaSpec,
+    SlotValueType,
     SpaceKind,
     SpaceRecord,
     UserProfile,
@@ -391,6 +395,23 @@ async def assert_zero_cascade_erasure_residue(repo: StorageRepository, dim: int)
             dynamic_context=["搭建 MemoHub"],
         ),
     )
+    await repo.upsert_slot(
+        ctx,
+        MemorySlot(
+            id="slot_c_personal",
+            tenant_id="tenant_erase",
+            space_id="personal:charlie",
+            subject_id="charlie",
+            slot_key="account.theme",
+            value="dark",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.PRIVATE,
+            uri_path="mem://personal/charlie/slots/account.theme.md",
+            updated_by="charlie",
+        ),
+        expected_version=0,
+        reason="seed_personal",
+    )
 
     # Custom-named SpaceKind.PERSONAL space ("charlie_diary")
     src_diary = MemorySource(
@@ -424,6 +445,23 @@ async def assert_zero_cascade_erasure_residue(repo: StorageRepository, dim: int)
             subject_id="charlie",
             static_facts=["私人日记静态画像"],
         ),
+    )
+    await repo.upsert_slot(
+        ctx,
+        MemorySlot(
+            id="slot_c_diary",
+            tenant_id="tenant_erase",
+            space_id="charlie_diary",
+            subject_id="charlie",
+            slot_key="diary.mood",
+            value="calm",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.PRIVATE,
+            uri_path="mem://charlie_diary/slots/diary.mood.md",
+            updated_by="charlie",
+        ),
+        expected_version=0,
+        reason="seed_diary",
     )
 
     # Shared team space ("team:erase_shared")
@@ -459,6 +497,44 @@ async def assert_zero_cascade_erasure_residue(repo: StorageRepository, dim: int)
             static_facts=["团队角色：后端开发"],
         ),
     )
+    t_slot_1 = datetime(2026, 3, 1, 10, 0, tzinfo=UTC)
+    t_slot_2 = datetime(2026, 3, 2, 10, 0, tzinfo=UTC)
+    await repo.upsert_slot(
+        boss_admin,
+        MemorySlot(
+            id="slot_c_team_v1",
+            tenant_id="tenant_erase",
+            space_id="team:erase_shared",
+            subject_id="charlie",
+            slot_key="role.level",
+            value="P6",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/erase_shared/slots/role.level.md",
+            valid_from=t_slot_1,
+            updated_by="boss",
+        ),
+        expected_version=0,
+        reason="seed_team_v1",
+    )
+    await repo.upsert_slot(
+        boss_admin,
+        MemorySlot(
+            id="slot_c_team_v2",
+            tenant_id="tenant_erase",
+            space_id="team:erase_shared",
+            subject_id="charlie",
+            slot_key="role.level",
+            value="P7",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/erase_shared/slots/role.level.md",
+            valid_from=t_slot_2,
+            updated_by="boss",
+        ),
+        expected_version=1,
+        reason="seed_team_v2",
+    )
 
     # Non-admin caller in same tenant CANNOT erase another subject's data
     for bad_space in ("personal:charlie", "charlie_diary", "team:erase_shared", None):
@@ -473,25 +549,36 @@ async def assert_zero_cascade_erasure_residue(repo: StorageRepository, dim: int)
     assert await repo.get_profile(ctx, "charlie_diary", "charlie") is not None
 
     # Tenant admin global erasure (space_id=None) deletes ONLY shared spaces,
-    # leaving personal:charlie AND custom charlie_diary items/sources/profiles 100% intact.
+    # leaving personal:charlie AND custom charlie_diary items/sources/profiles/slots 100% intact.
     admin_erased = await repo.cascade_erase_subject(boss_admin, None, "charlie")
     assert admin_erased["items"] == 1
     assert admin_erased["sources"] == 1
     assert admin_erased["profiles"] == 1
+    assert admin_erased["slots"] == 2
     assert await repo.list_by_uri(boss_admin, "team:erase_shared", "mem://") == []
     assert await repo.get_profile(boss_admin, "team:erase_shared", "charlie") is None
+    assert await repo.list_slots(boss_admin, "team:erase_shared", subject_id="charlie") == []
+    assert (
+        await repo.get_slot(
+            boss_admin, "team:erase_shared", "charlie", "role.level", as_of=t_slot_1
+        )
+        is None
+    )
     assert await repo.claim_pending_sources("tenant_erase", "team:erase_shared", "charlie") == []
     assert len(await repo.list_by_uri(ctx, "personal:charlie", "mem://")) == 1
     assert len(await repo.list_by_uri(ctx, "charlie_diary", "mem://")) == 1
     assert await repo.get_profile(ctx, "personal:charlie", "charlie") is not None
     assert await repo.get_profile(ctx, "charlie_diary", "charlie") is not None
+    assert await repo.get_slot(ctx, "personal:charlie", "charlie", "account.theme") is not None
+    assert await repo.get_slot(ctx, "charlie_diary", "charlie", "diary.mood") is not None
 
     counts = await repo.cascade_erase_subject(ctx, "personal:charlie", "charlie")
     assert counts["items"] == 1
     assert counts["sources"] == 1
     assert counts["profiles"] == 1
+    assert counts["slots"] == 1
 
-    # Residue MUST be strictly 0 across search, URI listing, profile, provenance, and queue
+    # Residue MUST be strictly 0 across search, URI listing, profile, slots, provenance, and queue
     assert (
         await repo.hybrid_search(
             ctx,
@@ -504,6 +591,8 @@ async def assert_zero_cascade_erasure_residue(repo: StorageRepository, dim: int)
     )
     assert await repo.list_by_uri(ctx, "personal:charlie", "mem://personal/charlie/") == []
     assert await repo.get_profile(ctx, "personal:charlie", "charlie") is None
+    assert await repo.get_slot(ctx, "personal:charlie", "charlie", "account.theme") is None
+    assert await repo.list_slots(ctx, "personal:charlie", subject_id="charlie") == []
     assert await repo.get_provenance(ctx, "mem_c1") == []
     assert await repo.claim_pending_sources("tenant_erase", "personal:charlie", "charlie") == []
 
@@ -512,6 +601,8 @@ async def assert_zero_cascade_erasure_residue(repo: StorageRepository, dim: int)
     assert diary_counts["items"] == 1
     assert diary_counts["sources"] == 1
     assert diary_counts["profiles"] == 1
+    assert diary_counts["slots"] == 1
+    assert await repo.get_slot(ctx, "charlie_diary", "charlie", "diary.mood") is None
     assert await repo.mark_sources_status([], ExtractStatus.DONE) is None
 
 
@@ -1155,6 +1246,854 @@ async def assert_get_memory_acl_contract(repo: StorageRepository, dim: int) -> N
     assert await repo.get_memory(alice, "gm_priv") is None
 
 
+async def assert_slots_and_event_idempotency_contract(
+    repo: StorageRepository, dim: int
+) -> None:
+    del dim
+    t0 = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
+    t1 = datetime(2026, 1, 10, 10, 0, tzinfo=UTC)
+    t_mid = datetime(2026, 1, 20, 10, 0, tzinfo=UTC)
+    t2 = datetime(2026, 2, 10, 10, 0, tzinfo=UTC)
+    t3 = datetime(2026, 3, 10, 10, 0, tzinfo=UTC)
+
+    alice = RequestContext(
+        tenant_id="tenant_slots", user_id="alice", agent_id="agent_a", roles=["member"]
+    )
+    bob = RequestContext(
+        tenant_id="tenant_slots", user_id="bob", agent_id="agent_b", roles=["member"]
+    )
+    carol = RequestContext(
+        tenant_id="tenant_slots", user_id="carol", agent_id="agent_c", roles=["member"]
+    )
+    dave = RequestContext(
+        tenant_id="tenant_slots", user_id="dave", agent_id="agent_d", roles=["member"]
+    )
+    charlie = RequestContext(
+        tenant_id="tenant_slots", user_id="charlie", agent_id="agent_x", roles=["member"]
+    )
+    frank = RequestContext(
+        tenant_id="tenant_slots", user_id="frank", agent_id="agent_f", roles=["member"]
+    )
+    admin_same = RequestContext(
+        tenant_id="tenant_slots", user_id="boss", agent_id="agent_admin", roles=["admin"]
+    )
+    other_tenant_admin = RequestContext(
+        tenant_id="tenant_slots_b", user_id="alice", agent_id="agent_a", roles=["admin"]
+    )
+
+    await repo.ensure_space(
+        alice,
+        SpaceRecord(
+            id="personal:alice",
+            tenant_id="tenant_slots",
+            kind=SpaceKind.PERSONAL,
+            owner_id="alice",
+        ),
+    )
+    await repo.ensure_space(
+        admin_same,
+        SpaceRecord(
+            id="team:slots_acl",
+            tenant_id="tenant_slots",
+            kind=SpaceKind.TEAM,
+            owner_id="boss",
+        ),
+    )
+    await repo.grant_acl(
+        admin_same,
+        AclEntry(
+            id="acl_slot_bob_read",
+            tenant_id="tenant_slots",
+            space_id="team:slots_acl",
+            resource_uri_prefix="mem://team/slots_acl/public/",
+            principal_id="bob",
+            permission=AclPermission.READ,
+        ),
+    )
+    await repo.grant_acl(
+        admin_same,
+        AclEntry(
+            id="acl_slot_dave_write",
+            tenant_id="tenant_slots",
+            space_id="team:slots_acl",
+            resource_uri_prefix="mem://team/slots_acl/writable/",
+            principal_id="dave",
+            permission=AclPermission.WRITE,
+        ),
+    )
+    await repo.grant_acl(
+        admin_same,
+        AclEntry(
+            id="acl_slot_carol_restricted",
+            tenant_id="tenant_slots",
+            space_id="team:slots_acl",
+            resource_uri_prefix="mem://team/slots_acl/secret_1",
+            principal_id="carol",
+            permission=AclPermission.READ,
+        ),
+    )
+    await repo.grant_acl(
+        admin_same,
+        AclEntry(
+            id="acl_slot_empty_prefix",
+            tenant_id="tenant_slots",
+            space_id="team:slots_acl",
+            resource_uri_prefix="",
+            principal_id="charlie",
+            permission=AclPermission.READ,
+        ),
+    )
+    await repo.grant_acl(
+        admin_same,
+        AclEntry(
+            id="acl_slot_alice_write",
+            tenant_id="tenant_slots",
+            space_id="team:slots_acl",
+            resource_uri_prefix="mem://team/slots_acl/",
+            principal_id="alice",
+            permission=AclPermission.WRITE,
+        ),
+    )
+
+    # 1. CAS create (expected_version=0 -> v1), update (expected_version=1 -> v2),
+    #    stale CAS ConflictError, and typed JSON scalar/object round-trip (including "123" str)
+    schema = SlotSchemaSpec(
+        value_type=SlotValueType.STRING,
+        allowed_values=["free", "pro", "enterprise"],
+    )
+    with pytest.raises(ConflictError) as create_mismatch:
+        await repo.upsert_slot(
+            alice,
+            MemorySlot(
+                id="slot_tier_bad_init",
+                tenant_id="tenant_slots",
+                space_id="personal:alice",
+                subject_id="alice",
+                slot_key="account.tier",
+                value="free",
+                value_type=SlotValueType.STRING,
+                schema_spec=schema,
+                visibility=Visibility.PRIVATE,
+                uri_path="mem://personal/alice/slots/account.tier.md",
+                valid_from=t1,
+                updated_by="alice",
+            ),
+            expected_version=1,
+        )
+    assert create_mismatch.value.expected_version == 1
+    assert create_mismatch.value.actual_version == 0
+
+    tier_v1 = await repo.upsert_slot(
+        alice,
+        MemorySlot(
+            id="slot_tier_v1",
+            tenant_id="tenant_slots",
+            space_id="personal:alice",
+            subject_id="alice",
+            slot_key="account.tier",
+            value="free",
+            value_type=SlotValueType.STRING,
+            schema_spec=schema,
+            visibility=Visibility.PRIVATE,
+            uri_path="mem://personal/alice/slots/account.tier.md",
+            valid_from=t1,
+            updated_by="alice",
+        ),
+        expected_version=0,
+        reason="initial_signup",
+    )
+    assert tier_v1.version == 1
+    assert tier_v1.value == "free"
+    assert tier_v1.status == MemoryStatus.ACTIVE
+    assert tier_v1.schema_spec is not None
+    assert tier_v1.schema_spec.allowed_values == ["free", "pro", "enterprise"]
+
+    # Reuse the same model_copy (same id!) to confirm PK does not collide with history row
+    tier_v2 = await repo.upsert_slot(
+        alice,
+        tier_v1.model_copy(
+            update={"value": "enterprise", "valid_from": t2, "updated_by": "alice"}
+        ),
+        expected_version=1,
+        reason="upgraded_plan",
+    )
+    assert tier_v2.version == 2
+    assert tier_v2.value == "enterprise"
+    assert tier_v2.status == MemoryStatus.ACTIVE
+    assert tier_v2.id != tier_v1.id
+
+    with pytest.raises(ConflictError) as stale_cas:
+        await repo.upsert_slot(
+            alice,
+            tier_v2.model_copy(update={"value": "pro", "valid_from": t3}),
+            expected_version=1,
+            reason="stale_write",
+        )
+    assert stale_cas.value.expected_version == 1
+    assert stale_cas.value.actual_version == 2
+
+    # Typed values: numeric string "123" MUST stay str (not int!), bool/int/object/array exact
+    typed_cases = [
+        ("num.str", "123", SlotValueType.STRING),
+        ("num.int", 42, SlotValueType.INTEGER),
+        ("flag.on", True, SlotValueType.BOOLEAN),
+        ("quota.cfg", {"max_rps": 100, "region": "cn"}, SlotValueType.OBJECT),
+        ("tags.list", ["vip", "beta"], SlotValueType.ARRAY),
+        ("a_b.exact", "underscore_hit", SlotValueType.STRING),
+        ("aXb.trap", "underscore_trap", SlotValueType.STRING),
+        ("100%.exact", "percent_hit", SlotValueType.STRING),
+        ("1000.trap", "percent_trap", SlotValueType.STRING),
+    ]
+    for idx, (skey, sval, stype) in enumerate(typed_cases):
+        await repo.upsert_slot(
+            alice,
+            MemorySlot(
+                id=f"slot_typed_{idx}",
+                tenant_id="tenant_slots",
+                space_id="personal:alice",
+                subject_id="alice",
+                slot_key=skey,
+                value=sval,
+                value_type=stype,
+                visibility=Visibility.PRIVATE,
+                uri_path=f"mem://personal/alice/slots/{skey}.md",
+                valid_from=t1,
+                updated_by="alice",
+            ),
+            expected_version=0,
+        )
+    got_str = await repo.get_slot(alice, "personal:alice", "alice", "num.str")
+    assert got_str is not None and got_str.value == "123" and isinstance(got_str.value, str)
+    got_int = await repo.get_slot(alice, "personal:alice", "alice", "num.int")
+    assert got_int is not None and got_int.value == 42 and type(got_int.value) is int
+    got_bool = await repo.get_slot(alice, "personal:alice", "alice", "flag.on")
+    assert got_bool is not None and got_bool.value is True
+    got_obj = await repo.get_slot(alice, "personal:alice", "alice", "quota.cfg")
+    assert got_obj is not None and got_obj.value == {"max_rps": 100, "region": "cn"}
+    got_arr = await repo.get_slot(alice, "personal:alice", "alice", "tags.list")
+    assert got_arr is not None and got_arr.value == ["vip", "beta"]
+
+    # 2. Bi-temporal as_of replay on get_slot and list_slots + escaped prefix filtering
+    curr = await repo.get_slot(alice, "personal:alice", "alice", "account.tier")
+    assert curr is not None and curr.value == "enterprise" and curr.version == 2
+
+    hist = await repo.get_slot(alice, "personal:alice", "alice", "account.tier", as_of=t_mid)
+    assert hist is not None
+    assert hist.value == "free"
+    assert hist.version == 1
+    assert hist.status == MemoryStatus.INVALIDATED
+
+    at_t2 = await repo.get_slot(alice, "personal:alice", "alice", "account.tier", as_of=t2)
+    assert at_t2 is not None and at_t2.value == "enterprise" and at_t2.version == 2
+
+    before_t1 = await repo.get_slot(alice, "personal:alice", "alice", "account.tier", as_of=t0)
+    assert before_t1 is None
+
+    list_now = await repo.list_slots(alice, "personal:alice", subject_id="alice", prefix="account.")
+    assert [(s.slot_key, s.value, s.version) for s in list_now] == [
+        ("account.tier", "enterprise", 2)
+    ]
+    list_mid = await repo.list_slots(
+        alice, "personal:alice", subject_id="alice", prefix="account.", as_of=t_mid
+    )
+    assert [(s.slot_key, s.value, s.version) for s in list_mid] == [("account.tier", "free", 1)]
+    assert (
+        await repo.list_slots(
+            alice, "personal:alice", subject_id="alice", prefix="account.", as_of=t0
+        )
+        == []
+    )
+
+    # Literal LIKE escaping for '_' and '%'
+    underscore_hits = await repo.list_slots(alice, "personal:alice", prefix="a_b.")
+    assert [s.slot_key for s in underscore_hits] == ["a_b.exact"]
+    percent_hits = await repo.list_slots(alice, "personal:alice", prefix="100%.")
+    assert [s.slot_key for s in percent_hits] == ["100%.exact"]
+
+    # Backdated update must not create inverted interval [valid_from, valid_to)
+    backdated_v1 = await repo.upsert_slot(
+        alice,
+        MemorySlot(
+            id="slot_bd_1",
+            tenant_id="tenant_slots",
+            space_id="personal:alice",
+            subject_id="alice",
+            slot_key="backdate.test",
+            value="later_ts",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.PRIVATE,
+            uri_path="mem://personal/alice/slots/backdate.test.md",
+            valid_from=t2,
+            updated_by="alice",
+        ),
+        expected_version=0,
+    )
+    backdated_v2 = await repo.upsert_slot(
+        alice,
+        backdated_v1.model_copy(update={"value": "earlier_ts", "valid_from": t1}),
+        expected_version=1,
+    )
+    assert backdated_v2.version == 2
+    got_bd = await repo.get_slot(alice, "personal:alice", "alice", "backdate.test", as_of=t_mid)
+    assert got_bd is not None and got_bd.value == "earlier_ts"
+
+    # 3. 4-tier SQL-pushed ACL + cross-tenant zero-leakage + personal boundary
+    # Personal space write boundary: bob, admin, and cross-subject write all rejected
+    for bad_actor, target_subj in ((bob, "alice"), (admin_same, "alice"), (alice, "bob")):
+        with pytest.raises(PermissionError):
+            await repo.upsert_slot(
+                bad_actor,
+                MemorySlot(
+                    id="slot_bad_personal",
+                    tenant_id="tenant_slots",
+                    space_id="personal:alice",
+                    subject_id=target_subj,
+                    slot_key="hijack.key",
+                    value="nope",
+                    value_type=SlotValueType.STRING,
+                    visibility=Visibility.PRIVATE,
+                    uri_path="mem://personal/alice/slots/hijack.key.md",
+                    updated_by=bad_actor.user_id,
+                ),
+            )
+    assert await repo.get_slot(bob, "personal:alice", "alice", "account.tier") is None
+    assert await repo.get_slot(admin_same, "personal:alice", "alice", "account.tier") is None
+    assert (
+        await repo.get_slot(other_tenant_admin, "personal:alice", "alice", "account.tier")
+        is None
+    )
+    assert await repo.list_slots(admin_same, "personal:alice") == []
+    assert await repo.list_slots(other_tenant_admin, "personal:alice") == []
+
+    # Team space with all 4 visibilities
+    await repo.upsert_slot(
+        alice,
+        MemorySlot(
+            id="ts_priv",
+            tenant_id="tenant_slots",
+            space_id="team:slots_acl",
+            subject_id="alice",
+            agent_id="agent_a",
+            slot_key="priv.secret",
+            value="alice_only",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.PRIVATE,
+            uri_path="mem://team/slots_acl/private/priv.secret.md",
+            valid_from=t1,
+            updated_by="alice",
+        ),
+        expected_version=0,
+    )
+    await repo.upsert_slot(
+        alice,
+        MemorySlot(
+            id="ts_agent",
+            tenant_id="tenant_slots",
+            space_id="team:slots_acl",
+            subject_id="alice",
+            agent_id="agent_a",
+            slot_key="agent.state",
+            value="running",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.AGENT,
+            uri_path="mem://team/slots_acl/agent/agent.state.md",
+            valid_from=t1,
+            updated_by="alice",
+        ),
+        expected_version=0,
+    )
+    await repo.upsert_slot(
+        admin_same,
+        MemorySlot(
+            id="ts_team",
+            tenant_id="tenant_slots",
+            space_id="team:slots_acl",
+            subject_id="service_prod",
+            agent_id="agent_admin",
+            slot_key="team.release_gate",
+            value="green",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/slots_acl/public/team.release_gate.md",
+            valid_from=t1,
+            updated_by="boss",
+        ),
+        expected_version=0,
+    )
+    await repo.upsert_slot(
+        admin_same,
+        MemorySlot(
+            id="ts_rest_hit",
+            tenant_id="tenant_slots",
+            space_id="team:slots_acl",
+            subject_id="service_prod",
+            agent_id="agent_admin",
+            slot_key="restricted.p0",
+            value="mitigated",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.RESTRICTED,
+            uri_path="mem://team/slots_acl/secret_1/p0.md",
+            valid_from=t1,
+            updated_by="boss",
+        ),
+        expected_version=0,
+    )
+    await repo.upsert_slot(
+        admin_same,
+        MemorySlot(
+            id="ts_rest_trap",
+            tenant_id="tenant_slots",
+            space_id="team:slots_acl",
+            subject_id="service_prod",
+            agent_id="agent_admin",
+            slot_key="restricted.trap",
+            value="classified",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.RESTRICTED,
+            uri_path="mem://team/slots_acl/secretX1/p0.md",
+            valid_from=t1,
+            updated_by="boss",
+        ),
+        expected_version=0,
+    )
+    await repo.upsert_slot(
+        admin_same,
+        MemorySlot(
+            id="ts_rest_sibling_10",
+            tenant_id="tenant_slots",
+            space_id="team:slots_acl",
+            subject_id="service_prod",
+            agent_id="agent_admin",
+            slot_key="restricted.sibling10",
+            value="sibling_10_secret",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.RESTRICTED,
+            uri_path="mem://team/slots_acl/secret_10/p0.md",
+            valid_from=t1,
+            updated_by="boss",
+        ),
+        expected_version=0,
+    )
+    await repo.upsert_slot(
+        admin_same,
+        MemorySlot(
+            id="ts_rest_sibling_admin",
+            tenant_id="tenant_slots",
+            space_id="team:slots_acl",
+            subject_id="service_prod",
+            agent_id="agent_admin",
+            slot_key="restricted.sibling_admin",
+            value="sibling_admin_secret",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.RESTRICTED,
+            uri_path="mem://team/slots_acl/secret_1_admin/p0.md",
+            valid_from=t1,
+            updated_by="boss",
+        ),
+        expected_version=0,
+    )
+
+    # Cross-tenant admin sees ZERO slots
+    assert await repo.list_slots(other_tenant_admin, "team:slots_acl") == []
+    assert (
+        await repo.get_slot(
+            other_tenant_admin, "team:slots_acl", "service_prod", "team.release_gate"
+        )
+        is None
+    )
+
+    # Same-tenant admin sees team + restricted, NEVER Alice's private or agent_a's agent slot!
+    admin_slots = await repo.list_slots(admin_same, "team:slots_acl")
+    assert {s.slot_key for s in admin_slots} == {
+        "team.release_gate",
+        "restricted.p0",
+        "restricted.trap",
+        "restricted.sibling10",
+        "restricted.sibling_admin",
+    }
+    assert await repo.get_slot(admin_same, "team:slots_acl", "alice", "priv.secret") is None
+    assert await repo.get_slot(admin_same, "team:slots_acl", "alice", "agent.state") is None
+
+    # Bob (space READ ACL on public/) sees ONLY team.release_gate
+    assert {s.slot_key for s in await repo.list_slots(bob, "team:slots_acl")} == {
+        "team.release_gate"
+    }
+    # Carol (READ ACL on mem://team/slots_acl/secret_1 without trailing slash) sees ONLY
+    # team.release_gate + restricted.p0 — MUST NOT match secretX1, secret_10, or secret_1_admin!
+    assert {s.slot_key for s in await repo.list_slots(carol, "team:slots_acl")} == {
+        "team.release_gate",
+        "restricted.p0",
+    }
+    assert (
+        await repo.get_slot(carol, "team:slots_acl", "service_prod", "restricted.sibling10")
+        is None
+    )
+    assert (
+        await repo.get_slot(carol, "team:slots_acl", "service_prod", "restricted.sibling_admin")
+        is None
+    )
+    # Charlie has ONLY an empty-prefix ACL ("") -> MUST NOT match any RESTRICTED slot!
+    assert (
+        await repo.get_slot(charlie, "team:slots_acl", "service_prod", "restricted.p0") is None
+    )
+    assert {s.slot_key for s in await repo.list_slots(charlie, "team:slots_acl")} == {
+        "team.release_gate"
+    }
+    # Frank has NO ACL at all -> sees ZERO slots
+    assert await repo.list_slots(frank, "team:slots_acl") == []
+    # Alice on agent_a sees priv + agent + team + restricted (WRITE on mem://team/slots_acl/)
+    assert {s.slot_key for s in await repo.list_slots(alice, "team:slots_acl")} == {
+        "priv.secret",
+        "agent.state",
+        "team.release_gate",
+        "restricted.p0",
+        "restricted.trap",
+        "restricted.sibling10",
+        "restricted.sibling_admin",
+    }
+    # Alice on different agent_other does NOT see agent.state
+    alice_other_agent = alice.model_copy(update={"agent_id": "agent_other"})
+    assert await repo.get_slot(alice_other_agent, "team:slots_acl", "alice", "agent.state") is None
+    assert (
+        await repo.get_slot(alice_other_agent, "team:slots_acl", "alice", "priv.secret")
+        is not None
+    )
+
+    # Even tenant admin CANNOT overwrite or invalidate Alice's private slot
+    with pytest.raises(PermissionError):
+        await repo.upsert_slot(
+            admin_same,
+            MemorySlot(
+                id="ts_priv_hijack",
+                tenant_id="tenant_slots",
+                space_id="team:slots_acl",
+                subject_id="alice",
+                slot_key="priv.secret",
+                value="hijacked",
+                value_type=SlotValueType.STRING,
+                visibility=Visibility.TEAM,
+                uri_path="mem://team/slots_acl/private/priv.secret.md",
+                updated_by="boss",
+            ),
+        )
+    with pytest.raises(PermissionError):
+        await repo.invalidate_slot(
+            admin_same,
+            "team:slots_acl",
+            "alice",
+            "priv.secret",
+            t2,
+            expected_version=99,
+            reason="admin_cannot_touch_private",
+        )
+
+    # Read-only Bob CANNOT upsert/invalidate team slot (PermissionError, not ConflictError)
+    with pytest.raises(PermissionError):
+        await repo.upsert_slot(
+            bob,
+            MemorySlot(
+                id="ts_team_bob_bad",
+                tenant_id="tenant_slots",
+                space_id="team:slots_acl",
+                subject_id="service_prod",
+                slot_key="team.release_gate",
+                value="red",
+                value_type=SlotValueType.STRING,
+                visibility=Visibility.TEAM,
+                uri_path="mem://team/slots_acl/public/team.release_gate.md",
+                updated_by="bob",
+            ),
+        )
+    with pytest.raises(PermissionError):
+        await repo.invalidate_slot(
+            bob, "team:slots_acl", "service_prod", "team.release_gate", t2, expected_version=99
+        )
+
+    # Finding 2: Incoming 4-tier write ACL on new & reclassified slots
+    # Dave (WRITE only on writable/) CANNOT create a RESTRICTED slot under secret_1/
+    with pytest.raises(PermissionError):
+        await repo.upsert_slot(
+            dave,
+            MemorySlot(
+                id="ts_dave_bad_rest_new",
+                tenant_id="tenant_slots",
+                space_id="team:slots_acl",
+                subject_id="service_prod",
+                slot_key="restricted.forged",
+                value="forged",
+                value_type=SlotValueType.STRING,
+                visibility=Visibility.RESTRICTED,
+                uri_path="mem://team/slots_acl/secret_1/forged.md",
+                updated_by="dave",
+            ),
+            expected_version=0,
+        )
+    # Dave CANNOT reclassify existing TEAM slot into RESTRICTED under secret_1/
+    with pytest.raises(PermissionError):
+        await repo.upsert_slot(
+            dave,
+            MemorySlot(
+                id="ts_dave_bad_rest_reclass",
+                tenant_id="tenant_slots",
+                space_id="team:slots_acl",
+                subject_id="service_prod",
+                slot_key="team.release_gate",
+                value="hijacked",
+                value_type=SlotValueType.STRING,
+                visibility=Visibility.RESTRICTED,
+                uri_path="mem://team/slots_acl/secret_1/reclass.md",
+                updated_by="dave",
+            ),
+            expected_version=1,
+        )
+    # Alice (agent_a) CANNOT create or reclassify an AGENT slot with spoofed agent_id="agent_b"
+    with pytest.raises(PermissionError):
+        await repo.upsert_slot(
+            alice,
+            MemorySlot(
+                id="ts_alice_spoof_agent_new",
+                tenant_id="tenant_slots",
+                space_id="team:slots_acl",
+                subject_id="alice",
+                agent_id="agent_b",
+                slot_key="agent.spoofed",
+                value="forged",
+                value_type=SlotValueType.STRING,
+                visibility=Visibility.AGENT,
+                uri_path="mem://team/slots_acl/agent/spoofed.md",
+                updated_by="alice",
+            ),
+            expected_version=0,
+        )
+    with pytest.raises(PermissionError):
+        await repo.upsert_slot(
+            alice,
+            MemorySlot(
+                id="ts_alice_spoof_agent_reclass",
+                tenant_id="tenant_slots",
+                space_id="team:slots_acl",
+                subject_id="service_prod",
+                agent_id="agent_b",
+                slot_key="team.release_gate",
+                value="spoofed",
+                value_type=SlotValueType.STRING,
+                visibility=Visibility.AGENT,
+                uri_path="mem://team/slots_acl/agent/reclass.md",
+                updated_by="alice",
+            ),
+            expected_version=1,
+        )
+
+    # 4. invalidate_slot: CAS conflict, valid invalidation, as_of retention, re-create at v1
+    with pytest.raises(ConflictError) as inv_cas:
+        await repo.invalidate_slot(
+            dave, "team:slots_acl", "service_prod", "team.release_gate", t2, expected_version=99
+        )
+    assert inv_cas.value.expected_version == 99
+    assert inv_cas.value.actual_version == 1
+
+    assert (
+        await repo.invalidate_slot(
+            dave,
+            "team:slots_acl",
+            "service_prod",
+            "team.release_gate",
+            t2,
+            expected_version=1,
+            reason="freeze_ended",
+        )
+        is True
+    )
+    assert (
+        await repo.invalidate_slot(
+            dave, "team:slots_acl", "service_prod", "team.release_gate", t3, reason="already_closed"
+        )
+        is False
+    )
+    assert await repo.get_slot(dave, "team:slots_acl", "service_prod", "team.release_gate") is None
+    inv_hist = await repo.get_slot(
+        dave, "team:slots_acl", "service_prod", "team.release_gate", as_of=t_mid
+    )
+    assert inv_hist is not None
+    assert inv_hist.value == "green"
+    assert inv_hist.status == MemoryStatus.INVALIDATED
+
+    # Re-create invalidated key reusing old historical slot.id ("ts_team") mints fresh PK id
+    recreated = await repo.upsert_slot(
+        dave,
+        MemorySlot(
+            id="ts_team",
+            tenant_id="tenant_slots",
+            space_id="team:slots_acl",
+            subject_id="service_prod",
+            slot_key="team.release_gate",
+            value="yellow",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/slots_acl/public/team.release_gate.md",
+            valid_from=t3,
+            updated_by="dave",
+        ),
+        expected_version=0,
+        reason="reopened",
+    )
+    assert recreated.version == 1 and recreated.value == "yellow"
+    assert recreated.id != "ts_team"
+
+    # 5. save_source_by_external_ref idempotency & non-collision with uq_sources_dedup
+    evt_src_1 = MemorySource(
+        id="src_evt_1",
+        tenant_id="tenant_slots",
+        space_id="team:slots_acl",
+        subject_id="service_prod",
+        kind="event",
+        external_ref="evt-ord-42",
+        content='{"order_id":"ORD-42","status":"paid"}',
+        content_hash="hash_evt_1",
+        operation_id="op_evt_1",
+    )
+    saved_evt, created_evt = await repo.save_source_by_external_ref(admin_same, evt_src_1)
+    assert created_evt is True
+    assert saved_evt.id == "src_evt_1"
+
+    # Distinct external_ref ("evt-ord-43") with the EXACT SAME content_hash MUST persist cleanly!
+    evt_src_same_hash = evt_src_1.model_copy(
+        update={"id": "src_evt_same_hash", "external_ref": "evt-ord-43"}
+    )
+    saved_evt_3, created_evt_3 = await repo.save_source_by_external_ref(
+        admin_same, evt_src_same_hash
+    )
+    assert created_evt_3 is True
+    assert saved_evt_3.id == "src_evt_same_hash"
+
+    # Replay with different id AND different content_hash deduplicates by external_ref
+    replay_src = evt_src_1.model_copy(
+        update={"id": "src_evt_replay", "content_hash": "hash_evt_replay"}
+    )
+    saved_replay, created_replay = await repo.save_source_by_external_ref(admin_same, replay_src)
+    assert created_replay is False
+    assert saved_replay.id == "src_evt_1"
+
+    # Different kind with same external_ref is a separate source
+    diff_kind_src = evt_src_1.model_copy(
+        update={"id": "src_evt_ticket", "kind": "ticket", "content_hash": "hash_evt_ticket"}
+    )
+    saved_tk, created_tk = await repo.save_source_by_external_ref(admin_same, diff_kind_src)
+    assert created_tk is True
+    assert saved_tk.id == "src_evt_ticket"
+
+    # external_ref=None and empty/whitespace external_ref="" normalize to None & dedup by hash
+    no_ref_src = evt_src_1.model_copy(
+        update={"id": "src_no_ref_1", "external_ref": "", "content_hash": "hash_no_ref"}
+    )
+    s_nr1, c_nr1 = await repo.save_source_by_external_ref(admin_same, no_ref_src)
+    assert c_nr1 is True and s_nr1.id == "src_no_ref_1" and s_nr1.external_ref is None
+    s_nr2, c_nr2 = await repo.save_source_by_external_ref(
+        admin_same, no_ref_src.model_copy(update={"id": "src_no_ref_2", "external_ref": "   "})
+    )
+    assert c_nr2 is False and s_nr2.id == "src_no_ref_1" and s_nr2.external_ref is None
+
+    # Cross-tenant denied
+    with pytest.raises(PermissionError):
+        await repo.save_source_by_external_ref(other_tenant_admin, evt_src_1)
+
+    # 6. save_event_and_slots atomicity: failure on slot #2 or ACL rolls back L0 & slot #1
+    ev_space = SpaceRecord(
+        id="team:slots_acl",
+        tenant_id="tenant_slots",
+        kind=SpaceKind.TEAM,
+        owner_id="boss",
+        default_visibility=Visibility.TEAM,
+    )
+    atomic_src = MemorySource(
+        id="src_atomic_fail",
+        tenant_id="tenant_slots",
+        space_id="team:slots_acl",
+        subject_id="service_prod",
+        kind="event",
+        external_ref="evt-atomic-1",
+        content="Atomic event test",
+        content_hash="hash_atomic_1",
+        visibility=Visibility.TEAM,
+        operation_id="op_atomic_1",
+    )
+    ok_slot = MemorySlot(
+        id="slot_atomic_1",
+        tenant_id="tenant_slots",
+        space_id="team:slots_acl",
+        subject_id="service_prod",
+        slot_key="atomic.first",
+        value="ok",
+        value_type=SlotValueType.STRING,
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/slots_acl/slots/atomic.first.md",
+        updated_by="dave",
+    )
+    bad_rest_slot = MemorySlot(
+        id="slot_atomic_2",
+        tenant_id="tenant_slots",
+        space_id="team:slots_acl",
+        subject_id="service_prod",
+        slot_key="atomic.second",
+        value="blocked",
+        value_type=SlotValueType.STRING,
+        visibility=Visibility.RESTRICTED,
+        uri_path="mem://team/slots_acl/secret_1/atomic.second.md",
+        updated_by="dave",
+    )
+    # Dave lacks RESTRICTED write on secret_1/ -> slot #2 fails -> slot #1 & L0 must roll back!
+    with pytest.raises(PermissionError):
+        await repo.save_event_and_slots(
+            dave, ev_space, atomic_src, [ok_slot, bad_rest_slot], reason="atomic_acl_fail"
+        )
+    assert await repo.get_slot(dave, "team:slots_acl", "service_prod", "atomic.first") is None
+    assert await repo.get_slot(dave, "team:slots_acl", "service_prod", "atomic.second") is None
+
+    # Now retry with authorized Alice & SAME external_ref="evt-atomic-1": MUST NOT be poisoned!
+    saved_ev_src, ev_created, ev_slots = await repo.save_event_and_slots(
+        alice,
+        ev_space,
+        atomic_src.model_copy(update={"id": "src_atomic_retry"}),
+        [
+            ok_slot.model_copy(update={"id": "slot_atomic_ok_1"}),
+            bad_rest_slot.model_copy(
+                update={"id": "slot_atomic_ok_2", "value": "allowed"}
+            ),
+        ],
+        reason="atomic_retry_ok",
+    )
+    assert ev_created is True
+    assert saved_ev_src.id == "src_atomic_retry"
+    assert [s.slot_key for s in ev_slots] == ["atomic.first", "atomic.second"]
+
+    # Replay with same external_ref deduplicates cleanly with 0 slot mutations
+    replay_ev_src, replay_created, replay_slots = await repo.save_event_and_slots(
+        alice,
+        ev_space,
+        atomic_src.model_copy(update={"id": "src_atomic_dup"}),
+        [ok_slot.model_copy(update={"id": "slot_atomic_dup", "value": "mutated"})],
+    )
+    assert replay_created is False
+    assert replay_ev_src.id == "src_atomic_retry"
+    assert replay_slots == []
+    unchanged_first = await repo.get_slot(alice, "team:slots_acl", "service_prod", "atomic.first")
+    assert unchanged_first is not None and unchanged_first.value == "ok"
+
+    # 7. cascade_erase_subject leaves 0 residue for subject's slots (active + historical)
+    erased_prod = await repo.cascade_erase_subject(admin_same, "team:slots_acl", "service_prod")
+    # ts_team (v1 inv) + recreated + ts_rest_hit + ts_rest_trap + 2 sibling traps + 2 atomic slots
+    assert erased_prod["slots"] == 8
+    assert await repo.list_slots(admin_same, "team:slots_acl", subject_id="service_prod") == []
+    assert (
+        await repo.list_slots(
+            admin_same, "team:slots_acl", subject_id="service_prod", as_of=t_mid
+        )
+        == []
+    )
+    # Alice's private slot in team:slots_acl remains untouched
+    assert await repo.get_slot(alice, "team:slots_acl", "alice", "priv.secret") is not None
+
+
 async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_bitemporal_and_hybrid_search(repo, dim)
     await assert_zero_acl_and_cross_tenant_leakage(repo, dim)
@@ -1163,3 +2102,4 @@ async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_fts_partial_token_or_parity(repo, dim)
     await assert_recall_filters_sql_pushdown(repo, dim)
     await assert_get_memory_acl_contract(repo, dim)
+    await assert_slots_and_event_idempotency_contract(repo, dim)

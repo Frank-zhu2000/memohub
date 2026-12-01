@@ -2,23 +2,30 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import uuid
 from collections import Counter, defaultdict
 from pathlib import Path
+from typing import Any, TypeVar
 from urllib.parse import unquote
 
+from memohub.core.slot_service import validate_slot_key
 from memohub.exceptions import InvalidInputError
 from memohub.models import (
     FactType,
     MemoryItem,
+    MemorySlot,
     MemorySource,
     MemoryStatus,
     UriNode,
     UriTier,
     UserProfile,
 )
+
+_UriScopedT = TypeVar("_UriScopedT", MemoryItem, MemorySlot)
 
 _WINDOWS_RESERVED_NAMES = frozenset(
     {
@@ -31,6 +38,9 @@ _WINDOWS_RESERVED_NAMES = frozenset(
     }
 )
 _WINDOWS_INVALID_CHARS = ("/", "\\", ":", "\x00", "<", ">", '"', "|", "?", "*")
+_PROFILE_URI_RE = re.compile(
+    r"^mem://(?:personal/[^/]+/)?(?:profile/)?(?:static|dynamic|persona)\.md\Z"
+)
 
 
 def _is_canonical_personal_space(space_id: str, subject_id: str) -> bool:
@@ -91,14 +101,7 @@ class UriProjector:
     @staticmethod
     def is_profile_uri(normalized_uri: str) -> bool:
         """Return True if normalized_uri points to a virtual profile Markdown leaf."""
-        return (
-            normalized_uri in {"mem://profile/static.md", "mem://profile/dynamic.md"}
-            or normalized_uri in {"mem://profile/persona.md", "mem://persona.md"}
-            or normalized_uri.endswith("/profile/static.md")
-            or normalized_uri.endswith("/profile/dynamic.md")
-            or normalized_uri.endswith("/profile/persona.md")
-            or normalized_uri.endswith("/persona.md")
-        )
+        return _PROFILE_URI_RE.fullmatch(normalized_uri) is not None
 
     @classmethod
     def _match_scope(cls, target_uri: str, item_uri: str) -> bool:
@@ -109,27 +112,79 @@ class UriProjector:
         return item_uri == target_uri or item_uri.startswith(f"{target_uri}/")
 
     @classmethod
-    def filter_items_for_uri(cls, uri: str, items: list[MemoryItem]) -> list[MemoryItem]:
-        """Filter items to those strictly at or beneath normalized uri's path boundary."""
+    def _filter_by_uri_scope(cls, uri: str, records: list[_UriScopedT]) -> list[_UriScopedT]:
+        """Filter items or slots to those strictly at or beneath normalized uri's boundary."""
         norm_target = cls.normalize_uri(uri)
-        matched: list[MemoryItem] = []
-        for item in items:
+        matched: list[_UriScopedT] = []
+        for rec in records:
             try:
-                norm_item = cls.normalize_uri(item.uri_path)
+                norm_rec = cls.normalize_uri(rec.uri_path)
             except InvalidInputError:
                 continue
-            if cls._match_scope(norm_target, norm_item):
-                matched.append(item)
+            if cls._match_scope(norm_target, norm_rec):
+                matched.append(rec)
         return matched
 
+    @classmethod
+    def filter_items_for_uri(cls, uri: str, items: list[MemoryItem]) -> list[MemoryItem]:
+        """Filter items to those strictly at or beneath normalized uri's path boundary."""
+        return cls._filter_by_uri_scope(uri, items)
+
+    @classmethod
+    def filter_slots_for_uri(cls, uri: str, slots: list[MemorySlot]) -> list[MemorySlot]:
+        """Filter slots to those strictly at or beneath normalized uri's path boundary."""
+        return cls._filter_by_uri_scope(uri, slots)
+
     @staticmethod
-    def _format_dir_abstract(items: list[MemoryItem], virtual_count: int) -> str:
+    def slot_uri(space_id: str, subject_id: str, slot_key: str) -> str:
+        """Compute canonical mem:// virtual URI for a structured memory slot."""
+        safe_key = validate_slot_key(slot_key)
+        if space_id == "personal" or space_id.startswith("personal:"):
+            raw_subj = space_id.split(":", 1)[1] if ":" in space_id else subject_id
+            subj = raw_subj.strip("/") or subject_id.strip("/")
+            if not subj:
+                raise InvalidInputError("Personal slot URI requires a non-empty subject_id")
+            candidate = f"mem://personal/{subj}/slots/{safe_key}.md"
+        else:
+            kind, _, rest = space_id.partition(":")
+            kind_clean = kind.strip("/")
+            if not kind_clean:
+                raise InvalidInputError(f"Invalid space_id for slot URI: {space_id!r}")
+            rest_path = rest.replace(":", "/").strip("/") or "default"
+            candidate = f"mem://{kind_clean}/{rest_path}/slots/{safe_key}.md"
+        normalized = UriProjector.normalize_uri(candidate)
+        if normalized == "mem://" or normalized.endswith("/"):
+            raise InvalidInputError(f"Resolved invalid slot URI: {normalized!r}")
+        return normalized
+
+    @staticmethod
+    def _format_slot_value_preview(value: Any, max_len: int = 80) -> str:
+        raw = value if (isinstance(value, str) and value) else json.dumps(value, ensure_ascii=False)
+        compact = " ".join(raw.split())
+        if len(compact) <= max_len:
+            return compact
+        return compact[: max(0, max_len - 3)] + "..."
+
+    @staticmethod
+    def _format_dir_abstract(
+        items: list[MemoryItem], virtual_count: int, slot_count: int = 0
+    ) -> str:
         if items:
             counts = Counter(m.fact_type.value for m in items)
             dist = ", ".join(f"{ft}: {cnt}" for ft, cnt in sorted(counts.items()))
+            extra: list[str] = []
             if virtual_count > 0:
-                return f"共 {len(items) + virtual_count} 项 ({dist}, profile: {virtual_count})"
+                extra.append(f"profile: {virtual_count}")
+            if slot_count > 0:
+                extra.append(f"slots: {slot_count}")
+            if extra:
+                total = len(items) + virtual_count + slot_count
+                return f"共 {total} 项 ({dist}, {', '.join(extra)})"
             return f"共 {len(items)} 条记忆 ({dist})"
+        if virtual_count > 0 and slot_count > 0:
+            return f"用户画像与槽位视图 (profile: {virtual_count}, slots: {slot_count})"
+        if slot_count > 0:
+            return f"共 {slot_count} 个结构化槽位 (slots: {slot_count})"
         return f"用户画像视图 ({virtual_count} 个文件)"
 
     def list_uri_children(
@@ -137,6 +192,7 @@ class UriProjector:
         base_uri: str,
         items: list[MemoryItem],
         profile: UserProfile | None = None,
+        slots: list[MemorySlot] | None = None,
     ) -> list[UriNode]:
         """Compute immediate directory and file UriNodes under base_uri."""
         norm_base = self.normalize_uri(base_uri)
@@ -147,8 +203,10 @@ class UriProjector:
         )
 
         dir_items: dict[str, list[MemoryItem]] = defaultdict(list)
+        dir_slots: dict[str, list[MemorySlot]] = defaultdict(list)
         dir_virtual_counts: dict[str, int] = defaultdict(int)
         file_nodes: dict[str, UriNode] = {}
+        slot_file_groups: dict[str, list[MemorySlot]] = defaultdict(list)
 
         for item in items:
             try:
@@ -175,6 +233,68 @@ class UriProjector:
                         memory_id=item.id,
                     ),
                 )
+
+        for slot in slots or ():
+            try:
+                norm_slot = self.normalize_uri(slot.uri_path)
+            except InvalidInputError:
+                continue
+            if not norm_slot.startswith(dir_prefix):
+                continue
+            rel = norm_slot[len(dir_prefix) :]
+            if not rel:
+                continue
+            if "/" in rel:
+                child_name = rel.split("/", 1)[0]
+                dir_slots[child_name].append(slot)
+            else:
+                slot_file_groups[rel].append(slot)
+
+        for rel, group in slot_file_groups.items():
+            ordered = sorted(group, key=lambda s: (s.subject_id, s.id))
+            if len(ordered) == 1:
+                slot = ordered[0]
+                slot_abstract = (
+                    f"{slot.slot_key} = {self._format_slot_value_preview(slot.value)}"
+                )
+                slot_node = UriNode(
+                    uri=f"{dir_prefix}{rel}",
+                    name=rel,
+                    kind="file",
+                    item_count=1,
+                    abstract_l0=slot_abstract,
+                    memory_id=slot.id,
+                )
+            else:
+                previews = [
+                    f"{s.subject_id}={self._format_slot_value_preview(s.value, 24)}"
+                    for s in ordered[:3]
+                ]
+                more = f", +{len(ordered) - 3} more" if len(ordered) > 3 else ""
+                slot_abstract = (
+                    f"{ordered[0].slot_key} ({len(ordered)} subjects: "
+                    f"{', '.join(previews)}{more})"
+                )
+                slot_node = UriNode(
+                    uri=f"{dir_prefix}{rel}",
+                    name=rel,
+                    kind="file",
+                    item_count=len(ordered),
+                    abstract_l0=slot_abstract,
+                    memory_id=None,
+                )
+            existing_node = file_nodes.get(rel)
+            if existing_node is not None:
+                file_nodes[rel] = UriNode(
+                    uri=existing_node.uri,
+                    name=rel,
+                    kind="file",
+                    item_count=existing_node.item_count + slot_node.item_count,
+                    abstract_l0=f"{existing_node.abstract_l0} | {slot_node.abstract_l0}",
+                    memory_id=None,
+                )
+            else:
+                file_nodes[rel] = slot_node
 
         if profile is not None and (profile.static_facts or profile.dynamic_context):
             subj = profile.subject_id.strip("/")
@@ -218,15 +338,23 @@ class UriProjector:
                             ),
                         )
 
-        all_dir_names = sorted(set(dir_items.keys()) | set(dir_virtual_counts.keys()))
+        all_dir_names = sorted(
+            set(dir_items.keys()) | set(dir_virtual_counts.keys()) | set(dir_slots.keys())
+        )
         nodes: list[UriNode] = [
             UriNode(
                 uri=f"{dir_prefix}{dname}/",
                 name=dname,
                 kind="dir",
-                item_count=len(dir_items.get(dname, ())) + dir_virtual_counts.get(dname, 0),
+                item_count=(
+                    len(dir_items.get(dname, ()))
+                    + dir_virtual_counts.get(dname, 0)
+                    + len(dir_slots.get(dname, ()))
+                ),
                 abstract_l0=self._format_dir_abstract(
-                    dir_items.get(dname, []), dir_virtual_counts.get(dname, 0)
+                    dir_items.get(dname, []),
+                    dir_virtual_counts.get(dname, 0),
+                    len(dir_slots.get(dname, ())),
                 ),
             )
             for dname in all_dir_names
@@ -241,26 +369,22 @@ class UriProjector:
         tier: UriTier = UriTier.L1,
         profile: UserProfile | None = None,
         provenance_map: dict[str, list[MemorySource]] | None = None,
+        slots: list[MemorySlot] | None = None,
     ) -> str:
         norm_uri = self.normalize_uri(uri)
 
-        if norm_uri == "mem://profile/static.md" or norm_uri.endswith("/profile/static.md"):
-            if profile is None or not profile.static_facts:
-                return f"# {norm_uri} (Static Profile)\n\n(空)"
-            bullets = "\n".join(f"- {fact}" for fact in profile.static_facts)
-            return f"# {norm_uri} (Static Profile)\n\n{bullets}"
-
-        if norm_uri == "mem://profile/dynamic.md" or norm_uri.endswith("/profile/dynamic.md"):
-            if profile is None or not profile.dynamic_context:
-                return f"# {norm_uri} (Dynamic Profile)\n\n(空)"
-            bullets = "\n".join(f"- {entry}" for entry in profile.dynamic_context)
-            return f"# {norm_uri} (Dynamic Profile)\n\n{bullets}"
-
-        if (
-            norm_uri in {"mem://profile/persona.md", "mem://persona.md"}
-            or norm_uri.endswith("/profile/persona.md")
-            or norm_uri.endswith("/persona.md")
-        ):
+        if self.is_profile_uri(norm_uri):
+            leaf = norm_uri.rsplit("/", 1)[-1]
+            if leaf == "static.md":
+                if profile is None or not profile.static_facts:
+                    return f"# {norm_uri} (Static Profile)\n\n(空)"
+                bullets = "\n".join(f"- {fact}" for fact in profile.static_facts)
+                return f"# {norm_uri} (Static Profile)\n\n{bullets}"
+            if leaf == "dynamic.md":
+                if profile is None or not profile.dynamic_context:
+                    return f"# {norm_uri} (Dynamic Profile)\n\n(空)"
+                bullets = "\n".join(f"- {entry}" for entry in profile.dynamic_context)
+                return f"# {norm_uri} (Dynamic Profile)\n\n{bullets}"
             if profile is None:
                 return f"# {norm_uri} (Persona Profile)\n\n(空)"
             return self.render_profile_md(profile)
@@ -283,14 +407,15 @@ class UriProjector:
             )
 
         scoped = self.filter_items_for_uri(target_uri, items)
+        scoped_slots = self.filter_slots_for_uri(target_uri, slots or [])
 
         if effective_tier == UriTier.L0:
-            return self._render_l0_abstract(target_uri, scoped)
+            return self._render_l0_abstract(target_uri, scoped, scoped_slots)
 
         if effective_tier == UriTier.L1:
-            return self._render_l1_overview(target_uri, scoped)
+            return self._render_l1_overview(target_uri, scoped, scoped_slots)
 
-        if not scoped:
+        if not scoped and not scoped_slots:
             return f"# {target_uri} (L2 Details)\n\n(空)"
 
         prov_lookup = provenance_map or {}
@@ -319,19 +444,69 @@ class UriProjector:
             lines.append("")
             lines.append(m.text)
             blocks.append("\n".join(lines))
+
+        for s in scoped_slots:
+            valid_to_str = s.valid_to.isoformat() if s.valid_to is not None else "present"
+            val_json = json.dumps(s.value, ensure_ascii=False, indent=2)
+            slot_lines = [
+                f"## {s.uri_path} (`{s.id}` | `{s.slot_key}`)",
+                (
+                    f"- 主体/版本: subject_id=`{s.subject_id}` | "
+                    f"version={s.version} | status=`{s.status.value}`"
+                ),
+                f"- 有效期: {s.valid_from.isoformat()} ~ {valid_to_str}",
+                (
+                    f"- 属性: value_type=`{s.value_type.value}` | "
+                    f"visibility=`{s.visibility.value}` | "
+                    f"updated_by=`{s.updated_by}`"
+                ),
+                (
+                    f"- 溯源 (source_id): `{s.source_id}`"
+                    if s.source_id
+                    else "- 溯源 (source_id): (none)"
+                ),
+                "",
+                "```json",
+                val_json,
+                "```",
+            ]
+            blocks.append("\n".join(slot_lines))
         return f"# {target_uri} (L2 Details)\n\n" + "\n\n".join(blocks)
 
     @staticmethod
-    def _render_l0_abstract(target_uri: str, items: list[MemoryItem]) -> str:
-        if not items:
+    def _render_l0_abstract(
+        target_uri: str,
+        items: list[MemoryItem],
+        slots: list[MemorySlot] | None = None,
+    ) -> str:
+        slot_list = slots or []
+        if not items and not slot_list:
             return f"# {target_uri} (L0 Abstract)\n\n共 0 条记忆。(空)"
+        if items and not slot_list:
+            counts = Counter(m.fact_type.value for m in items)
+            dist = ", ".join(f"{ft}: {cnt}" for ft, cnt in sorted(counts.items()))
+            return f"# {target_uri} (L0 Abstract)\n\n共 {len(items)} 条记忆（{dist}）。"
+        if not items and slot_list:
+            return (
+                f"# {target_uri} (L0 Abstract)\n\n"
+                f"共 {len(slot_list)} 个结构化槽位（slots: {len(slot_list)}）。"
+            )
         counts = Counter(m.fact_type.value for m in items)
         dist = ", ".join(f"{ft}: {cnt}" for ft, cnt in sorted(counts.items()))
-        return f"# {target_uri} (L0 Abstract)\n\n共 {len(items)} 条记忆（{dist}）。"
+        return (
+            f"# {target_uri} (L0 Abstract)\n\n"
+            f"共 {len(items)} 条记忆（{dist}），"
+            f"共 {len(slot_list)} 个结构化槽位（slots: {len(slot_list)}）。"
+        )
 
     @staticmethod
-    def _render_l1_overview(target_uri: str, items: list[MemoryItem]) -> str:
-        if not items:
+    def _render_l1_overview(
+        target_uri: str,
+        items: list[MemoryItem],
+        slots: list[MemorySlot] | None = None,
+    ) -> str:
+        slot_list = slots or []
+        if not items and not slot_list:
             return f"# {target_uri} (L1 Overview)\n\n(空)"
         grouped: dict[str, list[MemoryItem]] = defaultdict(list)
         for item in items:
@@ -344,6 +519,16 @@ class UriProjector:
                 preview = m.summary_l0.strip() or m.text.strip()[:80]
                 lines.append(f"- `{m.id[:8]}` (`{ft}`, {date_str}): {preview}")
             sections.append("\n".join(lines))
+        if slot_list:
+            slot_lines = ["## slots"]
+            for s in slot_list:
+                date_str = s.valid_from.strftime("%Y-%m-%d")
+                val_preview = UriProjector._format_slot_value_preview(s.value, 80)
+                slot_lines.append(
+                    f"- `{s.id[:8]}` (`{s.slot_key}`, subject={s.subject_id}, "
+                    f"v{s.version}, {date_str}): {val_preview}"
+                )
+            sections.append("\n".join(slot_lines))
         return f"# {target_uri} (L1 Overview)\n\n" + "\n\n".join(sections)
 
     @staticmethod
@@ -407,6 +592,48 @@ class UriProjector:
         lines.append("")
         return "\n".join(lines)
 
+    @staticmethod
+    def render_slot_markdown(slot: MemorySlot) -> str:
+        """Render canonical Markdown + YAML frontmatter for an active structured slot."""
+        valid_to_str = slot.valid_to.isoformat() if slot.valid_to is not None else "null"
+        source_id_str = slot.source_id if slot.source_id else "null"
+        value_json = json.dumps(slot.value, ensure_ascii=False, indent=2)
+        lines = [
+            "---",
+            f"subject_id: {slot.subject_id}",
+            f"space_id: {slot.space_id}",
+            f"slot_key: {slot.slot_key}",
+            f"value_type: {slot.value_type.value}",
+            f"visibility: {slot.visibility.value}",
+            f"version: {slot.version}",
+            f"valid_from: {slot.valid_from.isoformat()}",
+            f"valid_to: {valid_to_str}",
+            f"status: {slot.status.value}",
+            f"updated_by: {slot.updated_by}",
+            f"source_id: {source_id_str}",
+            f"uri_path: {slot.uri_path}",
+            "source_of_truth: memohub_db",
+            "---",
+            "",
+            f"# Slot: {slot.slot_key}",
+            "",
+            f"- space_id: {slot.space_id}",
+            f"- subject_id: {slot.subject_id}",
+            f"- value_type: {slot.value_type.value}",
+            f"- visibility: {slot.visibility.value}",
+            f"- version: {slot.version}",
+            f"- valid_from: {slot.valid_from.isoformat()}",
+            f"- valid_to: {valid_to_str}",
+            f"- updated_by: {slot.updated_by}",
+            f"- source_id: {slot.source_id or '(none)'}",
+            "",
+            "```json",
+            value_json,
+            "```",
+            "",
+        ]
+        return "\n".join(lines)
+
     def _safe_personal_dir(self, subject_id: str) -> Path:
         """Validate subject_id against path traversal and return safe personal projection dir."""
         if not isinstance(subject_id, str) or not subject_id or not subject_id.strip():
@@ -468,12 +695,54 @@ class UriProjector:
         written = self._write_personal_profile_files(personal_dir, profile)
         return written[0]
 
+    def sync_personal_slots(
+        self,
+        subject_id: str,
+        space_id: str,
+        slots: list[MemorySlot],
+    ) -> list[Path]:
+        """Atomically project Personal active structured slots to slots/{slot_key}.md."""
+        if not self.enable_local_md:
+            return []
+        personal_dir = self._safe_personal_dir(subject_id)
+        slots_dir = (personal_dir / "slots").resolve()
+        if slots_dir.parent != personal_dir:
+            raise InvalidInputError(f"Resolved slots dir escapes personal dir: {subject_id!r}")
+
+        active_slots = [
+            s
+            for s in slots
+            if s.status == MemoryStatus.ACTIVE
+            and s.valid_to is None
+            and s.subject_id == subject_id
+            and s.space_id == space_id
+        ]
+        written: list[Path] = []
+        active_files: set[str] = set()
+        for slot in active_slots:
+            safe_key = validate_slot_key(slot.slot_key)
+            slot_path = (slots_dir / f"{safe_key}.md").resolve()
+            if slot_path.parent != slots_dir:
+                raise InvalidInputError(
+                    f"Slot path escapes personal slots dir: {slot.slot_key!r}"
+                )
+            self._atomic_write_text(slot_path, self.render_slot_markdown(slot))
+            active_files.add(slot_path.name)
+            written.append(slot_path)
+
+        if slots_dir.is_dir():
+            for existing in slots_dir.glob("*.md"):
+                if existing.name not in active_files:
+                    existing.unlink(missing_ok=True)
+        return sorted(written)
+
     def sync_personal_workspace(
         self,
         profile: UserProfile | None,
         items: list[MemoryItem],
         subject_id: str,
         space_id: str,
+        slots: list[MemorySlot] | None = None,
     ) -> list[Path]:
         """Atomically project Personal profile + active L0/L1/category memories to local .md."""
         if not self.enable_local_md:
@@ -528,6 +797,9 @@ class UriProjector:
             for existing in memories_dir.glob("*.md"):
                 if existing.name not in preserved:
                     existing.unlink(missing_ok=True)
+
+        if slots is not None:
+            written.extend(self.sync_personal_slots(subject_id, space_id, slots))
 
         return sorted(written)
 

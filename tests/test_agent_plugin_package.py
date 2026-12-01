@@ -164,6 +164,8 @@ async def test_skill_md_matches_registered_mcp_tools_without_drift() -> None:
         "memory_retain",
         "memory_browse",
         "memory_forget",
+        "memory_slot_get",
+        "memory_slot_set",
     }
 
     tool_sections = _extract_tool_sections(content)

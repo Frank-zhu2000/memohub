@@ -27,5 +27,5 @@
 
 ## 6. 全量门禁验证、PR 审校与归档交接
 
-- [ ] 6.1 运行完整本地门禁验证：`$env:PYTHONUTF8=1; uv run ruff check src tests plugins/claude-code/scripts`、`$env:PYTHONUTF8=1; uv run pytest -v -W error`、`$env:PYTHONUTF8=1; uv run memohub eval --json` 与 `openspec validate "v02-m2-review-queue" --strict`，确认零告警、零越权、零擦除残留。
+- [x] 6.1 运行完整本地门禁验证：`$env:PYTHONUTF8=1; uv run ruff check src tests plugins/claude-code/scripts`、`$env:PYTHONUTF8=1; uv run pytest -v -W error`、`$env:PYTHONUTF8=1; uv run memohub eval --json` 与 `openspec validate "v02-m2-review-queue" --strict`，确认零告警、零越权、零擦除残留。
 - [ ] 6.2 在独立分支 `feat/v02-m2-review-queue` 提交并推送，发起 PR 并确认 GitHub Actions 3-job CI（含真实 `pgvector/pgvector:pg16` 非超管 `FORCE RLS` 契约与 Team Docker 构建）全部通过后暂停，待用户审校确认后 Squash Merge，并运行 `/openspec-archive-change` 归档 M2 同步主规范。

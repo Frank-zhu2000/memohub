@@ -14,11 +14,15 @@ from memohub.models import (
     ExtractStatus,
     FactType,
     MemoryItem,
+    MemoryLayer,
     MemorySlot,
     MemorySource,
     MemoryStatus,
     RecallFilters,
     RequestContext,
+    ReviewItem,
+    ReviewKind,
+    ReviewStatus,
     SlotSchemaSpec,
     SlotValueType,
     SpaceKind,
@@ -2094,6 +2098,433 @@ async def assert_slots_and_event_idempotency_contract(
     assert await repo.get_slot(alice, "team:slots_acl", "alice", "priv.secret") is not None
 
 
+async def assert_review_queue_and_config_contract(repo: StorageRepository, dim: int) -> None:
+    """Dual-DB contract for space config updates, review_queue ACL/CAS/retract, and erasure."""
+    t0 = datetime(2026, 7, 1, 9, 0, tzinfo=UTC)
+    owner = RequestContext(
+        tenant_id="tenant_rev", user_id="owner_u", agent_id="claude", roles=["owner"]
+    )
+    admin = RequestContext(
+        tenant_id="tenant_rev", user_id="admin_u", agent_id="codex", roles=["admin"]
+    )
+    acl_admin = RequestContext(
+        tenant_id="tenant_rev", user_id="lead_u", agent_id="cursor", roles=["member"]
+    )
+    bob = RequestContext(
+        tenant_id="tenant_rev", user_id="bob", agent_id="claude", roles=["member"]
+    )
+    charlie = RequestContext(
+        tenant_id="tenant_rev", user_id="charlie", agent_id="claude", roles=["member"]
+    )
+    other_tenant_admin = RequestContext(
+        tenant_id="tenant_other_rev", user_id="admin_u", agent_id="codex", roles=["admin"]
+    )
+
+    space = await repo.ensure_space(
+        owner,
+        SpaceRecord(
+            id="team:rev",
+            tenant_id="tenant_rev",
+            kind=SpaceKind.TEAM,
+            owner_id="owner_u",
+            default_visibility=Visibility.TEAM,
+        ),
+    )
+    assert space.config == {}
+
+    await repo.grant_acl(
+        owner,
+        AclEntry(
+            id="acl_rev_lead_admin",
+            tenant_id="tenant_rev",
+            space_id="team:rev",
+            resource_uri_prefix="mem://",
+            principal_id="lead_u",
+            role="lead",
+            permission=AclPermission.ADMIN,
+        ),
+    )
+    await repo.grant_acl(
+        owner,
+        AclEntry(
+            id="acl_rev_bob_write",
+            tenant_id="tenant_rev",
+            space_id="team:rev",
+            resource_uri_prefix="mem://",
+            principal_id="bob",
+            role="member",
+            permission=AclPermission.WRITE,
+        ),
+    )
+
+    # 1. update_space_config & is_space_approver
+    assert await repo.is_space_approver(owner, "team:rev") is True
+    assert await repo.is_space_approver(admin, "team:rev") is True
+    assert await repo.is_space_approver(acl_admin, "team:rev") is True
+    assert await repo.is_space_approver(bob, "team:rev") is False
+    assert await repo.is_space_approver(charlie, "team:rev") is False
+
+    with pytest.raises(PermissionError):
+        await repo.update_space_config(bob, "team:rev", {"review_policy": "none"})
+    updated_space = await repo.update_space_config(
+        acl_admin,
+        "team:rev",
+        {"review_policy": "team_and_restricted", "review_require_self_approval": False},
+    )
+    assert updated_space.config["review_policy"] == "team_and_restricted"
+    fetched_space = await repo.get_space(owner, "team:rev")
+    assert fetched_space is not None
+    assert fetched_space.config["review_policy"] == "team_and_restricted"
+
+    # 2. Visibility & privacy isolation: shared vs PRIVATE slot proposal
+    shared_rev = await repo.create_review(
+        bob,
+        ReviewItem(
+            id="revq_shared_mem",
+            tenant_id="tenant_rev",
+            space_id="team:rev",
+            subject_id="bob",
+            kind=ReviewKind.MEMORY_ITEM,
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/rev/conventions/deploy.md",
+            target_key="hash_deploy_1",
+            payload={"text": "发布窗口统一在周二周四下午", "fact_type": "procedure"},
+            submitted_by="bob",
+            created_at=t0,
+        ),
+    )
+    priv_rev = await repo.create_review(
+        bob,
+        ReviewItem(
+            id="revq_priv_slot",
+            tenant_id="tenant_rev",
+            space_id="team:rev",
+            subject_id="bob",
+            kind=ReviewKind.SLOT_UPDATE,
+            visibility=Visibility.PRIVATE,
+            uri_path="mem://team/rev/slots/personal.pin.md",
+            target_key="personal.pin",
+            expected_version=0,
+            payload={"proposed_value": "9999", "value_type": "string"},
+            submitted_by="bob",
+            created_at=t0,
+        ),
+    )
+
+    # Admin & owner see shared_rev, NEVER bob's PRIVATE slot proposal
+    admin_list = await repo.list_reviews(admin, "team:rev")
+    assert [r.id for r in admin_list] == ["revq_shared_mem"]
+    assert await repo.get_review(admin, "team:rev", priv_rev.id) is None
+    assert await repo.get_review(owner, "team:rev", priv_rev.id) is None
+    with pytest.raises(PermissionError):
+        await repo.decide_review(admin, "team:rev", priv_rev.id, action="reject", reason="peek")
+
+    # Unrelated member charlie sees ZERO items; cross-tenant admin sees ZERO items
+    assert await repo.list_reviews(charlie, "team:rev") == []
+    assert await repo.get_review(charlie, "team:rev", shared_rev.id) is None
+    assert await repo.list_reviews(other_tenant_admin, "team:rev") == []
+    assert await repo.get_review(other_tenant_admin, "team:rev", shared_rev.id) is None
+    assert (
+        await repo.decide_review(other_tenant_admin, "team:rev", shared_rev.id, action="reject")
+        is None
+    )
+
+    # Bob sees both his own submitted items
+    bob_list = await repo.list_reviews(bob, "team:rev")
+    assert {r.id for r in bob_list} == {"revq_shared_mem", "revq_priv_slot"}
+
+    # 3. Submitter cannot approve/reject own shared item; only submitter can cancel pending
+    with pytest.raises(PermissionError):
+        await repo.decide_review(bob, "team:rev", shared_rev.id, action="reject")
+    with pytest.raises(PermissionError):
+        await repo.decide_review(admin, "team:rev", shared_rev.id, action="cancel")
+
+    cancel_rev = await repo.create_review(
+        bob,
+        ReviewItem(
+            id="revq_to_cancel",
+            tenant_id="tenant_rev",
+            space_id="team:rev",
+            subject_id="bob",
+            kind=ReviewKind.MEMORY_ITEM,
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/rev/conventions/temp.md",
+            target_key="hash_temp",
+            payload={"text": "临时草稿"},
+            submitted_by="bob",
+            created_at=t0,
+        ),
+    )
+    cancelled = await repo.decide_review(
+        bob, "team:rev", cancel_rev.id, action="cancel", reason="retracted_draft"
+    )
+    assert cancelled is not None and cancelled.status == ReviewStatus.CANCELLED
+    with pytest.raises(ConflictError):
+        await repo.decide_review(bob, "team:rev", cancel_rev.id, action="cancel")
+
+    # 4. Approve memory_item -> atomically materialized & searchable; retract -> invalidated
+    mat_item = MemoryItem(
+        id="mem_from_rev_1",
+        tenant_id="tenant_rev",
+        space_id="team:rev",
+        user_id="bob",
+        agent_id="claude",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/rev/conventions/deploy.md",
+        layer=MemoryLayer.L1_FACT,
+        fact_type=FactType.PROCEDURE,
+        text="发布窗口统一在周二周四下午",
+        summary_l0="发布窗口周二周四",
+        content_hash="hash_deploy_1",
+        valid_from=t0,
+    )
+    mat_vec = deterministic_embed(mat_item.text, dim)
+    approved_mem = await repo.decide_review(
+        acl_admin,
+        "team:rev",
+        shared_rev.id,
+        action="approve",
+        reason="lgtm",
+        materialized_item=mat_item,
+        materialized_embedding=mat_vec,
+    )
+    assert approved_mem is not None
+    assert approved_mem.status == ReviewStatus.APPROVED
+    assert approved_mem.snapshot["applied_target_id"] == "mem_from_rev_1"
+
+    hits = await repo.hybrid_search(owner, "team:rev", "发布窗口", mat_vec, top_k=5)
+    assert any(h.id == "mem_from_rev_1" for h in hits)
+    with pytest.raises(ConflictError):
+        await repo.decide_review(
+            acl_admin,
+            "team:rev",
+            shared_rev.id,
+            action="approve",
+            materialized_item=mat_item,
+            materialized_embedding=mat_vec,
+        )
+
+    retracted_mem = await repo.decide_review(
+        owner, "team:rev", shared_rev.id, action="retract", reason="policy_changed"
+    )
+    assert retracted_mem is not None and retracted_mem.status == ReviewStatus.RETRACTED
+    assert retracted_mem.retracted_at is not None
+    hits_after = await repo.hybrid_search(owner, "team:rev", "发布窗口", mat_vec, top_k=5)
+    assert not any(h.id == "mem_from_rev_1" for h in hits_after)
+    revs = await repo.get_revisions(owner, "mem_from_rev_1")
+    assert any(r.action == "review_approved" for r in revs)
+    assert any(r.action == "review_retracted" for r in revs)
+
+    # 5. Slot approval (CAS 409 on stale) + retract restore vs drift 409 + first-create retract
+    await repo.upsert_slot(
+        owner,
+        MemorySlot(
+            id="slot_tier_v1",
+            tenant_id="tenant_rev",
+            space_id="team:rev",
+            subject_id="org_acme",
+            slot_key="account.tier",
+            value="free",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/rev/slots/account.tier.md",
+            valid_from=t0,
+            updated_by="owner_u",
+        ),
+        expected_version=0,
+    )
+    slot_rev_1 = await repo.create_review(
+        bob,
+        ReviewItem(
+            id="revq_slot_upgrade",
+            tenant_id="tenant_rev",
+            space_id="team:rev",
+            subject_id="org_acme",
+            kind=ReviewKind.SLOT_UPDATE,
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/rev/slots/account.tier.md",
+            target_key="account.tier",
+            expected_version=1,
+            payload={"proposed_value": "pro", "value_type": "string"},
+            submitted_by="bob",
+            created_at=t0,
+        ),
+    )
+    slot_rev_stale = await repo.create_review(
+        bob,
+        ReviewItem(
+            id="revq_slot_stale",
+            tenant_id="tenant_rev",
+            space_id="team:rev",
+            subject_id="org_acme",
+            kind=ReviewKind.SLOT_UPDATE,
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/rev/slots/account.tier.md",
+            target_key="account.tier",
+            expected_version=1,
+            payload={"proposed_value": "starter", "value_type": "string"},
+            submitted_by="bob",
+            created_at=t0,
+        ),
+    )
+
+    approved_slot_rev = await repo.decide_review(
+        owner,
+        "team:rev",
+        slot_rev_1.id,
+        action="approve",
+        reason="verified_billing",
+        materialized_slot=MemorySlot(
+            id="slot_tier_v2",
+            tenant_id="tenant_rev",
+            space_id="team:rev",
+            subject_id="org_acme",
+            slot_key="account.tier",
+            value="pro",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/rev/slots/account.tier.md",
+            valid_from=t0,
+            updated_by="owner_u",
+        ),
+    )
+    assert approved_slot_rev is not None
+    assert approved_slot_rev.status == ReviewStatus.APPROVED
+    assert approved_slot_rev.snapshot["previous_exists"] is True
+    assert approved_slot_rev.snapshot["previous_value"] == "free"
+    assert approved_slot_rev.snapshot["applied_version"] == 2
+    slot_v2 = await repo.get_slot(owner, "team:rev", "org_acme", "account.tier")
+    assert slot_v2 is not None and slot_v2.version == 2 and slot_v2.value == "pro"
+
+    # Stale proposal (expected_version=1 vs actual=2) MUST fail 409 & remain pending
+    with pytest.raises(ConflictError) as stale_exc:
+        await repo.decide_review(
+            owner,
+            "team:rev",
+            slot_rev_stale.id,
+            action="approve",
+            materialized_slot=MemorySlot(
+                id="slot_tier_stale",
+                tenant_id="tenant_rev",
+                space_id="team:rev",
+                subject_id="org_acme",
+                slot_key="account.tier",
+                value="starter",
+                value_type=SlotValueType.STRING,
+                visibility=Visibility.TEAM,
+                uri_path="mem://team/rev/slots/account.tier.md",
+                valid_from=t0,
+                updated_by="owner_u",
+            ),
+        )
+    assert stale_exc.value.expected_version == 1
+    assert stale_exc.value.actual_version == 2
+    still_pending = await repo.get_review(owner, "team:rev", slot_rev_stale.id)
+    assert still_pending is not None and still_pending.status == ReviewStatus.PENDING
+
+    # Retract approved slot_rev_1 (at applied_version=2) -> restores "free" as v3!
+    retracted_slot_rev = await repo.decide_review(
+        owner, "team:rev", slot_rev_1.id, action="retract", reason="billing_reverted"
+    )
+    assert retracted_slot_rev is not None and retracted_slot_rev.status == ReviewStatus.RETRACTED
+    slot_v3 = await repo.get_slot(owner, "team:rev", "org_acme", "account.tier")
+    assert slot_v3 is not None and slot_v3.version == 3 and slot_v3.value == "free"
+
+    # Approve another update v3->v4, advance via upsert_slot to v5, then retract MUST fail 409
+    slot_rev_drift = await repo.create_review(
+        bob,
+        ReviewItem(
+            id="revq_slot_drift",
+            tenant_id="tenant_rev",
+            space_id="team:rev",
+            subject_id="org_acme",
+            kind=ReviewKind.SLOT_UPDATE,
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/rev/slots/account.tier.md",
+            target_key="account.tier",
+            expected_version=3,
+            payload={"proposed_value": "pro", "value_type": "string"},
+            submitted_by="bob",
+            created_at=t0,
+        ),
+    )
+    await repo.decide_review(
+        owner,
+        "team:rev",
+        slot_rev_drift.id,
+        action="approve",
+        materialized_slot=MemorySlot(
+            id="slot_tier_v4",
+            tenant_id="tenant_rev",
+            space_id="team:rev",
+            subject_id="org_acme",
+            slot_key="account.tier",
+            value="pro",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/rev/slots/account.tier.md",
+            valid_from=t0,
+            updated_by="owner_u",
+        ),
+    )
+    await repo.upsert_slot(
+        owner,
+        MemorySlot(
+            id="slot_tier_v5",
+            tenant_id="tenant_rev",
+            space_id="team:rev",
+            subject_id="org_acme",
+            slot_key="account.tier",
+            value="enterprise",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/rev/slots/account.tier.md",
+            valid_from=t0,
+            updated_by="owner_u",
+        ),
+        expected_version=4,
+    )
+    with pytest.raises(ConflictError) as drift_exc:
+        await repo.decide_review(owner, "team:rev", slot_rev_drift.id, action="retract")
+    assert drift_exc.value.expected_version == 4
+    assert drift_exc.value.actual_version == 5
+    slot_v5 = await repo.get_slot(owner, "team:rev", "org_acme", "account.tier")
+    assert slot_v5 is not None and slot_v5.version == 5 and slot_v5.value == "enterprise"
+
+    # Private slot proposal: owner bob CAN approve first-creation (v0->v1) & retract -> invalidated
+    priv_approved = await repo.decide_review(
+        bob,
+        "team:rev",
+        priv_rev.id,
+        action="approve",
+        materialized_slot=MemorySlot(
+            id="slot_priv_pin_v1",
+            tenant_id="tenant_rev",
+            space_id="team:rev",
+            subject_id="bob",
+            slot_key="personal.pin",
+            value="9999",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.PRIVATE,
+            uri_path="mem://team/rev/slots/personal.pin.md",
+            valid_from=t0,
+            updated_by="bob",
+        ),
+    )
+    assert priv_approved is not None and priv_approved.snapshot["previous_exists"] is False
+    assert await repo.get_slot(bob, "team:rev", "bob", "personal.pin") is not None
+    await repo.decide_review(bob, "team:rev", priv_rev.id, action="retract")
+    assert await repo.get_slot(bob, "team:rev", "bob", "personal.pin") is None
+
+    # 6. cascade_erase_subject leaves 0 residue in review_queue without touching other subjects
+    erased_bob = await repo.cascade_erase_subject(admin, "team:rev", "bob")
+    assert erased_bob["reviews"] == 3
+    assert await repo.list_reviews(bob, "team:rev", subject_id="bob") == []
+    # org_acme's reviews remain intact
+    org_revs = await repo.list_reviews(owner, "team:rev", subject_id="org_acme")
+    assert len(org_revs) == 3
+
+
 async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_bitemporal_and_hybrid_search(repo, dim)
     await assert_zero_acl_and_cross_tenant_leakage(repo, dim)
@@ -2103,3 +2534,4 @@ async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_recall_filters_sql_pushdown(repo, dim)
     await assert_get_memory_acl_contract(repo, dim)
     await assert_slots_and_event_idempotency_contract(repo, dim)
+    await assert_review_queue_and_config_contract(repo, dim)

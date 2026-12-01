@@ -7,8 +7,8 @@
 
 ## 2. 双模 StorageRepository 审批队列与 9 表零残留擦除（TDD）
 
-- [ ] 2.1 在 `tests/storage_contract.py`、`tests/test_v02_review_queue.py` 与 `tests/test_postgres_repo.py` 编写双库失败测试（RED）：覆盖 `update_space_config`、SQL 隔离列举与详情查询（含 `private` 槽位提案对 `admin`/`owner` 绝对不可见）、`approve`/`reject`/`cancel`/`retract` 原子状态机与 CAS `409` 防漂移、PostgreSQL `FOR UPDATE` + 无 NUL Advisory Lock 序列化、以及 `cascade_erase_subject` 清理含 `review_queue` 在内全部 9 张表零残留。
-- [ ] 2.2 在 `src/memohub/storage/sqlite_repo.py` 与 `src/memohub/storage/postgres_repo.py` 对称实现空间配置更新、审批队列 CRUD/原子审批物化/原子撤回恢复或失效与 `cascade_erase_subject` 扩展，运行 `$env:PYTHONUTF8=1; uv run pytest tests/test_sqlite_repo.py tests/test_postgres_repo.py tests/test_v02_review_queue.py -v -W error` 确认全绿（GREEN）。
+- [x] 2.1 在 `tests/storage_contract.py`、`tests/test_v02_review_queue.py` 与 `tests/test_postgres_repo.py` 编写双库失败测试（RED）：覆盖 `update_space_config`、SQL 隔离列举与详情查询（含 `private` 槽位提案对 `admin`/`owner` 绝对不可见）、`approve`/`reject`/`cancel`/`retract` 原子状态机与 CAS `409` 防漂移、PostgreSQL `FOR UPDATE` + 无 NUL Advisory Lock 序列化、以及 `cascade_erase_subject` 清理含 `review_queue` 在内全部 9 张表零残留。
+- [x] 2.2 在 `src/memohub/storage/sqlite_repo.py` 与 `src/memohub/storage/postgres_repo.py` 对称实现空间配置更新、审批队列 CRUD/原子审批物化/原子撤回恢复或失效与 `cascade_erase_subject` 扩展，运行 `$env:PYTHONUTF8=1; uv run pytest tests/test_sqlite_repo.py tests/test_postgres_repo.py tests/test_v02_review_queue.py -v -W error` 确认全绿（GREEN）。
 
 ## 3. BufferWorker 批抽分流与 S1..SK 槽位冲突提案（TDD）
 

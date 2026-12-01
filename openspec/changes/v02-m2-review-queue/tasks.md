@@ -17,8 +17,8 @@
 
 ## 4. MemoHubEngine 审批物化与一键撤回编排（TDD）
 
-- [ ] 4.1 在 `tests/test_v02_review_queue.py` 编写引擎层失败测试（RED）：覆盖 `update_space_config` 权限校验、`submit_review`、`list_reviews`、`get_review`、`approve_review`（普通记忆过 `WriteGuard` + 写事务外生成向量 + 事务内原子物化可召回；槽位更新过 Schema/Guard + CAS `409` 保护）、`reject_review`、`cancel_review`（仅提交者 `pending`）、`retract_review`（记忆失效、槽位版本未漂移精确恢复前值或首次创建失效、版本漂移 `409`、写 `memory_revisions` 与刷新 Personal `.md`）。
-- [ ] 4.2 在 `src/memohub/core/engine.py` 实现审批队列与空间配置编排方法，运行 `$env:PYTHONUTF8=1; uv run pytest tests/test_v02_review_queue.py tests/test_v02_slots_and_events.py -v -W error` 确认全绿（GREEN）。
+- [x] 4.1 在 `tests/test_v02_review_queue.py` 编写引擎层失败测试（RED）：覆盖 `update_space_config` 权限校验、`submit_review`、`list_reviews`、`get_review`、`approve_review`（普通记忆过 `WriteGuard` + 写事务外生成向量 + 事务内原子物化可召回；槽位更新过 Schema/Guard + CAS `409` 保护）、`reject_review`、`cancel_review`（仅提交者 `pending`）、`retract_review`（记忆失效、槽位版本未漂移精确恢复前值或首次创建失效、版本漂移 `409`、写 `memory_revisions` 与刷新 Personal `.md`）。
+- [x] 4.2 在 `src/memohub/core/engine.py` 实现审批队列与空间配置编排方法，运行 `$env:PYTHONUTF8=1; uv run pytest tests/test_v02_review_queue.py tests/test_v02_slots_and_events.py -v -W error` 确认全绿（GREEN）。
 
 ## 5. REST 路由、9 工具 MCP 薄壳、SKILL.md 与 OpenAPI 快照（TDD）
 

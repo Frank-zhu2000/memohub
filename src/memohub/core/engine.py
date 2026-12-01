@@ -14,7 +14,11 @@ from typing import Any
 import httpx
 
 from memohub.config import Settings
-from memohub.core.buffer_worker import ExtractionBufferWorker, merge_profile_entries
+from memohub.core.buffer_worker import (
+    ExtractionBufferWorker,
+    _fact_md5,
+    merge_profile_entries,
+)
 from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
 from memohub.core.recall_assembler import assemble_recall_with_slots
@@ -35,21 +39,29 @@ from memohub.models import (
     BusinessEventRequest,
     BusinessEventResponse,
     ExtractStatus,
+    FactType,
     MdSyncResponse,
     MemoryItem,
+    MemoryLayer,
     MemoryRevision,
     MemorySlot,
     MemorySource,
+    MemoryStatus,
     ProfileUpdateRequest,
     RecallRequest,
     RecallResponse,
     RequestContext,
     RetainRequest,
     RetainResponse,
+    ReviewItem,
+    ReviewKind,
+    ReviewStatus,
+    ReviewSubmitRequest,
     SlotInvalidateRequest,
     SlotSchemaSpec,
     SlotUpsertRequest,
     SlotValueType,
+    SpaceConfigUpdateRequest,
     SpaceKind,
     SpaceRecord,
     UriNode,
@@ -1228,6 +1240,7 @@ class MemoHubEngine:
                     + counts["sources"]
                     + counts["profiles"]
                     + counts.get("slots", 0)
+                    + counts.get("reviews", 0)
                 )
                 > 0
             ):
@@ -1246,3 +1259,408 @@ class MemoHubEngine:
             subject_id,
             _erase_all,
         )
+
+    async def _refresh_personal_projection_if_needed(
+        self, ctx: RequestContext, space_id: str, subject: str
+    ) -> None:
+        if not (
+            self.cfg.mode == "personal"
+            and self.projector.enable_local_md
+            and _is_canonical_personal_space(space_id, subject)
+            and subject == ctx.user_id
+        ):
+            return
+        space = await self.repo.get_space(ctx, space_id)
+        is_personal = (
+            space.kind == SpaceKind.PERSONAL
+            if space is not None
+            else (space_id == "personal" or space_id.startswith("personal:"))
+        )
+        if not is_personal:
+            return
+        active_items = await self.repo.list_active_memories_for_subject(
+            ctx, space_id, subject, limit=500
+        )
+        current_profile = await self.repo.get_profile(ctx, space_id, subject)
+        active_slots = await self.repo.list_slots(ctx, space_id, subject_id=subject)
+        self.projector.sync_personal_workspace(
+            current_profile, active_items, subject, space_id
+        )
+        self.projector.sync_personal_slots(subject, space_id, active_slots)
+
+    async def update_space_config(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        req: SpaceConfigUpdateRequest,
+    ) -> SpaceRecord:
+        """Update space-level review policy config (enforcing owner/admin/ADMIN-ACL)."""
+        patch: dict[str, Any] = {}
+        if req.review_policy is not None:
+            patch["review_policy"] = req.review_policy.value
+        if req.review_require_self_approval is not None:
+            patch["review_require_self_approval"] = bool(req.review_require_self_approval)
+        if not patch:
+            raise InvalidInputError("At least one space config field must be provided")
+        return await self.repo.update_space_config(ctx, space_id, patch)
+
+    async def submit_review(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        req: ReviewSubmitRequest,
+    ) -> ReviewItem:
+        """Validate, guard, and enqueue a pending memory or slot review proposal."""
+        if not await self.repo.can_write_space(ctx, space_id):
+            raise PermissionError(f"Write access denied for space {space_id!r}")
+
+        subject = self._resolve_target_subject(req.subject_id, ctx.user_id)
+        existing_space = await self.repo.get_space(ctx, space_id)
+        space_kind, default_vis = _infer_space_defaults(space_id)
+        effective_kind = existing_space.kind if existing_space is not None else space_kind
+        effective_vis = (
+            req.visibility
+            if req.visibility is not None
+            else (
+                existing_space.default_visibility
+                if existing_space is not None
+                else default_vis
+            )
+        )
+        if effective_kind == SpaceKind.PERSONAL and subject != ctx.user_id:
+            raise PermissionError("Personal space review requires subject_id == caller user_id")
+        if effective_vis == Visibility.PRIVATE and subject != ctx.user_id:
+            raise PermissionError("PRIVATE visibility requires subject_id == caller user_id")
+
+        now = utc_now()
+        review_id = f"revq_{uuid.uuid4().hex[:12]}"
+
+        if req.kind == ReviewKind.MEMORY_ITEM:
+            raw_text = req.payload.get("text")
+            if not isinstance(raw_text, str) or not raw_text.strip():
+                raise InvalidInputError("payload.text must be a non-empty string")
+            guarded_text = self._guard_slot_value(raw_text.strip())
+            if not isinstance(guarded_text, str) or not guarded_text.strip():
+                raise InvalidInputError("payload.text must be non-empty after guard")
+            raw_ft = str(req.payload.get("fact_type") or FactType.WORLD.value).strip().lower()
+            try:
+                fact_type = FactType(raw_ft)
+            except ValueError as exc:
+                raise InvalidInputError(f"Invalid fact_type: {raw_ft!r}") from exc
+            uri_subpath = str(req.payload.get("uri_subpath") or "experiences").strip().strip("/")
+            if not uri_subpath:
+                uri_subpath = "experiences"
+            if req.uri_path and req.uri_path.strip():
+                uri_path = req.uri_path.strip()
+                if not uri_path.startswith("mem://"):
+                    uri_path = f"mem://{uri_path.lstrip('/')}"
+                self.projector.validate_uri(uri_path)
+            else:
+                provisional_id = f"mem_{uuid.uuid4().hex[:12]}"
+                if effective_kind == SpaceKind.PERSONAL:
+                    uri_path = f"mem://personal/{subject}/memories/{uri_subpath}/{provisional_id}.md"
+                else:
+                    slug = (space_id.split(":", 1)[1] if ":" in space_id else space_id).strip("/")
+                    uri_path = f"mem://team/{slug or 'default'}/{uri_subpath}/{provisional_id}.md"
+            content_hash = _fact_md5(guarded_text)
+            summary_l0 = str(req.payload.get("summary_l0") or "").strip() or guarded_text[:80]
+            raw_conf = req.payload.get("confidence", 0.85)
+            if isinstance(raw_conf, bool):
+                raise InvalidInputError("payload.confidence must be a number")
+            try:
+                confidence = max(0.0, min(1.0, float(raw_conf)))
+            except (TypeError, ValueError) as exc:
+                raise InvalidInputError("payload.confidence must be a number") from exc
+            source_ids = [
+                str(s)
+                for s in (req.payload.get("source_ids") or [])
+                if isinstance(s, str) and s.strip()
+            ]
+            normalized_payload: dict[str, Any] = {
+                "text": guarded_text,
+                "summary_l0": summary_l0,
+                "fact_type": fact_type.value,
+                "uri_subpath": uri_subpath,
+                "uri_path": uri_path,
+                "content_hash": content_hash,
+                "valid_from": str(req.payload.get("valid_from") or now.isoformat()),
+                "mentioned_at": str(req.payload.get("mentioned_at") or now.isoformat()),
+                "confidence": confidence,
+                "source_ids": source_ids,
+                "reason": req.reason,
+            }
+            target_key = content_hash
+            expected_version = None
+        else:
+            raw_key = req.target_key or str(req.payload.get("slot_key") or "")
+            validated_key = validate_slot_key(raw_key)
+            if "proposed_value" not in req.payload:
+                raise InvalidInputError("payload.proposed_value is required for slot_update")
+            raw_val = req.payload["proposed_value"]
+            infer_slot_value_type(raw_val)
+            guarded_val = self._guard_slot_value(raw_val)
+            existing_slot = await self.repo.get_slot(ctx, space_id, subject, validated_key)
+            if req.visibility is None and existing_slot is not None:
+                effective_vis = existing_slot.visibility
+            if effective_vis == Visibility.PRIVATE and subject != ctx.user_id:
+                raise PermissionError("PRIVATE visibility requires subject_id == caller user_id")
+
+            raw_spec = req.payload.get("schema_spec")
+            req_schema = SlotSchemaSpec.model_validate(raw_spec) if raw_spec is not None else None
+            effective_schema = (
+                req_schema
+                if req_schema is not None
+                else (existing_slot.schema_spec if existing_slot is not None else None)
+            )
+            raw_vt = req.payload.get("value_type")
+            req_vt = SlotValueType(raw_vt) if raw_vt is not None else None
+            effective_type = self._resolve_slot_value_type(guarded_val, req_vt, effective_schema)
+            validate_slot_value(guarded_val, effective_type, effective_schema)
+
+            if req.uri_path and req.uri_path.strip():
+                uri_path = req.uri_path.strip()
+                if not uri_path.startswith("mem://"):
+                    uri_path = f"mem://{uri_path.lstrip('/')}"
+                self.projector.validate_uri(uri_path)
+            else:
+                uri_path = (
+                    existing_slot.uri_path
+                    if existing_slot is not None
+                    else self.projector.slot_uri(space_id, subject, validated_key)
+                )
+            normalized_payload = {
+                "slot_key": validated_key,
+                "proposed_value": guarded_val,
+                "value_type": effective_type.value,
+                "schema_spec": (
+                    effective_schema.model_dump(mode="json")
+                    if effective_schema is not None
+                    else None
+                ),
+                "source_ids": [
+                    str(s)
+                    for s in (req.payload.get("source_ids") or [])
+                    if isinstance(s, str) and s.strip()
+                ],
+                "reason": req.reason,
+            }
+            target_key = validated_key
+            expected_version = req.expected_version
+
+        review = ReviewItem(
+            id=review_id,
+            tenant_id=ctx.tenant_id,
+            space_id=space_id,
+            subject_id=subject,
+            kind=req.kind,
+            status=ReviewStatus.PENDING,
+            visibility=effective_vis,
+            uri_path=uri_path,
+            target_key=target_key,
+            expected_version=expected_version,
+            payload=normalized_payload,
+            submitted_by=ctx.user_id,
+            submitted_agent_id=ctx.agent_id,
+            created_at=now,
+        )
+        async with self.worker.subject_sync_guard(ctx.tenant_id, space_id, subject):
+            return await self.repo.create_review(ctx, review)
+
+    async def list_reviews(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        status: ReviewStatus | None = None,
+        kind: ReviewKind | None = None,
+        subject_id: str | None = None,
+        limit: int = 50,
+    ) -> list[ReviewItem]:
+        """List caller-visible review queue items in a space."""
+        validated_subject: str | None = None
+        if subject_id is not None:
+            validated_subject = self._resolve_target_subject(subject_id, ctx.user_id)
+        return await self.repo.list_reviews(
+            ctx,
+            space_id,
+            status=status,
+            kind=kind,
+            subject_id=validated_subject,
+            limit=limit,
+        )
+
+    async def get_review(
+        self, ctx: RequestContext, space_id: str, review_id: str
+    ) -> ReviewItem | None:
+        """Fetch a single review item if visible to caller."""
+        return await self.repo.get_review(ctx, space_id, review_id)
+
+    async def approve_review(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        review_id: str,
+        *,
+        reason: str = "",
+    ) -> ReviewItem | None:
+        """Guard, materialize (embedding outside tx), atomically approve, and sync Personal .md."""
+        rev = await self.repo.get_review(ctx, space_id, review_id)
+        if rev is None:
+            return await self.repo.decide_review(
+                ctx, space_id, review_id, action="approve", reason=reason
+            )
+        if rev.status != ReviewStatus.PENDING:
+            return await self.repo.decide_review(
+                ctx, space_id, review_id, action="approve", reason=reason
+            )
+        if rev.visibility == Visibility.PRIVATE and rev.subject_id != ctx.user_id:
+            raise PermissionError("Cannot approve another user's private review item")
+
+        now = utc_now()
+        materialized_item: MemoryItem | None = None
+        materialized_embedding: list[float] | None = None
+        materialized_slot: MemorySlot | None = None
+        schema_validator = None
+
+        if rev.kind == ReviewKind.MEMORY_ITEM:
+            raw_text = rev.payload.get("text")
+            if not isinstance(raw_text, str) or not raw_text.strip():
+                raise InvalidInputError("Review item payload.text is missing")
+            guarded_text = self._guard_slot_value(raw_text.strip())
+            if not isinstance(guarded_text, str) or not guarded_text.strip():
+                raise InvalidInputError("Review item text empty after guard")
+            # Compute embedding outside DB write transaction to prevent lock contention
+            embeddings = await self.router.embed([guarded_text])
+            materialized_embedding = embeddings[0]
+            raw_vf = rev.payload.get("valid_from")
+            valid_from = (
+                _normalize_utc(datetime.fromisoformat(raw_vf))
+                if isinstance(raw_vf, str) and raw_vf.strip()
+                else now
+            )
+            raw_ma = rev.payload.get("mentioned_at")
+            mentioned_at = (
+                _normalize_utc(datetime.fromisoformat(raw_ma))
+                if isinstance(raw_ma, str) and raw_ma.strip()
+                else valid_from
+            )
+            fact_type = FactType(str(rev.payload.get("fact_type") or FactType.WORLD.value))
+            memory_id = f"mem_{uuid.uuid4().hex[:12]}"
+            uri_path = str(rev.payload.get("uri_path") or rev.uri_path or "")
+            if not uri_path:
+                uri_path = f"mem://team/{space_id}/experiences/{memory_id}.md"
+            materialized_item = MemoryItem(
+                id=memory_id,
+                tenant_id=ctx.tenant_id,
+                space_id=space_id,
+                user_id=rev.subject_id,
+                agent_id=rev.submitted_agent_id or ctx.agent_id,
+                visibility=rev.visibility,
+                uri_path=uri_path,
+                layer=MemoryLayer.L1_FACT,
+                fact_type=fact_type,
+                text=guarded_text,
+                summary_l0=str(rev.payload.get("summary_l0") or guarded_text[:80]),
+                content_hash=str(rev.payload.get("content_hash") or _fact_md5(guarded_text)),
+                valid_from=valid_from,
+                recorded_at=now,
+                mentioned_at=mentioned_at,
+                confidence=float(rev.payload.get("confidence", 0.85)),
+                proof_count=1,
+                status=MemoryStatus.ACTIVE,
+                source_ids=[
+                    str(s) for s in (rev.payload.get("source_ids") or []) if isinstance(s, str)
+                ],
+                extractor_model=str(
+                    rev.payload.get("extractor_model")
+                    or getattr(self.router, "model_name", self.cfg.llm_model)
+                ),
+                prompt_version=str(rev.payload.get("prompt_version") or self.cfg.prompt_version),
+                version=1,
+            )
+        else:
+            slot_key = validate_slot_key(rev.target_key or str(rev.payload.get("slot_key") or ""))
+            if "proposed_value" not in rev.payload:
+                raise InvalidInputError("Review slot payload.proposed_value is missing")
+            guarded_val = self._guard_slot_value(rev.payload["proposed_value"])
+            raw_spec = rev.payload.get("schema_spec")
+            slot_schema = SlotSchemaSpec.model_validate(raw_spec) if raw_spec is not None else None
+            raw_vt = rev.payload.get("value_type")
+            req_vt = SlotValueType(raw_vt) if raw_vt is not None else None
+            effective_type = self._resolve_slot_value_type(guarded_val, req_vt, slot_schema)
+            validate_slot_value(guarded_val, effective_type, slot_schema)
+
+            def _validate_approved_slot(
+                candidate: MemorySlot, effective_schema: SlotSchemaSpec | None
+            ) -> None:
+                eff_t = self._resolve_slot_value_type(candidate.value, req_vt, effective_schema)
+                validate_slot_value(candidate.value, eff_t, effective_schema)
+
+            schema_validator = _validate_approved_slot
+            uri_path = rev.uri_path or self.projector.slot_uri(space_id, rev.subject_id, slot_key)
+            source_ids = [
+                str(s) for s in (rev.payload.get("source_ids") or []) if isinstance(s, str)
+            ]
+            materialized_slot = MemorySlot(
+                id=f"slot_{uuid.uuid4().hex[:12]}",
+                tenant_id=ctx.tenant_id,
+                space_id=space_id,
+                subject_id=rev.subject_id,
+                agent_id=rev.submitted_agent_id or ctx.agent_id,
+                slot_key=slot_key,
+                value=guarded_val,
+                value_type=effective_type,
+                schema_spec=slot_schema,
+                visibility=rev.visibility,
+                uri_path=uri_path,
+                source_id=source_ids[0] if source_ids else None,
+                valid_from=now,
+                recorded_at=now,
+                updated_by=ctx.user_id,
+            )
+
+        async with self.worker.subject_sync_guard(ctx.tenant_id, space_id, rev.subject_id):
+            decided = await self.repo.decide_review(
+                ctx,
+                space_id,
+                review_id,
+                action="approve",
+                reason=reason,
+                materialized_item=materialized_item,
+                materialized_embedding=materialized_embedding,
+                materialized_slot=materialized_slot,
+                schema_validator=schema_validator,
+            )
+            if decided is not None:
+                await self._refresh_personal_projection_if_needed(ctx, space_id, rev.subject_id)
+            return decided
+
+    async def reject_review(
+        self, ctx: RequestContext, space_id: str, review_id: str, *, reason: str = ""
+    ) -> ReviewItem | None:
+        return await self.repo.decide_review(
+            ctx, space_id, review_id, action="reject", reason=reason
+        )
+
+    async def cancel_review(
+        self, ctx: RequestContext, space_id: str, review_id: str, *, reason: str = ""
+    ) -> ReviewItem | None:
+        return await self.repo.decide_review(
+            ctx, space_id, review_id, action="cancel", reason=reason
+        )
+
+    async def retract_review(
+        self, ctx: RequestContext, space_id: str, review_id: str, *, reason: str = ""
+    ) -> ReviewItem | None:
+        rev = await self.repo.get_review(ctx, space_id, review_id)
+        if rev is None:
+            return await self.repo.decide_review(
+                ctx, space_id, review_id, action="retract", reason=reason
+            )
+        async with self.worker.subject_sync_guard(ctx.tenant_id, space_id, rev.subject_id):
+            decided = await self.repo.decide_review(
+                ctx, space_id, review_id, action="retract", reason=reason
+            )
+            if decided is not None:
+                await self._refresh_personal_projection_if_needed(ctx, space_id, rev.subject_id)
+            return decided

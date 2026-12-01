@@ -1,0 +1,35 @@
+# thin-shells-api-mcp Specification
+
+## Purpose
+
+定义 MemoHub「1 厚内核 + 3 层薄壳」架构边界守护、REST `/v1/*` 与 `/compat/mem0/*` 契约、OpenAPI 快照同步、MCP 工具薄壳 + Agent Plugin `SKILL.md` 对齐以及 Claude Code 原生 Hook 薄插件（基线版本：`main @ b48e0c2`）。
+
+## Requirements
+
+### Requirement: 薄壳 AST 架构边界门禁
+`src/memohub/mcp_server/`、`src/memohub/cli.py`、`src/memohub/api/compat_mem0.py` 与 `plugins/claude-code/scripts/` MUST 保持纯薄壳实现：经由 AST 静态检查确认禁止导入 `memohub.core`、`memohub.storage`、`sqlite3`、`sqlite_vec`、`psycopg` 或 `jieba`，且禁止直接访问 `.repo` 属性。REST 路由 `src/memohub/api/app.py` MUST 统一委派业务、验签、守卫与存储逻辑给 `MemoHubEngine`。
+
+#### Scenario: AST 门禁拦截薄壳直接导入内核或驱动
+- **WHEN** 运行薄壳架构边界测试扫描 `mcp_server/`、`cli.py`、`compat_mem0.py` 与 Hook 脚本
+- **THEN** 全部薄壳文件 MUST 零命中禁止导入前缀且零 `.repo` 直接访问
+
+### Requirement: REST API、Mem0 兼容层与 OpenAPI 快照同步
+系统 SHALL 提供完整类型化的 `/v1/*` REST API（含健康检查、核心读写、画像、`mem://` URI、治理/ACL/擦除、Personal `.md` 同步、结构化槽位与业务事件）及 `/compat/mem0/*` 兼容端点。`/v1/*` 路由 MUST 声明 `BearerAuth` 安全方案与 `401` 响应，所有 2xx 响应 MUST 具备类型化 JSON Schema，且仓库检入的 `docs/openapi.json` MUST 与实时 `app.openapi()` 字节级一致。
+
+#### Scenario: OpenAPI 快照与实时应用严格同步
+- **WHEN** 运行 `test_openapi_schema_completeness_and_checked_in_snapshot_sync`
+- **THEN** `docs/openapi.json` MUST 与 `export_openapi_schema()` 完全一致，且所有标签、路径与响应模型均完整声明
+
+### Requirement: MCP 工具薄壳与 SKILL.md 参数零漂移
+`src/memohub/mcp_server/server.py` SHALL 通过纯 HTTP 转发注册 7 个 MCP 工具：`memory_profile`、`memory_recall`、`memory_retain`、`memory_browse`、`memory_forget`、`memory_slot_get`、`memory_slot_set`，支持 stdio 与 Streamable HTTP 传输；`packages/agent-plugin/skills/memohub-memory/SKILL.md` MUST 为每个已注册 MCP 工具提供独立小节并以反引号记录全部输入参数名，实现文档与实时注册工具零漂移。
+
+#### Scenario: MCP 工具注册表与 SKILL.md 参数完全一致
+- **WHEN** 运行 `test_skill_md_matches_registered_mcp_tools_without_drift`
+- **THEN** 实时注册工具集合 MUST 精确等于 7 个工具，且每个工具的全部 JSON Schema 参数均在 `SKILL.md` 对应小节出现
+
+### Requirement: Claude Code 原生 Hook 严格 Fail-Open 与 Windows UTF-8 兼容
+`plugins/claude-code/` SHALL 通过 `SessionStart`、`UserPromptSubmit` 与 `Stop` 钩子实现零额外 Tool Call 的自动画像注入、前置召回与回合后捕获。当 MemoHub 服务不可达或超时时，Hook MUST 严格 Fail-Open（以退出码 `0` 静默放行、不阻塞主对话），且所有启动参数与文件读写 MUST 显式启用 `PYTHONUTF8=1`、UTF-8 编码与路径双引号。
+
+#### Scenario: 后端离线时 Claude Code Hook 仍以退出码 0 放行
+- **WHEN** `MEMOHUB_API_BASE` 指向不可达端口并触发 `SessionStart`、`UserPromptSubmit` 或 `Stop` 钩子
+- **THEN** Hook 脚本 MUST 在超时边界内退出且退出码严格为 `0`

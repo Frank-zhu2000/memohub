@@ -1,0 +1,35 @@
+# recall-profile-uri Specification
+
+## Purpose
+
+定义 MemoHub 双层用户画像快路径（UserProfile）、向量 + 中文 BM25 RRF 混合召回与预算装填、`mem://` L0/L1/L2 渐进读取以及 Personal 模式本地 `.md` 双向透明投影（基线版本：`main @ b48e0c2`）。
+
+## Requirements
+
+### Requirement: 双层 UserProfile 快路径
+系统 SHALL 维护按 `(tenant_id, space_id, subject_id)` 隔离的双层画像（`static_facts` 长期静态属性 + `dynamic_context` 近期动态任务），支持毫秒级快路径读取（本地 SQLite P95 < 50ms），并在更新时严格执行 `WriteGuard`、空间写 ACL 及 Personal 私有隔离（共享空间中的 `private`/`agent`/`restricted` 源 MUST NOT 污染共享画像）。
+
+#### Scenario: 私有记忆不污染共享空间画像
+- **WHEN** 用户在共享团队空间写入 `visibility="private"` 的内容并完成批抽
+- **THEN** 团队共享空间的公共 `UserProfile` MUST 不包含该私有内容
+
+### Requirement: 向量 + 中文 BM25 RRF 混合召回与 SQL 过滤下推
+`MemoHubEngine.recall()` SHALL 执行向量检索与基于 `jieba` 分词的 BM25 全文检索，并通过 RRF 融合排序。`RecallFilters`（`fact_types`、`visibilities`、`min_confidence`、`user_id`、`agent_id`）MUST 下推至 SQL `WHERE` 层执行（在 `top_k` 截断之前生效），结果按 `budget_tokens` 裁剪并报告 `truncated`；当检索/向量调用超时且非配置错误时，MUST 优雅降级返回 `degraded=True` 与画像/槽位信息，绝不吞掉 `ConfigurationError`。
+
+#### Scenario: RecallFilters 在 top_k 之前完成 SQL 下推过滤
+- **WHEN** 共享空间存在大量不同 `user_id`/`agent_id` 记忆且调用 `recall()` 传入 `RecallFilters(user_id="u1", agent_id="a1")`
+- **THEN** 过滤 MUST 在数据库查询阶段生效，返回精确匹配该用户与 Agent 的 Top-K 结果且不因过滤前截断丢失命中
+
+### Requirement: mem:// L0/L1/L2 渐进读取与防路径穿越
+系统 SHALL 通过 `mem://` 虚拟 URI 提供目录列举（`ls`）与 L0（`.abstract`）/ L1（`.overview`）/ L2（正文与溯源）渐进读取，支持 `as_of` 历史视图，并强制校验路径合法性拒绝 `..` 等路径穿越（返回 HTTP `422`）。
+
+#### Scenario: 路径穿越请求被 422 拦截
+- **WHEN** 调用 `GET /v1/uri/read` 传入含 `..` 的非法 `mem://` 路径
+- **THEN** 系统 MUST 拒绝读取并返回 HTTP `422`
+
+### Requirement: Personal 模式本地 .md 透明投影与校验回写
+在 Personal 模式下，系统 SHALL 将用户画像、活跃记忆与活跃槽位同步投影为相对路径 `./data/markdown_view` 下的 UTF-8 Markdown 文件，并提供 `/v1/personal/md/sync` 校验回写接口（Team 模式严禁绕过 API 直接读写 `.md`）。
+
+#### Scenario: Personal 空间编辑 .md 后通过校验回写同步至 DB
+- **WHEN** Personal 模式下用户修改本地 `persona.md` 并调用校验回写接口
+- **THEN** 系统 MUST 校验通过后将变更持久化至 DB 真相源并重新生成一致的本地视图

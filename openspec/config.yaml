@@ -1,0 +1,41 @@
+schema: spec-driven
+
+context: |
+  Language: zh-CN
+  All artifacts must be written in zh-CN.
+  Keep OpenSpec structural headings (## Purpose, ## Requirements, ### Requirement:, #### Scenario:, ## ADDED Requirements, ## MODIFIED Requirements, ## REMOVED Requirements) and RFC 2119 keywords (SHALL/MUST/SHOULD/MAY) in English.
+
+  Project: MemoHub（统一可治理记忆中台）
+  Architecture Paradigm: 「同核双模（Single Core, Dual Profile）」+「1 个厚内核 + 3 层薄壳」+「DB 唯一真相源 + 透明可读投影」。
+  Tech Stack: Python 3.12 (requires-python >= 3.11), FastAPI, Pydantic v2, SQLite + sqlite-vec + jieba FTS5 (Personal mode), PostgreSQL 16 + pgvector + GIN FTS + FORCE RLS (Team/Infra mode), httpx, FastMCP (mcp>=2.0), uv, pytest -W error, ruff.
+
+  Mandatory Architecture Red Lines (from AGENTS.md):
+  1. Single Core, Dual Profile: Every new table and StorageRepository method MUST be implemented symmetrically on SqliteRepository and PostgresRepository; PostgreSQL tables MUST enable ENABLE ROW LEVEL SECURITY + FORCE ROW LEVEL SECURITY bound to current_setting('app.tenant_id', true). Chinese FTS uses Python jieba -> fts_tokens (no custom pg_jieba).
+  2. Clean-room lightweight Python core: NEVER fork Hindsight or introduce Neo4j/FalkorDB/MemT/MemOS; NEVER copy AGPL OpenViking or PolyForm NC memt-1.0 code.
+  3. Cloud Small LLM + Commercial Embedding required: real ModelRouter/Judge MUST fail fast with ConfigurationError when API keys/models are missing (no silent zero-vector or self-judge fallback). Tests run dual-track (deterministic offline default + @pytest.mark.live).
+  4. 1-Core + 3-Thin-Shell AST Boundary: src/memohub/mcp_server/, src/memohub/proxy/, src/memohub/adapters/, src/memohub/cli.py, src/memohub/api/compat_mem0.py, and plugins/* MUST NOT import memohub.core, memohub.storage, sqlite3, sqlite_vec, psycopg, or jieba, nor access .repo.
+  5. DB-as-Source-of-Truth + Transparent Projections: bi-temporal (valid_from/valid_to/recorded_at/expired_at/mentioned_at), 4-tier SQL-pushed ACL (private strictly user-only even against admin/owner; agent; team; restricted with boundary-safe URI prefix match), memory_provenance, memory_revisions, mem:// L0-L2, and Personal .md projections.
+  6. Three Hard CI Invariants: (a) cross-tenant & 4-tier ACL leakage == 0; (b) cascade_erase_subject residue == 0 across ALL tables and Personal .md projections; (c) bi-temporal as_of strictly honors [valid_from, valid_to).
+  7. Scope Fence: v0.1.0 + v0.2 M1 (memory_slots + business event adapters) are complete on main; v0.2 remaining scope is strictly M2 (review_queue), M3 (LLM Proxy + 4 multi-harness thin shells), and M4 (Q1-Q8 64-case eval + Fixed-Judge + v0.2.0 release). v0.3-v1.0 (entity/memory_link, Reflect, Dream, refs/*.md offload, deletion certificates, KMS) MUST remain out of scope.
+  8. Windows UTF-8 & Credentials Safety: PYTHONUTF8=1, explicit encoding="utf-8" on all file I/O, relative default data paths (./data/...), Docker named volumes only (memohub_pgdata), zero plaintext secrets/IPs/local paths in commits/docs/PRs, PR-only merges to main.
+
+rules:
+  proposal:
+    - 必须明确标注「纳入范围（In Scope）」与「明确排除（Non-Goals / Out of Scope）」，严守 v0.2 vs v0.3-v1.0 边界。
+    - 必须列出影响的现有 capability 路径（与 openspec/specs/ 对齐）及新建 capability。
+  specs:
+    - 每条 Requirement 必须至少包含一条可测的 #### Scenario，涵盖正向流程、权限/隔离边界（ACL/RLS/隐私红线）与异常状态码（401/403/404/409/422）。
+    - 严禁出现静默降级或绕过 SQL ACL 下推的语义。
+  design:
+    - 必须覆盖双库 DDL 对称性（SQLite + PG FORCE RLS）、事务与并发控制（CAS/锁）、薄壳 AST 边界以及 cascade_erase_subject 零残留清单。
+  tasks:
+    - 按 TDD（先写失败测试 RED -> 最小实现 GREEN -> 全量门禁）拆分为可独立验证的小任务，明确测试文件与必跑验证命令。
+
+operations:
+  apply:
+    guidance:
+      - 遵循 AGENTS.md PR 纪律：从最新 main 切独立 feat/ 分支，严格 TDD，每完成一阶段验证 ruff + pytest -v -W error + memohub eval --json。
+      - 每个里程碑 PR 需等本地与 GitHub Actions 3-job CI 全绿后暂停，待用户审校确认再 Squash Merge。
+  archive:
+    guidance:
+      - 归档前先运行 openspec validate 并确认 delta specs 与实现完全一致，归档后更新后续里程碑变更的 specs/design/tasks。

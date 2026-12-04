@@ -641,3 +641,98 @@ async def test_hot_cache_unicode_cjk_identifiers_and_corrupt_bytes_self_heal() -
     assert await cache.get_json("corrupt-key") is None
     assert "corrupt-key" not in fake_redis._store
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["inprocess", "redis"])
+async def test_hot_cache_count_subject_keys_read_only_wildcard_safe_and_ttl(
+    backend: str,
+) -> None:
+    """count_subject_keys counts live subject keys without deleting, safe against wildcards."""
+    cache, clock, fake_redis = _make_cache_pair(backend)
+    try:
+        ctx_alice = _ctx(tenant_id="t1", user_id="alice", agent_id="claude", roles=["owner"])
+        ctx_admin = _ctx(tenant_id="t1", user_id="admin", agent_id="claude", roles=["admin"])
+        ctx_bob = _ctx(tenant_id="t1", user_id="bob", agent_id="claude", roles=["member"])
+        ctx_t2 = _ctx(tenant_id="t2", user_id="alice", agent_id="claude", roles=["owner"])
+
+        p_eng_alice = _profile(tenant_id="t1", space_id="team:eng", subject_id="alice")
+        p_eng2_alice = _profile(tenant_id="t1", space_id="team:eng2", subject_id="alice")
+        p_eng_bob = _profile(tenant_id="t1", space_id="team:eng", subject_id="bob")
+        p_t2_alice = _profile(tenant_id="t2", space_id="team:eng", subject_id="alice")
+
+        await cache.set_profile(ctx_alice, "team:eng", "alice", p_eng_alice, ttl_s=30)
+        await cache.set_profile(ctx_admin, "team:eng", "alice", p_eng_alice, ttl_s=10)
+        await cache.set_profile(ctx_alice, "team:eng2", "alice", p_eng2_alice, ttl_s=30)
+        await cache.set_profile(ctx_bob, "team:eng", "bob", p_eng_bob, ttl_s=30)
+        await cache.set_profile(ctx_t2, "team:eng", "alice", p_t2_alice, ttl_s=30)
+
+        wild_subject = "*:c:injected?[a-z]"
+        p_wild = _profile(tenant_id="t1", space_id="team:eng", subject_id=wild_subject)
+        await cache.set_profile(ctx_alice, "team:eng", wild_subject, p_wild, ttl_s=30)
+
+        deletes_before = len(fake_redis.delete_calls) if fake_redis is not None else 0
+
+        # Scoped space count (team:eng vs team:eng2 prefix non-collision)
+        assert await cache.count_subject_keys("t1", "team:eng", "alice") == 2
+        assert await cache.count_subject_keys("t1", "team:eng2", "alice") == 1
+        assert await cache.count_subject_keys("t1", None, "alice") == 3
+        assert await cache.count_subject_keys("t1", "team:eng", "bob") == 1
+        assert await cache.count_subject_keys("t2", None, "alice") == 1
+
+        # Wildcard safety: special chars in subject_id or wildcard probes never match peers
+        assert await cache.count_subject_keys("t1", "team:eng", wild_subject) == 1
+        assert await cache.count_subject_keys("t1", None, wild_subject) == 1
+        assert await cache.count_subject_keys("t1", "*", "*") == 0
+        assert await cache.count_subject_keys("*", None, "*") == 0
+
+        # Strictly read-only: zero delete calls and every cached profile still hits!
+        if fake_redis is not None:
+            assert len(fake_redis.delete_calls) == deletes_before
+        assert await cache.get_profile(ctx_alice, "team:eng", "alice") is not None
+        assert await cache.get_profile(ctx_admin, "team:eng", "alice") is not None
+        assert await cache.get_profile(ctx_alice, "team:eng2", "alice") is not None
+        assert await cache.get_profile(ctx_alice, "team:eng", wild_subject) is not None
+
+        # Expired keys are excluded from count
+        clock.advance(15.0)
+        assert await cache.count_subject_keys("t1", "team:eng", "alice") == 1
+        assert await cache.count_subject_keys("t1", None, "alice") == 2
+
+        # After invalidate_subject, count drops to 0 while peers remain untouched
+        assert await cache.invalidate_subject("t1", None, "alice") == 2
+        assert await cache.count_subject_keys("t1", "team:eng", "alice") == 0
+        assert await cache.count_subject_keys("t1", None, "alice") == 0
+        assert await cache.count_subject_keys("t1", "team:eng", "bob") == 1
+        assert await cache.count_subject_keys("t2", None, "alice") == 1
+    finally:
+        await cache.aclose()
+
+
+@pytest.mark.asyncio
+async def test_redis_count_subject_keys_deduplicates_scan_duplicates() -> None:
+    """Redis SCAN may return the same key across pages; count_subject_keys deduplicates."""
+    ctx_alice = _ctx(tenant_id="t1", user_id="alice", agent_id="claude", roles=["owner"])
+    key1 = build_profile_cache_key(ctx_alice, "team:eng", "alice")
+
+    class _DupScanRedis:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def scan(
+            self,
+            cursor: int = 0,
+            match: str | None = None,
+            count: int | None = None,
+        ) -> tuple[int, list[bytes]]:
+            del match, count
+            self.calls += 1
+            if cursor == 0:
+                return 42, [key1.encode("utf-8")]
+            return 0, [key1.encode("utf-8")]
+
+    dup_client = _DupScanRedis()
+    cache = RedisHotCache(dup_client, ttl_s=60)
+    assert await cache.count_subject_keys("t1", "team:eng", "alice") == 1
+    assert dup_client.calls == 2
+
+

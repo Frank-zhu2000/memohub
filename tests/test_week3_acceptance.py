@@ -576,6 +576,7 @@ def test_week3_e2e_claude_code_cross_session_and_multi_harness_sharing(
                             "memory_review_list",
                             "memory_review_decide",
                             "memory_reflect",
+                            "memory_erasure_certificate",
                         }
 
                         retain_resp = await mcp_http.post(

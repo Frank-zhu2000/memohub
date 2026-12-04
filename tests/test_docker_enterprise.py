@@ -48,6 +48,7 @@ def _isolate_enterprise_env(
         "MEMOHUB_ARCHIVE_S3_BUCKET": "",
         "MEMOHUB_ARCHIVE_S3_ACCESS_KEY": "",
         "MEMOHUB_ARCHIVE_S3_SECRET_KEY": "",
+        "MEMOHUB_ERASURE_CERT_SIGNING_KEY": "",
     }
     defaults.update(overrides)
     for key, val in defaults.items():
@@ -503,4 +504,97 @@ def test_cli_redacts_malformed_schemeless_and_colonless_redis_urls(
         ev_cap = capsys.readouterr()
         assert secret_token not in (ev_cap.out + ev_cap.err)
         assert expected_redacted in ev_cap.err
+
+
+def test_cli_doctor_and_error_sanitizers_cover_erasure_cert_signing_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify doctor `erasure_cert_signing_configured` & full scrubbing of signing key secret."""
+    cert_secret = "erasure-cert-hmac-ultra-secret-8877"
+    kms_key = "b" * 64
+
+    # 1. Both erasure_cert_signing_key and kms_master_key unset -> False
+    _isolate_enterprise_env(monkeypatch, tmp_path)
+    assert cli.main(["doctor", "--json"]) == 0
+    unset_report = json.loads(capsys.readouterr().out)
+    assert unset_report["erasure_cert_signing_configured"] is False
+
+    # 2. Only MEMOHUB_ERASURE_CERT_SIGNING_KEY set -> True, never leaked in JSON or human output
+    _isolate_enterprise_env(
+        monkeypatch,
+        tmp_path,
+        MEMOHUB_ERASURE_CERT_SIGNING_KEY=cert_secret,
+        MEMOHUB_KMS_MASTER_KEY="",
+    )
+    assert cli.main(["doctor", "--json"]) == 0
+    json_cap = capsys.readouterr()
+    assert cert_secret not in (json_cap.out + json_cap.err)
+    cert_report = json.loads(json_cap.out)
+    assert cert_report["erasure_cert_signing_configured"] is True
+
+    assert cli.main(["doctor"]) == 0
+    human_cap = capsys.readouterr()
+    assert cert_secret not in (human_cap.out + human_cap.err)
+    assert "signing_configured=True" in human_cap.out
+
+    # 3. Only MEMOHUB_KMS_MASTER_KEY set -> True (fallback derivation supported)
+    _isolate_enterprise_env(
+        monkeypatch,
+        tmp_path,
+        MEMOHUB_ERASURE_CERT_SIGNING_KEY="",
+        MEMOHUB_KMS_MASTER_KEY=kms_key,
+    )
+    assert cli.main(["doctor", "--json"]) == 0
+    kms_cap = capsys.readouterr()
+    assert kms_key not in (kms_cap.out + kms_cap.err)
+    kms_report = json.loads(kms_cap.out)
+    assert kms_report["erasure_cert_signing_configured"] is True
+
+    # 4. _sanitize_error_text scrubs erasure_cert_signing_key
+    cfg = Settings(_env_file=None, erasure_cert_signing_key=cert_secret)
+    sanitized = cli._sanitize_error_text(f"Cert signing error key={cert_secret}", cfg)
+    assert cert_secret not in sanitized
+    assert "[REDACTED]" in sanitized
+
+    # 5. _cmd_eval cfg=None fallback scrubs MEMOHUB_ERASURE_CERT_SIGNING_KEY
+    _isolate_enterprise_env(
+        monkeypatch,
+        tmp_path,
+        MEMOHUB_ERASURE_CERT_SIGNING_KEY=cert_secret,
+    )
+
+    def _boom_cert() -> Settings:
+        raise ValueError(f"Settings boom cert_key={cert_secret}")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cli, "Settings", _boom_cert)
+        assert cli.main(["eval"]) == 2
+    eval_cap = capsys.readouterr()
+    assert cert_secret not in (eval_cap.out + eval_cap.err)
+    assert "[REDACTED]" in eval_cap.err
+
+    # 6. _cmd_dream HTTP error also scrubs MEMOHUB_ERASURE_CERT_SIGNING_KEY
+    def _dream_err(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"detail": f"Dream failed key={cert_secret}"})
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            cli,
+            "_create_http_client",
+            lambda _url, *, timeout=60.0: httpx.Client(
+                transport=httpx.MockTransport(_dream_err),
+                timeout=timeout,
+                trust_env=False,
+            ),
+        )
+        rc_dream = cli.main(
+            ["dream", "--space", "team:eng", "--base-url", "http://127.0.0.1:8765"]
+        )
+        assert rc_dream == 1
+    dream_cap = capsys.readouterr()
+    assert cert_secret not in (dream_cap.out + dream_cap.err)
+    assert "[REDACTED]" in dream_cap.err
+
 

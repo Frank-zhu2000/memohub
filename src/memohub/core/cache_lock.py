@@ -173,6 +173,15 @@ class HotCacheBackend(ABC):
         """Delete all keys matching a glob pattern and return the number of live keys removed."""
 
     @abstractmethod
+    async def count_subject_keys(
+        self,
+        tenant_id: str,
+        space_id: str | None,
+        subject_id: str,
+    ) -> int:
+        """Count live cached keys for a subject in one or all spaces (strictly read-only)."""
+
+    @abstractmethod
     async def aclose(self) -> None:
         """Release resources associated with this cache backend."""
 
@@ -313,6 +322,20 @@ class InProcessHotCache(HotCacheBackend):
                 removed += 1
         return removed
 
+    async def count_subject_keys(
+        self,
+        tenant_id: str,
+        space_id: str | None,
+        subject_id: str,
+    ) -> int:
+        pattern = build_subject_invalidation_pattern(tenant_id, space_id, subject_id)
+        now = self._clock()
+        return sum(
+            1
+            for key, (expires_at, _raw) in self._entries.items()
+            if expires_at > now and fnmatch.fnmatchcase(key, pattern)
+        )
+
     async def aclose(self) -> None:
         self._entries.clear()
 
@@ -385,6 +408,37 @@ class RedisHotCache(HotCacheBackend):
             if cursor == 0:
                 break
         return total_deleted
+
+    async def count_subject_keys(
+        self,
+        tenant_id: str,
+        space_id: str | None,
+        subject_id: str,
+    ) -> int:
+        pattern = build_subject_invalidation_pattern(tenant_id, space_id, subject_id)
+        cursor: int = 0
+        matched: set[str] = set()
+        while True:
+            next_cursor, batch = await self._client.scan(
+                cursor=cursor,
+                match=pattern,
+                count=self._scan_count,
+            )
+            if batch:
+                for item in batch:
+                    key = (
+                        item.decode("utf-8")
+                        if isinstance(item, (bytes, bytearray))
+                        else str(item)
+                    )
+                    matched.add(key)
+            if isinstance(next_cursor, (bytes, bytearray)):
+                cursor = int(next_cursor.decode("utf-8"))
+            else:
+                cursor = int(next_cursor)
+            if cursor == 0:
+                break
+        return len(matched)
 
     async def aclose(self) -> None:
         if self._close_callback is not None:

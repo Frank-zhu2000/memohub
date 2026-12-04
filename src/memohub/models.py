@@ -1,5 +1,6 @@
 """Core domain models: bi-temporal facts, dual-layer profiles, 4-tier ACL, mem:// URI."""
 
+import hashlib
 import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -649,3 +650,65 @@ class ReflectResponse(BaseModel):
     used_tokens_estimate: int = 0
     degraded: bool = False
     latency_ms: float = 0.0
+
+
+def compute_subject_key_hash(tenant_id: str, subject_id: str) -> str:
+    """Compute domain-separated SHA-256 hash so subject_keys never stores plaintext subject_id."""
+    return hashlib.sha256(f"{tenant_id}\x00{subject_id}".encode()).hexdigest()
+
+
+class SubjectKeyStatus(StrEnum):
+    ACTIVE = "active"
+    DESTROYED = "destroyed"
+
+
+class SubjectKeyRecord(BaseModel):
+    """Per-subject envelope-encrypted DEK record (zero plaintext subject PII)."""
+
+    id: str = Field(default_factory=lambda: f"skey_{uuid.uuid4().hex[:16]}")
+    tenant_id: str
+    subject_id_hash: str
+    key_version: int = Field(default=1, ge=1)
+    kms_provider: Literal["local", "http"] = "local"
+    kek_id: str = "master-v1"
+    wrapped_dek: str
+    dek_nonce: str
+    status: SubjectKeyStatus = SubjectKeyStatus.ACTIVE
+    created_at: datetime = Field(default_factory=utc_now)
+    destroyed_at: datetime | None = None
+
+
+class ColdArchiveBlob(BaseModel):
+    """DB source-of-truth pointer and cryptographic hashes for an S3-archived L0 MemorySource."""
+
+    source_id: str
+    tenant_id: str
+    space_id: str
+    subject_id: str
+    object_key: str
+    archive_uri: str
+    key_id: str
+    ciphertext_sha256: str
+    plaintext_sha256: str
+    plaintext_bytes: int = Field(ge=0)
+    ciphertext_bytes: int = Field(ge=0)
+    archived_at: datetime = Field(default_factory=utc_now)
+
+
+class ArchiveRequest(BaseModel):
+    """Request body for POST /v1/spaces/{space_id}/archive."""
+
+    older_than_days: int = Field(default=0, ge=0, le=3650)
+    include_offloaded: bool = True
+    limit: int = Field(default=100, ge=1, le=1000)
+
+
+class ArchiveResponse(BaseModel):
+    """Response returned by POST /v1/spaces/{space_id}/archive."""
+
+    space_id: str
+    archive_enabled: bool
+    scanned_sources: int = 0
+    archived_count: int = 0
+    skipped_count: int = 0
+    archived_bytes: int = 0

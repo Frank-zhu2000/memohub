@@ -41,3 +41,11 @@ class ConflictError(MemoHubError):
 
 class SignatureVerificationError(MemoHubError):
     """Raised when an incoming webhook HMAC signature is missing or invalid."""
+
+
+class ArchiveIntegrityError(MemoHubError):
+    """Raised when cold-archived ciphertext or unwrapped DEK fails cryptographic verification."""
+
+
+class CryptoShreddedError(MemoHubError):
+    """Raised when attempting to unwrap or decrypt content whose subject DEK was destroyed."""

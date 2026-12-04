@@ -84,6 +84,71 @@
         "title": "AclPermission",
         "type": "string"
       },
+      "ArchiveRequest": {
+        "description": "Request body for POST /v1/spaces/{space_id}/archive.",
+        "properties": {
+          "include_offloaded": {
+            "default": true,
+            "title": "Include Offloaded",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 1000.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "older_than_days": {
+            "default": 0,
+            "maximum": 3650.0,
+            "minimum": 0.0,
+            "title": "Older Than Days",
+            "type": "integer"
+          }
+        },
+        "title": "ArchiveRequest",
+        "type": "object"
+      },
+      "ArchiveResponse": {
+        "description": "Response returned by POST /v1/spaces/{space_id}/archive.",
+        "properties": {
+          "archive_enabled": {
+            "title": "Archive Enabled",
+            "type": "boolean"
+          },
+          "archived_bytes": {
+            "default": 0,
+            "title": "Archived Bytes",
+            "type": "integer"
+          },
+          "archived_count": {
+            "default": 0,
+            "title": "Archived Count",
+            "type": "integer"
+          },
+          "scanned_sources": {
+            "default": 0,
+            "title": "Scanned Sources",
+            "type": "integer"
+          },
+          "skipped_count": {
+            "default": 0,
+            "title": "Skipped Count",
+            "type": "integer"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "space_id",
+          "archive_enabled"
+        ],
+        "title": "ArchiveResponse",
+        "type": "object"
+      },
       "BusinessEventKind": {
         "enum": [
           "order",
@@ -4948,6 +5013,16 @@
             },
             "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
           },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Archived L0 source encryption key has been crypto-shredded and destroyed."
+          },
           "422": {
             "content": {
               "application/json": {
@@ -4957,6 +5032,16 @@
               }
             },
             "description": "Validation Error"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Cold archive object storage error or cryptographic integrity check failure."
           }
         },
         "security": [
@@ -5477,6 +5562,133 @@
         ]
       }
     },
+    "/v1/spaces/{space_id}/archive": {
+      "post": {
+        "description": "Encrypt completed L0 `memory_sources` in `space_id` with per-subject envelope DEKs (`AES-256-GCM`), upload ciphertext to S3/MinIO/COS cold storage, persist integrity metadata in `cold_archive_blobs`, and replace DB source bodies with compact `[ARCHIVED:{source_id}]` placeholders while preserving `content_hash` idempotency. Restricted to space `owner` or `admin`.",
+        "operationId": "archive_space_sources_v1_spaces__space_id__archive_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArchiveRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArchiveResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Cold archive object storage error or cryptographic integrity check failure."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, or S3 configuration."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Archive eligible L0 sources to encrypted cold storage",
+        "tags": [
+          "governance"
+        ]
+      }
+    },
     "/v1/spaces/{space_id}/config": {
       "patch": {
         "description": "Update space-level `review_policy` (`none`, `restricted_only`, `team_and_restricted`, `all`) and optional `review_require_self_approval` flag. Restricted to space `owner`, `admin` role, or space-wide `ADMIN` ACL.",
@@ -5688,7 +5900,7 @@
                 }
               }
             },
-            "description": "Missing required cloud LLM, Embedding, or Rerank API configuration."
+            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, or S3 configuration."
           }
         },
         "security": [
@@ -6332,7 +6544,7 @@
                 }
               }
             },
-            "description": "Missing required cloud LLM, Embedding, or Rerank API configuration."
+            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, or S3 configuration."
           }
         },
         "security": [
@@ -6432,6 +6644,16 @@
             },
             "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
           },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Archived L0 source encryption key has been crypto-shredded and destroyed."
+          },
           "422": {
             "content": {
               "application/json": {
@@ -6442,6 +6664,16 @@
             },
             "description": "Blocked by WriteGuard (prompt injection) or invalid input."
           },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Cold archive object storage error or cryptographic integrity check failure."
+          },
           "503": {
             "content": {
               "application/json": {
@@ -6450,7 +6682,7 @@
                 }
               }
             },
-            "description": "Missing required cloud LLM, Embedding, or Rerank API configuration."
+            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, or S3 configuration."
           }
         },
         "security": [
@@ -7073,7 +7305,7 @@
                 }
               }
             },
-            "description": "Missing required cloud LLM, Embedding, or Rerank API configuration."
+            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, or S3 configuration."
           }
         },
         "security": [
@@ -8388,6 +8620,16 @@
             },
             "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
           },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Archived L0 source encryption key has been crypto-shredded and destroyed."
+          },
           "422": {
             "content": {
               "application/json": {
@@ -8397,6 +8639,16 @@
               }
             },
             "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Cold archive object storage error or cryptographic integrity check failure."
           }
         },
         "security": [
@@ -8429,7 +8681,7 @@
       "name": "uri"
     },
     {
-      "description": "Four-tier ACL management, L0 provenance, revision audit trails, invalidation, and GDPR erasure.",
+      "description": "Four-tier ACL management, L0 provenance, revision audit trails, invalidation, encrypted cold archiving, and GDPR erasure.",
       "name": "governance"
     },
     {

@@ -73,6 +73,7 @@ from memohub.models import (
     SpaceRecord,
     UriTier,
     Visibility,
+    compute_subject_key_hash,
     utc_now,
 )
 from memohub.storage.base import normalize_entity_name
@@ -1092,13 +1093,14 @@ def _count_erasure_residue(
     subject_id: str,
     space_id: str | None,
 ) -> tuple[int, list[str]]:
-    """Inspect all 11 SQLite tables and local Markdown projection for post-erasure residue."""
+    """Inspect all 13 SQLite tables and local Markdown projection for post-erasure residue."""
     conn = repo._conn
     if conn is None:
         return 1, ["SQLite connection unavailable during residue check"]
 
     residue = 0
     details: list[str] = []
+    subject_hash = compute_subject_key_hash(tenant_id, subject_id)
 
     if space_id is None:
         table_queries: tuple[tuple[str, str, tuple[Any, ...]], ...] = (
@@ -1129,6 +1131,17 @@ def _count_erasure_residue(
             ("review_queue", "SELECT COUNT(*) FROM review_queue WHERE tenant_id = ?", (tenant_id,)),
             ("memory_links", "SELECT COUNT(*) FROM memory_links WHERE tenant_id = ?", (tenant_id,)),
             ("entities", "SELECT COUNT(*) FROM entities WHERE tenant_id = ?", (tenant_id,)),
+            (
+                "cold_archive_blobs",
+                "SELECT COUNT(*) FROM cold_archive_blobs WHERE tenant_id = ?",
+                (tenant_id,),
+            ),
+            (
+                "subject_keys",
+                "SELECT COUNT(*) FROM subject_keys WHERE tenant_id = ? "
+                "AND (status = 'active' OR wrapped_dek != '' OR dek_nonce != '')",
+                (tenant_id,),
+            ),
         )
     else:
         table_queries = (
@@ -1239,6 +1252,24 @@ def _count_erasure_residue(
                 "WHERE je.value = e.id))"
                 "))",
                 (tenant_id, space_id, subject_id, subject_id),
+            ),
+            (
+                "cold_archive_blobs",
+                "SELECT COUNT(*) FROM cold_archive_blobs "
+                "WHERE tenant_id = ? AND space_id = ? AND subject_id = ?",
+                (tenant_id, space_id, subject_id),
+            ),
+            (
+                "subject_keys",
+                "SELECT COUNT(*) FROM subject_keys sk "
+                "WHERE sk.tenant_id = ? AND sk.subject_id_hash = ? "
+                "AND (sk.status = 'active' OR sk.wrapped_dek != '' OR sk.dek_nonce != '') "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM cold_archive_blobs b "
+                "WHERE b.tenant_id = sk.tenant_id "
+                "AND b.subject_id = ? AND b.space_id != ?"
+                ")",
+                (tenant_id, subject_hash, subject_id, space_id),
             ),
         )
 

@@ -11,6 +11,7 @@ from memohub.exceptions import ConflictError
 from memohub.models import (
     AclEntry,
     AclPermission,
+    ColdArchiveBlob,
     EntityRecord,
     ExtractStatus,
     FactType,
@@ -30,8 +31,11 @@ from memohub.models import (
     SlotValueType,
     SpaceKind,
     SpaceRecord,
+    SubjectKeyRecord,
+    SubjectKeyStatus,
     UserProfile,
     Visibility,
+    compute_subject_key_hash,
 )
 from memohub.storage.base import (
     StorageRepository,
@@ -5355,6 +5359,502 @@ async def assert_reflect_provenance_acl_and_erasure_contract(
     await repo.cascade_erase_subject(admin, "team:m3_acl", "boss")
 
 
+async def assert_v10_subject_keys_and_cold_archive_contract(
+    repo: StorageRepository, dim: int
+) -> None:
+    """Verify v1.0-M1 subject_keys, cold_archive_blobs, concurrency guards, and 13-table erasure."""
+    del dim
+    now = datetime.now(UTC)
+    old_ts = now - timedelta(days=45)
+
+    alice = RequestContext(
+        tenant_id="tenant_v10_archive", user_id="alice", agent_id="agent_a", roles=["member"]
+    )
+    bob = RequestContext(
+        tenant_id="tenant_v10_archive", user_id="bob", agent_id="agent_b", roles=["member"]
+    )
+    owner_u = RequestContext(
+        tenant_id="tenant_v10_archive", user_id="owner_u", agent_id="agent_o", roles=["owner"]
+    )
+    admin = RequestContext(
+        tenant_id="tenant_v10_archive", user_id="boss", agent_id="agent_admin", roles=["admin"]
+    )
+    other_tenant_admin = RequestContext(
+        tenant_id="tenant_v10_other", user_id="mallory", agent_id="agent_m", roles=["admin"]
+    )
+
+    await repo.ensure_space(
+        alice,
+        SpaceRecord(
+            id="personal:alice",
+            tenant_id="tenant_v10_archive",
+            kind=SpaceKind.PERSONAL,
+            owner_id="alice",
+            default_visibility=Visibility.PRIVATE,
+        ),
+    )
+    await repo.ensure_space(
+        owner_u,
+        SpaceRecord(
+            id="team:archive_eng",
+            tenant_id="tenant_v10_archive",
+            kind=SpaceKind.TEAM,
+            owner_id="owner_u",
+            default_visibility=Visibility.TEAM,
+        ),
+    )
+    # Give Bob explicit WRITE ACL on team:archive_eng (still NOT owner/admin!)
+    await repo.grant_acl(
+        owner_u,
+        AclEntry(
+            id="acl_v10_bob_w",
+            tenant_id="tenant_v10_archive",
+            space_id="team:archive_eng",
+            resource_uri_prefix="mem://",
+            principal_id="bob",
+            permission=AclPermission.WRITE,
+        ),
+    )
+
+    # 1. subject_keys lifecycle: tenant isolation, zero-plaintext hash lookup, destroy & rotation
+    alice_hash = compute_subject_key_hash("tenant_v10_archive", "alice")
+    bob_hash = compute_subject_key_hash("tenant_v10_archive", "bob")
+    assert "alice" not in alice_hash
+
+    assert await repo.get_active_subject_key(alice, "alice") is None
+
+    k1 = SubjectKeyRecord(
+        id="skey_alice_v1",
+        tenant_id="tenant_v10_archive",
+        subject_id_hash=alice_hash,
+        key_version=1,
+        kms_provider="local",
+        kek_id="master-v1",
+        wrapped_dek="d3JhcHBlZF9kZWtfMQ==",
+        dek_nonce="bm9uY2VfMTIzNDU2",
+    )
+    with pytest.raises(PermissionError):
+        await repo.create_subject_key(other_tenant_admin, k1)
+
+    stored_k1 = await repo.create_subject_key(alice, k1)
+    assert stored_k1.id == "skey_alice_v1"
+    assert stored_k1.key_version == 1
+    assert stored_k1.status == SubjectKeyStatus.ACTIVE
+
+    active_k1 = await repo.get_active_subject_key(alice, "alice")
+    assert active_k1 is not None and active_k1.id == "skey_alice_v1"
+    fetched_k1 = await repo.get_subject_key_by_id(alice, "skey_alice_v1")
+    assert fetched_k1 is not None and fetched_k1.wrapped_dek == "d3JhcHBlZF9kZWtfMQ=="
+    # Cross-tenant lookup returns None
+    assert await repo.get_active_subject_key(other_tenant_admin, "alice") is None
+    assert await repo.get_subject_key_by_id(other_tenant_admin, "skey_alice_v1") is None
+
+    # Unauthorized non-admin cannot destroy another user's key
+    with pytest.raises(PermissionError):
+        await repo.destroy_subject_keys(bob, "alice")
+
+    # Destroy v1 -> zeroed wrapped_dek/dek_nonce, status='destroyed', idempotent repeat
+    assert await repo.destroy_subject_keys(alice, "alice") == 1
+    assert await repo.destroy_subject_keys(alice, "alice") == 0
+    assert await repo.get_active_subject_key(alice, "alice") is None
+    destroyed_k1 = await repo.get_subject_key_by_id(alice, "skey_alice_v1")
+    assert destroyed_k1 is not None
+    assert destroyed_k1.status == SubjectKeyStatus.DESTROYED
+    assert destroyed_k1.wrapped_dek == ""
+    assert destroyed_k1.dek_nonce == ""
+    assert destroyed_k1.destroyed_at is not None
+
+    # Creating a new key after destruction auto-increments key_version -> 2
+    k2 = SubjectKeyRecord(
+        id="skey_alice_v2",
+        tenant_id="tenant_v10_archive",
+        subject_id_hash=alice_hash,
+        key_version=1,  # repo must auto-bump to 2
+        kms_provider="local",
+        kek_id="master-v1",
+        wrapped_dek="d3JhcHBlZF9kZWtfMg==",
+        dek_nonce="bm9uY2VfMjM0NTY3",
+    )
+    stored_k2 = await repo.create_subject_key(alice, k2)
+    assert stored_k2.id == "skey_alice_v2"
+    assert stored_k2.key_version == 2
+    assert stored_k2.status == SubjectKeyStatus.ACTIVE
+    still_destroyed_k1 = await repo.get_subject_key_by_id(alice, "skey_alice_v1")
+    assert still_destroyed_k1 is not None
+    assert still_destroyed_k1.status == SubjectKeyStatus.DESTROYED
+
+    # Bob's own active key (control group)
+    bob_key = await repo.create_subject_key(
+        bob,
+        SubjectKeyRecord(
+            id="skey_bob_v1",
+            tenant_id="tenant_v10_archive",
+            subject_id_hash=bob_hash,
+            kms_provider="local",
+            kek_id="master-v1",
+            wrapped_dek="Ym9iX3dyYXBwZWRfZGVr",
+            dek_nonce="Ym9iX25vbmNlXzEyMw==",
+        ),
+    )
+    assert bob_key.key_version == 1
+
+    # 2. list_archivable_sources authorization and filtering
+    with pytest.raises(PermissionError):
+        await repo.list_archivable_sources(bob, "team:archive_eng")
+    with pytest.raises(PermissionError):
+        await repo.list_archivable_sources(admin, "personal:alice")
+    with pytest.raises(PermissionError):
+        await repo.list_archivable_sources(other_tenant_admin, "personal:alice")
+
+    src_pending = MemorySource(
+        id="src_v10_pending",
+        tenant_id="tenant_v10_archive",
+        space_id="team:archive_eng",
+        subject_id="alice",
+        kind="conversation",
+        content="Pending source never archivable",
+        content_hash=hashlib.md5(b"Pending source never archivable").hexdigest(),
+        visibility=Visibility.TEAM,
+        extract_status=ExtractStatus.PENDING,
+        created_at=old_ts,
+        occurred_at=old_ts,
+    )
+    src_old_conv = MemorySource(
+        id="src_v10_old_conv",
+        tenant_id="tenant_v10_archive",
+        space_id="team:archive_eng",
+        subject_id="alice",
+        kind="conversation",
+        content="Old team conversation body for cold archive",
+        content_hash=hashlib.md5(b"Old team conversation body for cold archive").hexdigest(),
+        visibility=Visibility.TEAM,
+        extract_status=ExtractStatus.DONE,
+        metadata={"origin": "slack"},
+        created_at=old_ts,
+        occurred_at=old_ts,
+    )
+    src_new_conv = MemorySource(
+        id="src_v10_new_conv",
+        tenant_id="tenant_v10_archive",
+        space_id="team:archive_eng",
+        subject_id="bob",
+        kind="conversation",
+        content="Fresh conversation from Bob",
+        content_hash=hashlib.md5(b"Fresh conversation from Bob").hexdigest(),
+        visibility=Visibility.TEAM,
+        extract_status=ExtractStatus.DONE,
+        created_at=now,
+        occurred_at=now,
+    )
+    src_new_tool = MemorySource(
+        id="src_v10_new_tool",
+        tenant_id="tenant_v10_archive",
+        space_id="team:archive_eng",
+        subject_id="bob",
+        kind="tool_log",
+        content="Large pytest output log " * 50,
+        content_hash=hashlib.md5(("Large pytest output log " * 50).encode()).hexdigest(),
+        visibility=Visibility.TEAM,
+        extract_status=ExtractStatus.DONE,
+        metadata={"offloaded": True, "offload_uri": "mem://team/archive_eng/refs/src_v10_new_tool.md"},
+        created_at=now,
+        occurred_at=now,
+    )
+    meta_offload_body = "Metadata-flagged offloaded conversation " * 20
+    src_meta_offload = MemorySource(
+        id="src_v10_meta_offload",
+        tenant_id="tenant_v10_archive",
+        space_id="team:archive_eng",
+        subject_id="alice",
+        kind="conversation",
+        content=meta_offload_body,
+        content_hash=hashlib.md5(meta_offload_body.encode()).hexdigest(),
+        visibility=Visibility.TEAM,
+        extract_status=ExtractStatus.DONE,
+        metadata={"offloaded": True},
+        created_at=now,
+        occurred_at=now,
+    )
+    src_personal_alice = MemorySource(
+        id="src_v10_personal_alice",
+        tenant_id="tenant_v10_archive",
+        space_id="personal:alice",
+        subject_id="alice",
+        kind="conversation",
+        content="Alice private personal diary entry",
+        content_hash=hashlib.md5(b"Alice private personal diary entry").hexdigest(),
+        visibility=Visibility.PRIVATE,
+        extract_status=ExtractStatus.DONE,
+        created_at=old_ts,
+        occurred_at=old_ts,
+    )
+
+    for s in (
+        src_pending,
+        src_old_conv,
+        src_new_conv,
+        src_new_tool,
+        src_meta_offload,
+    ):
+        await repo.save_source(owner_u, s)
+    await repo.save_source(alice, src_personal_alice)
+
+    # older_than_days=30, include_offloaded=False -> ONLY src_old_conv
+    only_old = await repo.list_archivable_sources(
+        owner_u, "team:archive_eng", older_than_days=30, include_offloaded=False, limit=50
+    )
+    assert [s.id for s in only_old] == ["src_v10_old_conv"]
+
+    # older_than_days=30, include_offloaded=True -> old_conv + tool_log + metadata offloaded
+    old_and_offload = await repo.list_archivable_sources(
+        admin, "team:archive_eng", older_than_days=30, include_offloaded=True, limit=50
+    )
+    assert {s.id for s in old_and_offload} == {
+        "src_v10_old_conv",
+        "src_v10_new_tool",
+        "src_v10_meta_offload",
+    }
+
+    # older_than_days=0 -> all 4 done sources (never pending!)
+    all_done = await repo.list_archivable_sources(
+        owner_u, "team:archive_eng", older_than_days=0, include_offloaded=True, limit=50
+    )
+    assert {s.id for s in all_done} == {
+        "src_v10_old_conv",
+        "src_v10_new_conv",
+        "src_v10_new_tool",
+        "src_v10_meta_offload",
+    }
+    assert len(await repo.list_archivable_sources(owner_u, "team:archive_eng", limit=1)) == 1
+
+    # 3. mark_source_archived: auth, concurrent erasure guard, metadata merge & content_hash intact
+    missing_blob = ColdArchiveBlob(
+        source_id="src_v10_concurrently_erased",
+        tenant_id="tenant_v10_archive",
+        space_id="team:archive_eng",
+        subject_id="alice",
+        object_key="memohub/t/sp/h/missing.mha1",
+        archive_uri="s3://bucket/memohub/t/sp/h/missing.mha1",
+        key_id="skey_alice_v2",
+        ciphertext_sha256="a" * 64,
+        plaintext_sha256="b" * 64,
+        plaintext_bytes=10,
+        ciphertext_bytes=42,
+    )
+    with pytest.raises(PermissionError):
+        await repo.mark_source_archived(other_tenant_admin, missing_blob, placeholder="[ARCHIVED]")
+    with pytest.raises(PermissionError):
+        await repo.mark_source_archived(bob, missing_blob, placeholder="[ARCHIVED]")
+    assert (
+        await repo.mark_source_archived(
+            owner_u,
+            missing_blob.model_copy(update={"key_id": "skey_never_persisted_on_erased_src"}),
+            placeholder="[ARCHIVED:src_v10_concurrently_erased]",
+            new_subject_key=SubjectKeyRecord(
+                id="skey_never_persisted_on_erased_src",
+                tenant_id="tenant_v10_archive",
+                subject_id_hash=alice_hash,
+                key_version=99,
+                kms_provider="local",
+                kek_id="master-v1",
+                wrapped_dek="bmV2ZXI=",
+                dek_nonce="bm9uY2U=",
+            ),
+        )
+        is False
+    )
+    assert await repo.get_cold_archive_blobs(owner_u, ["src_v10_concurrently_erased"]) == {}
+    assert (
+        await repo.get_subject_key_by_id(owner_u, "skey_never_persisted_on_erased_src") is None
+    )
+
+    blob_alice_team = ColdArchiveBlob(
+        source_id="src_v10_old_conv",
+        tenant_id="tenant_v10_archive",
+        space_id="team:archive_eng",
+        subject_id="alice",
+        object_key=f"memohub/tenant_v10_archive/team%3Aarchive_eng/{alice_hash}/src_v10_old_conv.mha1",
+        archive_uri=f"s3://memohub-test/memohub/tenant_v10_archive/team%3Aarchive_eng/{alice_hash}/src_v10_old_conv.mha1",
+        key_id="skey_alice_v2",
+        ciphertext_sha256="1" * 64,
+        plaintext_sha256="2" * 64,
+        plaintext_bytes=len(src_old_conv.content.encode("utf-8")),
+        ciphertext_bytes=len(src_old_conv.content.encode("utf-8")) + 32,
+    )
+    blob_bob_team = ColdArchiveBlob(
+        source_id="src_v10_new_tool",
+        tenant_id="tenant_v10_archive",
+        space_id="team:archive_eng",
+        subject_id="bob",
+        object_key=f"memohub/tenant_v10_archive/team%3Aarchive_eng/{bob_hash}/src_v10_new_tool.mha1",
+        archive_uri=f"s3://memohub-test/memohub/tenant_v10_archive/team%3Aarchive_eng/{bob_hash}/src_v10_new_tool.mha1",
+        key_id="skey_bob_v1",
+        ciphertext_sha256="3" * 64,
+        plaintext_sha256="4" * 64,
+        plaintext_bytes=len(src_new_tool.content.encode("utf-8")),
+        ciphertext_bytes=len(src_new_tool.content.encode("utf-8")) + 32,
+    )
+    blob_alice_personal = ColdArchiveBlob(
+        source_id="src_v10_personal_alice",
+        tenant_id="tenant_v10_archive",
+        space_id="personal:alice",
+        subject_id="alice",
+        object_key=f"memohub/tenant_v10_archive/personal%3Aalice/{alice_hash}/src_v10_personal_alice.mha1",
+        archive_uri=f"s3://memohub-test/memohub/tenant_v10_archive/personal%3Aalice/{alice_hash}/src_v10_personal_alice.mha1",
+        key_id="skey_alice_v2",
+        ciphertext_sha256="5" * 64,
+        plaintext_sha256="6" * 64,
+        plaintext_bytes=len(src_personal_alice.content.encode("utf-8")),
+        ciphertext_bytes=len(src_personal_alice.content.encode("utf-8")) + 32,
+    )
+
+    assert (
+        await repo.mark_source_archived(
+            owner_u, blob_alice_team, placeholder="[ARCHIVED:src_v10_old_conv]"
+        )
+        is True
+    )
+    assert (
+        await repo.mark_source_archived(
+            admin, blob_bob_team, placeholder="[ARCHIVED:src_v10_new_tool]"
+        )
+        is True
+    )
+    assert (
+        await repo.mark_source_archived(
+            alice, blob_alice_personal, placeholder="[ARCHIVED:src_v10_personal_alice]"
+        )
+        is True
+    )
+
+    # Already archived sources are no longer returned by list_archivable_sources
+    remaining_archivable = await repo.list_archivable_sources(owner_u, "team:archive_eng")
+    assert {s.id for s in remaining_archivable} == {"src_v10_new_conv", "src_v10_meta_offload"}
+
+    # Re-submitting identical content STILL deduplicates via unchanged content_hash,
+    # and reflects updated placeholder + merged metadata (preserving origin='slack')!
+    dedup_src, created_again = await repo.save_source(
+        owner_u, src_old_conv.model_copy(update={"id": "src_v10_old_conv_dup"})
+    )
+    assert created_again is False
+    assert dedup_src.id == "src_v10_old_conv"
+    assert dedup_src.content == "[ARCHIVED:src_v10_old_conv]"
+    assert dedup_src.content_hash == src_old_conv.content_hash
+    assert dedup_src.metadata.get("origin") == "slack"
+    assert dedup_src.metadata.get("archived") is True
+    assert dedup_src.metadata.get("archive_uri") == blob_alice_team.archive_uri
+    assert dedup_src.metadata.get("archive_key_id") == "skey_alice_v2"
+
+    # get_cold_archive_blobs enforces tenant isolation
+    found_blobs = await repo.get_cold_archive_blobs(
+        owner_u, ["src_v10_old_conv", "src_v10_new_tool", "nonexistent"]
+    )
+    assert set(found_blobs.keys()) == {"src_v10_old_conv", "src_v10_new_tool"}
+    assert found_blobs["src_v10_old_conv"].ciphertext_sha256 == "1" * 64
+    assert await repo.get_cold_archive_blobs(other_tenant_admin, ["src_v10_old_conv"]) == {}
+
+    # 4. list_subject_archive_blobs enforces eval_subject_erase_access + personal boundary
+    assert await repo.list_subject_archive_blobs(bob, "team:archive_eng", "alice") == []
+    assert await repo.list_subject_archive_blobs(admin, "personal:alice", "alice") == []
+    admin_alice_blobs = await repo.list_subject_archive_blobs(admin, None, "alice")
+    assert [b.source_id for b in admin_alice_blobs] == ["src_v10_old_conv"]
+    self_alice_blobs = await repo.list_subject_archive_blobs(alice, None, "alice")
+    assert {b.source_id for b in self_alice_blobs} == {
+        "src_v10_old_conv",
+        "src_v10_personal_alice",
+    }
+
+    # 5. 13-table cascade_erase_subject: admin global erase spares personal blob & active key,
+    #    then personal erase destroys final blob AND crypto-shreds Alice's active key,
+    #    while Bob's blob and active key remain 100% intact.
+    admin_erased = await repo.cascade_erase_subject(admin, None, "alice")
+    assert admin_erased["archive_blobs"] == 1
+    assert admin_erased["destroyed_keys"] == 0  # personal:alice still has an archived blob!
+    assert await repo.get_cold_archive_blobs(alice, ["src_v10_old_conv"]) == {}
+    assert "src_v10_personal_alice" in await repo.get_cold_archive_blobs(
+        alice, ["src_v10_personal_alice"]
+    )
+    assert await repo.get_active_subject_key(alice, "alice") is not None
+
+    alice_personal_erased = await repo.cascade_erase_subject(alice, "personal:alice", "alice")
+    assert alice_personal_erased["archive_blobs"] == 1
+    assert alice_personal_erased["destroyed_keys"] == 1
+    assert await repo.get_cold_archive_blobs(alice, ["src_v10_personal_alice"]) == {}
+    assert await repo.get_active_subject_key(alice, "alice") is None
+    shredded_k2 = await repo.get_subject_key_by_id(alice, "skey_alice_v2")
+    assert shredded_k2 is not None
+    assert shredded_k2.status == SubjectKeyStatus.DESTROYED
+    assert shredded_k2.wrapped_dek == ""
+    assert shredded_k2.dek_nonce == ""
+
+    # Bob's blob & active key untouched
+    assert "src_v10_new_tool" in await repo.get_cold_archive_blobs(bob, ["src_v10_new_tool"])
+    bob_active = await repo.get_active_subject_key(bob, "bob")
+    assert bob_active is not None and bob_active.id == "skey_bob_v1"
+
+    # Clean up Bob completely
+    bob_erased = await repo.cascade_erase_subject(bob, "team:archive_eng", "bob")
+    assert bob_erased["archive_blobs"] == 1
+    assert bob_erased["destroyed_keys"] == 1
+    assert await repo.get_active_subject_key(bob, "bob") is None
+    assert await repo.get_cold_archive_blobs(bob, ["src_v10_new_tool"]) == {}
+
+    # 6. Atomic new_subject_key persistence inside mark_source_archived auto-increments key_version
+    src_bob_atomic = MemorySource(
+        id="src_v10_bob_atomic",
+        tenant_id="tenant_v10_archive",
+        space_id="team:archive_eng",
+        subject_id="bob",
+        content="Bob atomic key rotation archive content",
+        content_hash=hashlib.md5(b"Bob atomic key rotation archive content").hexdigest(),
+        visibility=Visibility.TEAM,
+        extract_status=ExtractStatus.DONE,
+    )
+    await repo.save_source(bob, src_bob_atomic)
+    atomic_key = SubjectKeyRecord(
+        id="skey_bob_atomic_v2",
+        tenant_id="tenant_v10_archive",
+        subject_id_hash=bob_hash,
+        key_version=1,
+        kms_provider="local",
+        kek_id="master-v1",
+        wrapped_dek="YXRvbWljX2Rlaw==",
+        dek_nonce="YXRvbWljX25vbmNl",
+    )
+    atomic_blob = ColdArchiveBlob(
+        source_id="src_v10_bob_atomic",
+        tenant_id="tenant_v10_archive",
+        space_id="team:archive_eng",
+        subject_id="bob",
+        object_key=f"memohub/tenant_v10_archive/team%3Aarchive_eng/{bob_hash}/src_v10_bob_atomic.mha1",
+        archive_uri=(
+            f"s3://memohub-test/memohub/tenant_v10_archive/team%3Aarchive_eng/"
+            f"{bob_hash}/src_v10_bob_atomic.mha1"
+        ),
+        key_id="skey_bob_atomic_v2",
+        ciphertext_sha256="7" * 64,
+        plaintext_sha256="8" * 64,
+        plaintext_bytes=len(src_bob_atomic.content.encode("utf-8")),
+        ciphertext_bytes=len(src_bob_atomic.content.encode("utf-8")) + 32,
+    )
+    assert (
+        await repo.mark_source_archived(
+            admin,
+            atomic_blob,
+            placeholder="[ARCHIVED:src_v10_bob_atomic]",
+            new_subject_key=atomic_key,
+        )
+        is True
+    )
+    bob_v2 = await repo.get_active_subject_key(bob, "bob")
+    assert bob_v2 is not None
+    assert bob_v2.id == "skey_bob_atomic_v2"
+    assert bob_v2.key_version == 2
+    bob_cleanup = await repo.cascade_erase_subject(bob, "team:archive_eng", "bob")
+    assert bob_cleanup["archive_blobs"] == 1
+    assert bob_cleanup["destroyed_keys"] == 1
+
+
 async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_bitemporal_and_hybrid_search(repo, dim)
     await assert_zero_acl_and_cross_tenant_leakage(repo, dim)
@@ -5368,3 +5868,4 @@ async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_light_graph_and_erasure_contract(repo, dim)
     await assert_dream_consolidation_and_erasure_contract(repo, dim)
     await assert_reflect_provenance_acl_and_erasure_contract(repo, dim)
+    await assert_v10_subject_keys_and_cold_archive_contract(repo, dim)

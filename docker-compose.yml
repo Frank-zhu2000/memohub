@@ -36,6 +36,21 @@ services:
       MEMOHUB_EMBEDDING_API_KEY: ${MEMOHUB_EMBEDDING_API_KEY:-}
       MEMOHUB_EMBEDDING_MODEL: ${MEMOHUB_EMBEDDING_MODEL:-BAAI/bge-m3}
       MEMOHUB_EMBEDDING_DIM: ${MEMOHUB_EMBEDDING_DIM:-1024}
+      MEMOHUB_ENABLE_REDIS: ${MEMOHUB_ENABLE_REDIS:-false}
+      MEMOHUB_REDIS_URL: ${MEMOHUB_REDIS_URL:-}
+      MEMOHUB_KMS_PROVIDER: ${MEMOHUB_KMS_PROVIDER:-local}
+      MEMOHUB_KMS_MASTER_KEY: ${MEMOHUB_KMS_MASTER_KEY:-}
+      MEMOHUB_KMS_KEY_ID: ${MEMOHUB_KMS_KEY_ID:-master-v1}
+      MEMOHUB_KMS_HTTP_URL: ${MEMOHUB_KMS_HTTP_URL:-}
+      MEMOHUB_KMS_HTTP_TOKEN: ${MEMOHUB_KMS_HTTP_TOKEN:-}
+      MEMOHUB_ENABLE_ARCHIVE: ${MEMOHUB_ENABLE_ARCHIVE:-false}
+      MEMOHUB_ARCHIVE_S3_ENDPOINT: ${MEMOHUB_ARCHIVE_S3_ENDPOINT:-}
+      MEMOHUB_ARCHIVE_S3_REGION: ${MEMOHUB_ARCHIVE_S3_REGION:-us-east-1}
+      MEMOHUB_ARCHIVE_S3_BUCKET: ${MEMOHUB_ARCHIVE_S3_BUCKET:-}
+      MEMOHUB_ARCHIVE_S3_ACCESS_KEY: ${MEMOHUB_ARCHIVE_S3_ACCESS_KEY:-}
+      MEMOHUB_ARCHIVE_S3_SECRET_KEY: ${MEMOHUB_ARCHIVE_S3_SECRET_KEY:-}
+      MEMOHUB_ARCHIVE_S3_PREFIX: ${MEMOHUB_ARCHIVE_S3_PREFIX:-memohub}
+      MEMOHUB_ARCHIVE_S3_PATH_STYLE: ${MEMOHUB_ARCHIVE_S3_PATH_STYLE:-true}
     ports:
       - "127.0.0.1:${MEMOHUB_PORT:-8765}:8765"
     healthcheck:
@@ -87,6 +102,39 @@ services:
     ports:
       - "127.0.0.1:${MEMOHUB_PROXY_PORT:-8767}:8767"
 
+  redis:
+    image: redis:7-alpine
+    profiles: ["enterprise"]
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:${MEMOHUB_REDIS_PORT:-6379}:6379"
+    volumes:
+      - memohub_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    profiles: ["enterprise"]
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MEMOHUB_MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MEMOHUB_MINIO_ROOT_PASSWORD:-minioadmin123}
+    ports:
+      - "127.0.0.1:${MEMOHUB_MINIO_PORT:-9000}:9000"
+      - "127.0.0.1:${MEMOHUB_MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - memohub_miniodata:/data
+
 volumes:
   memohub_pgdata:
     name: memohub_pgdata
+  memohub_redisdata:
+    name: memohub_redisdata
+  memohub_miniodata:
+    name: memohub_miniodata

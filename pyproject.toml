@@ -9,6 +9,7 @@ description = "Unified governable memory platform for multi-harness personal, te
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "cryptography>=43.0.0",
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
     "pydantic>=2.9.0",
@@ -25,6 +26,7 @@ personal = [
 team = [
     "psycopg[binary,pool]>=3.2.0",
     "pgvector>=0.3.6",
+    "redis>=5.2.0",
 ]
 dev = [
     "pytest>=8.3.0",

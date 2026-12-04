@@ -21,6 +21,7 @@ from memohub.exceptions import ConflictError, EmbeddingDimensionError
 from memohub.models import (
     AclEntry,
     AclPermission,
+    ColdArchiveBlob,
     EntityRecord,
     ExtractStatus,
     FactType,
@@ -36,8 +37,10 @@ from memohub.models import (
     SlotValueType,
     SpaceKind,
     SpaceRecord,
+    SubjectKeyRecord,
     UserProfile,
     Visibility,
+    compute_subject_key_hash,
 )
 from memohub.storage.base import StorageRepository
 from memohub.storage.postgres_repo import PostgresRepository, render_postgres_migration_sql
@@ -59,6 +62,8 @@ _TENANT_TABLES = (
     "review_queue",
     "entities",
     "memory_links",
+    "subject_keys",
+    "cold_archive_blobs",
 )
 
 
@@ -256,12 +261,28 @@ def test_postgres_migration_sql_has_parity_tables_rls_and_indexes() -> None:
     assert "WHERE external_ref IS NULL AND deleted_at IS NULL" in ddl
     assert "WHERE deleted_at IS NULL" in ddl
 
+    assert len(_TENANT_TABLES) == 13
+    assert PostgresRepository._TENANT_TABLES == _TENANT_TABLES
     for table in _TENANT_TABLES:
         assert re.search(rf"CREATE TABLE IF NOT EXISTS {table}\b", ddl), table
         assert f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY" in ddl
         assert f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY" in ddl
         assert f"CREATE POLICY {table}_tenant_isolation ON {table}" in ddl
         assert ddl.count("current_setting('app.tenant_id', true)") >= len(_TENANT_TABLES)
+
+    # subject_keys MUST NEVER persist plaintext subject_id column
+    skey_match = re.search(
+        r"CREATE TABLE IF NOT EXISTS subject_keys\s*\((.*?)\);",
+        ddl,
+        flags=re.DOTALL,
+    )
+    assert skey_match is not None
+    skey_body = skey_match.group(1)
+    assert "subject_id_hash TEXT NOT NULL" in skey_body
+    assert not re.search(r"(?m)^\s*subject_id\s+TEXT\b", skey_body)
+    assert "idx_subject_keys_lookup" in ddl
+    assert "idx_cold_archive_tenant_space_subj" in ddl
+    assert "idx_cold_archive_tenant_subj" in ddl
 
     with pytest.raises(ValueError):
         render_postgres_migration_sql(0)
@@ -288,13 +309,13 @@ def test_docker_compose_uses_named_volume_and_no_host_bind_mount() -> None:
 
 
 async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -> None:
-    # All 44 abstract methods of StorageRepository must be concrete on PostgresRepository
+    # All 52 abstract methods of StorageRepository must be concrete on PostgresRepository
     abstract_methods = {
         name
         for name, val in inspect.getmembers(StorageRepository)
         if getattr(val, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 44
+    assert len(abstract_methods) == 52
     for method_name in abstract_methods:
         impl = getattr(PostgresRepository, method_name)
         assert impl is not getattr(StorageRepository, method_name)
@@ -369,11 +390,13 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     pool.next_rowcount = 1
     await repo.cascade_erase_subject(boss_admin, None, "alice")
     delete_sqls = [sql for sql, _ in pool.executed if "DELETE FROM" in sql]
-    assert len(delete_sqls) == 9
+    assert len(delete_sqls) == 10
     assert any("DELETE FROM memory_slots" in sql for sql in delete_sqls)
     assert any("DELETE FROM review_queue" in sql for sql in delete_sqls)
     assert any("DELETE FROM memory_links" in sql for sql in delete_sqls)
     assert any("DELETE FROM entities" in sql for sql in delete_sqls)
+    assert any("DELETE FROM cold_archive_blobs" in sql for sql in delete_sqls)
+    assert any("UPDATE subject_keys" in sql for sql, _ in pool.executed)
     assert any(
         "DELETE FROM memory_revisions" in sql and "FROM memory_slots" in sql
         for sql in delete_sqls
@@ -543,6 +566,8 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
         "reviews": 2,
         "memory_links": 2,
         "entities": 2,
+        "archive_blobs": 2,
+        "destroyed_keys": 2,
     }
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_rls",))
     _assert_sql_placeholders_balanced(pool)
@@ -3168,6 +3193,246 @@ async def test_postgres_get_provenance_source_acl_and_restricted_write_helper() 
         "uri:mem://team/eng/sec",
     )
     assert pool.executed == []
+
+
+async def test_postgres_v10_subject_keys_cold_archive_and_13_table_erasure() -> None:
+    """Verify PG RLS tenant binding, SQL pushdown, concurrency locks, and 13-table erasure."""
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    now = datetime(2026, 12, 4, 15, 0, tzinfo=UTC)
+    alice = RequestContext(
+        tenant_id="t_v10", user_id="alice", agent_id="agent_a", roles=["member"]
+    )
+    owner_u = RequestContext(
+        tenant_id="t_v10", user_id="owner_u", agent_id="agent_o", roles=["owner"]
+    )
+    admin = RequestContext(
+        tenant_id="t_v10", user_id="boss", agent_id="agent_admin", roles=["admin"]
+    )
+    other_tenant = RequestContext(
+        tenant_id="t_other", user_id="mallory", agent_id="agent_m", roles=["admin"]
+    )
+    alice_hash = compute_subject_key_hash("t_v10", "alice")
+
+    # 1. create_subject_key uses advisory lock, auto-increments key_version, rejects cross-tenant
+    k1 = SubjectKeyRecord(
+        id="skey_pg_1",
+        tenant_id="t_v10",
+        subject_id_hash=alice_hash,
+        key_version=1,
+        kms_provider="local",
+        kek_id="master-v1",
+        wrapped_dek="d3JhcA==",
+        dek_nonce="bm9uY2U=",
+        created_at=now,
+    )
+    with pytest.raises(PermissionError):
+        await repo.create_subject_key(other_tenant, k1)
+    assert pool.executed == []
+
+    pool.fetchone_queue.extend(
+        [
+            {"max_ver": 2},
+            {
+                "id": "skey_pg_1",
+                "tenant_id": "t_v10",
+                "subject_id_hash": alice_hash,
+                "key_version": 3,
+                "kms_provider": "local",
+                "kek_id": "master-v1",
+                "wrapped_dek": "d3JhcA==",
+                "dek_nonce": "bm9uY2U=",
+                "status": "active",
+                "created_at": now,
+                "destroyed_at": None,
+            },
+        ]
+    )
+    created = await repo.create_subject_key(alice, k1)
+    assert created.key_version == 3
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_v10",))
+    assert any("pg_advisory_xact_lock" in sql for sql, _ in pool.executed)
+    insert_sql, insert_params = next(
+        (sql, params) for sql, params in pool.executed if "INSERT INTO subject_keys" in sql
+    )
+    assert insert_params[3] == 3
+    _assert_sql_placeholders_balanced(pool)
+
+    # RLS InsufficientPrivilege on subject_keys maps to PermissionError
+    def _raise_skey_rls(sql: str, _params: Any) -> None:
+        if "INSERT INTO subject_keys" in sql:
+            raise psycopg.errors.InsufficientPrivilege("rls violation")
+
+    pool.executed.clear()
+    pool.fetchone_queue.append({"max_ver": 0})
+    pool.on_execute = _raise_skey_rls
+    try:
+        with pytest.raises(PermissionError):
+            await repo.create_subject_key(alice, k1)
+    finally:
+        pool.on_execute = None
+
+    # 2. get_active_subject_key, get_subject_key_by_id, destroy_subject_keys
+    pool.executed.clear()
+    pool.fetchone_queue.append(
+        {
+            "id": "skey_pg_1",
+            "tenant_id": "t_v10",
+            "subject_id_hash": alice_hash,
+            "key_version": 3,
+            "kms_provider": "local",
+            "kek_id": "master-v1",
+            "wrapped_dek": "d3JhcA==",
+            "dek_nonce": "bm9uY2U=",
+            "status": "active",
+            "created_at": now,
+            "destroyed_at": None,
+        }
+    )
+    active = await repo.get_active_subject_key(alice, "alice")
+    assert active is not None and active.id == "skey_pg_1"
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_v10",))
+    assert alice_hash in pool.executed[1][1]
+    _assert_sql_placeholders_balanced(pool)
+
+    pool.executed.clear()
+    pool.fetchone_queue.append(None)
+    assert await repo.get_subject_key_by_id(alice, "skey_missing") is None
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_v10",))
+    _assert_sql_placeholders_balanced(pool)
+
+    # Unauthorized non-admin cannot destroy another subject's keys
+    with pytest.raises(PermissionError):
+        await repo.destroy_subject_keys(alice, "bob")
+
+    pool.executed.clear()
+    pool.next_rowcount = 1
+    assert await repo.destroy_subject_keys(admin, "alice") == 1
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_v10",))
+    upd_sql, upd_params = pool.executed[1]
+    assert "UPDATE subject_keys" in upd_sql
+    assert "wrapped_dek = ''" in upd_sql and "dek_nonce = ''" in upd_sql
+    assert "status = 'destroyed'" in upd_sql
+    assert alice_hash in upd_params
+    _assert_sql_placeholders_balanced(pool)
+
+    # 3. list_archivable_sources checks owner/admin & pushes JSONB offloaded predicate
+    pool.executed.clear()
+    pool.fetchone_queue.append({"kind": "team", "owner_id": "owner_u"})
+    with pytest.raises(PermissionError):
+        await repo.list_archivable_sources(alice, "team:eng")
+
+    pool.executed.clear()
+    pool.fetchone_queue.append({"kind": "team", "owner_id": "owner_u"})
+    pool.fetchall_queue.append([])
+    rows = await repo.list_archivable_sources(
+        owner_u, "team:eng", older_than_days=14, include_offloaded=True, limit=25
+    )
+    assert rows == []
+    list_sql, _ = pool.executed[2]
+    assert "NOT EXISTS" in list_sql and "cold_archive_blobs" in list_sql
+    assert "s.extract_status = 'done'" in list_sql
+    assert "s.metadata_json -> 'offloaded'" in list_sql
+    _assert_sql_placeholders_balanced(pool)
+
+    # 4. mark_source_archived uses FOR UPDATE, returns False when concurrently erased,
+    #    merges metadata without touching content_hash
+    blob = ColdArchiveBlob(
+        source_id="src_pg_1",
+        tenant_id="t_v10",
+        space_id="team:eng",
+        subject_id="alice",
+        object_key="memohub/t_v10/team%3Aeng/h/src_pg_1.mha1",
+        archive_uri="s3://bucket/memohub/t_v10/team%3Aeng/h/src_pg_1.mha1",
+        key_id="skey_pg_1",
+        ciphertext_sha256="a" * 64,
+        plaintext_sha256="b" * 64,
+        plaintext_bytes=120,
+        ciphertext_bytes=152,
+        archived_at=now,
+    )
+    pool.executed.clear()
+    pool.fetchone_queue.extend([{"kind": "team", "owner_id": "owner_u"}, None])
+    assert (
+        await repo.mark_source_archived(owner_u, blob, placeholder="[ARCHIVED:src_pg_1]") is False
+    )
+    assert "FOR UPDATE" in pool.executed[2][0]
+    assert not any("INSERT INTO cold_archive_blobs" in sql for sql, _ in pool.executed)
+    _assert_sql_placeholders_balanced(pool)
+
+    pool.executed.clear()
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "owner_u"},
+            {"id": "src_pg_1", "subject_id": "alice", "metadata_json": {"origin": "hook"}},
+        ]
+    )
+    assert (
+        await repo.mark_source_archived(owner_u, blob, placeholder="[ARCHIVED:src_pg_1]") is True
+    )
+    upd_src_sql, upd_src_params = next(
+        (sql, params) for sql, params in pool.executed if "UPDATE memory_sources" in sql
+    )
+    assert "content_hash" not in upd_src_sql
+    assert upd_src_params[0] == "[ARCHIVED:src_pg_1]"
+    assert isinstance(upd_src_params[1], Jsonb)
+    assert upd_src_params[1].obj["origin"] == "hook"
+    assert upd_src_params[1].obj["archived"] is True
+    assert upd_src_params[1].obj["archive_key_id"] == "skey_pg_1"
+    _assert_sql_placeholders_balanced(pool)
+
+    # 5. get_cold_archive_blobs & list_subject_archive_blobs
+    pool.executed.clear()
+    pool.fetchall_queue.append(
+        [
+            {
+                "source_id": blob.source_id,
+                "tenant_id": blob.tenant_id,
+                "space_id": blob.space_id,
+                "subject_id": blob.subject_id,
+                "object_key": blob.object_key,
+                "archive_uri": blob.archive_uri,
+                "key_id": blob.key_id,
+                "ciphertext_sha256": blob.ciphertext_sha256,
+                "plaintext_sha256": blob.plaintext_sha256,
+                "plaintext_bytes": blob.plaintext_bytes,
+                "ciphertext_bytes": blob.ciphertext_bytes,
+                "archived_at": blob.archived_at,
+            }
+        ]
+    )
+    got_map = await repo.get_cold_archive_blobs(owner_u, ["src_pg_1"])
+    assert list(got_map.keys()) == ["src_pg_1"]
+    _assert_sql_placeholders_balanced(pool)
+
+    # Unauthorized caller gets [] without querying blobs
+    pool.executed.clear()
+    pool.fetchone_queue.append({"kind": "team", "owner_id": "owner_u"})
+    assert await repo.list_subject_archive_blobs(alice, "team:eng", "bob") == []
+    assert not any("FROM cold_archive_blobs" in sql for sql, _ in pool.executed)
+
+    # Admin global list excludes personal spaces
+    pool.executed.clear()
+    pool.fetchall_queue.append([])
+    assert await repo.list_subject_archive_blobs(admin, None, "alice") == []
+    list_blob_sql, _ = pool.executed[1]
+    assert "FROM cold_archive_blobs" in list_blob_sql
+    assert "LEFT(cold_archive_blobs.space_id, 9) != 'personal:'" in list_blob_sql
+    _assert_sql_placeholders_balanced(pool)
+
+    # 6. cascade_erase_subject skips destroying subject_keys when remaining_blobs > 0
+    pool.executed.clear()
+    pool.fetchone_queue.extend([{"kind": "team", "owner_id": "owner_u"}, {"cnt": 1}])
+    pool.next_rowcount = 1
+    partial_counts = await repo.cascade_erase_subject(admin, "team:eng", "alice")
+    assert partial_counts["archive_blobs"] == 1
+    assert partial_counts["destroyed_keys"] == 0
+    assert not any("UPDATE subject_keys" in sql for sql, _ in pool.executed)
+    _assert_sql_placeholders_balanced(pool)
 
 
 @pytest.mark.postgres

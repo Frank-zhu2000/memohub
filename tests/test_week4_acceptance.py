@@ -138,6 +138,7 @@ def test_cli_thin_shell_ast_boundary() -> None:
         "sqlite3",
         "sqlite_vec",
         "psycopg",
+        "redis",
         "jieba",
     )
 

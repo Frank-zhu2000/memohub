@@ -70,5 +70,30 @@ class Settings(BaseSettings):
     # Tool-log symbolic offloading (v0.3-M4)
     offload_threshold_chars: int = Field(default=8000, ge=256)
 
+    # Enterprise Redis Hot Cache & Distributed Lock (v1.0-M1; opt-in, fail-fast when enabled)
+    enable_redis: bool = False
+    redis_url: str = ""
+    redis_cache_ttl_s: int = Field(default=120, ge=1)
+    redis_lock_ttl_ms: int = Field(default=30000, ge=500)
+
+    # Enterprise Envelope KMS & S3/MinIO Cold Archive (v1.0-M1; opt-in, fail-fast when enabled)
+    kms_provider: Literal["local", "http"] = "local"
+    kms_master_key: str = ""
+    kms_key_id: str = "master-v1"
+    kms_http_url: str = ""
+    kms_http_token: str = ""
+    kms_timeout_s: float = Field(default=10.0, gt=0.0)
+
+    enable_archive: bool = False
+    archive_s3_endpoint: str = ""
+    archive_s3_region: str = "us-east-1"
+    archive_s3_bucket: str = ""
+    archive_s3_access_key: str = ""
+    archive_s3_secret_key: str = ""
+    archive_s3_prefix: str = "memohub"
+    archive_s3_path_style: bool = True
+    archive_after_days: int = Field(default=30, ge=0)
+    archive_timeout_s: float = Field(default=30.0, gt=0.0)
+
 
 settings = Settings()

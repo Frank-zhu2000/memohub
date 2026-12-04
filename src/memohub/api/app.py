@@ -2,13 +2,13 @@
 
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import uvicorn
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field, ValidationError
 from pydantic.json_schema import models_json_schema
 
@@ -556,9 +556,20 @@ async def recall(
     description=(
         "Query visibility-bucketed `entities`, `memory_links`, and compact authorized memory "
         "nodes in `space_id` via SQL-pushed tenant isolation, four-tier ACL, and optional "
-        "bi-temporal `as_of` filtering (`hops` in `0..2`)."
+        "bi-temporal `as_of` filtering (`hops` in `0..2`). Supports `format=json` (default) "
+        "and `format=mermaid` (`text/vnd.mermaid` escaped `flowchart LR` view)."
     ),
-    responses={401: _ERR_401, 422: _ERR_422},
+    responses={
+        200: {
+            "content": {
+                "text/vnd.mermaid": {
+                    "schema": {"type": "string"},
+                }
+            }
+        },
+        401: _ERR_401,
+        422: _ERR_422,
+    },
 )
 async def query_graph(
     space_id: str,
@@ -569,7 +580,22 @@ async def query_graph(
     hops: Annotated[int, Query(ge=0, le=2)] = 1,
     as_of: Annotated[datetime | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
-) -> GraphQueryResponse:
+    output_format: Annotated[Literal["json", "mermaid"], Query(alias="format")] = "json",
+) -> Any:
+    if output_format == "mermaid":
+        mermaid_text = await engine.query_graph_mermaid(
+            ctx,
+            space_id,
+            entity=entity,
+            memory_id=memory_id,
+            hops=hops,
+            as_of=as_of,
+            limit=limit,
+        )
+        return PlainTextResponse(
+            content=mermaid_text,
+            media_type="text/vnd.mermaid; charset=utf-8",
+        )
     return await engine.query_graph(
         ctx,
         space_id,

@@ -67,5 +67,8 @@ class Settings(BaseSettings):
     dream_min_facts: int = Field(default=3, ge=2)
     dream_decay_half_life_days: float = Field(default=30.0, gt=0.0)
 
+    # Tool-log symbolic offloading (v0.3-M4)
+    offload_threshold_chars: int = Field(default=8000, ge=256)
+
 
 settings = Settings()

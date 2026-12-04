@@ -1071,6 +1071,25 @@ def test_cli_doctor_reports_dream_background_flags(
     assert "interval_s=900.0" in human_out
 
 
+def test_cli_doctor_reports_offload_threshold_chars(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify doctor --json reports offload_threshold_chars default and env override."""
+    _isolate_env(monkeypatch, tmp_path)
+    monkeypatch.delenv("MEMOHUB_OFFLOAD_THRESHOLD_CHARS", raising=False)
+
+    assert cli.main(["doctor", "--json"]) == 0
+    default_report = json.loads(capsys.readouterr().out)
+    assert default_report["offload_threshold_chars"] == 8000
+
+    monkeypatch.setenv("MEMOHUB_OFFLOAD_THRESHOLD_CHARS", "12000")
+    assert cli.main(["doctor", "--json"]) == 0
+    custom_report = json.loads(capsys.readouterr().out)
+    assert custom_report["offload_threshold_chars"] == 12000
+
+
 def test_cli_dream_pure_http_success_error_redaction_and_proxy_bypass(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

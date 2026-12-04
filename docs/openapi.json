@@ -678,7 +678,7 @@
           "version": {
             "description": "MemoHub package version string.",
             "examples": [
-              "0.2.0"
+              "0.3.0"
             ],
             "title": "Version",
             "type": "string"
@@ -3507,7 +3507,7 @@
     "description": "MemoHub unified memory middleware featuring Single Core Dual Profile (Personal SQLite + sqlite-vec + jieba FTS5 + local Markdown projection, and Team/Infra PostgreSQL + pgvector + Chinese FTS + FORCE RLS), WriteGuard PII/injection defense, DB-backed per-user extraction buffer, bi-temporal `as_of` replay, four-tier ACL, progressive `mem://` URI views, and Mem0 v1/v3 compatibility.",
     "summary": "Unified governable memory platform (Personal SQLite & Team/Infra PostgreSQL)",
     "title": "MemoHub Core API",
-    "version": "0.2.0"
+    "version": "0.3.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -5848,7 +5848,7 @@
     },
     "/v1/spaces/{space_id}/graph": {
       "get": {
-        "description": "Query visibility-bucketed `entities`, `memory_links`, and compact authorized memory nodes in `space_id` via SQL-pushed tenant isolation, four-tier ACL, and optional bi-temporal `as_of` filtering (`hops` in `0..2`).",
+        "description": "Query visibility-bucketed `entities`, `memory_links`, and compact authorized memory nodes in `space_id` via SQL-pushed tenant isolation, four-tier ACL, and optional bi-temporal `as_of` filtering (`hops` in `0..2`). Supports `format=json` (default) and `format=mermaid` (`text/vnd.mermaid` escaped `flowchart LR` view).",
         "operationId": "query_graph_v1_spaces__space_id__graph_get",
         "parameters": [
           {
@@ -5934,6 +5934,20 @@
             }
           },
           {
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "default": "json",
+              "enum": [
+                "json",
+                "mermaid"
+              ],
+              "title": "Format",
+              "type": "string"
+            }
+          },
+          {
             "in": "header",
             "name": "x-tenant-id",
             "required": false,
@@ -5970,6 +5984,11 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GraphQueryResponse"
+                }
+              },
+              "text/vnd.mermaid": {
+                "schema": {
+                  "type": "string"
                 }
               }
             },

@@ -9,6 +9,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+from memohub.exceptions import InvalidInputError
 from memohub.models import (
     AclEntry,
     EntityRecord,
@@ -192,6 +193,55 @@ def build_observation_uri(
     if space_slug == "team" or space_slug.startswith("team/"):
         return f"mem://{space_slug}/observations/{obs_id}.md"
     return f"mem://team/{space_slug}/observations/{obs_id}.md"
+
+
+def _validate_ref_uri_segment(value: str, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise InvalidInputError(f"{field_name} must be a non-empty string")
+    cleaned = value.strip()
+    if (
+        cleaned in {".", ".."}
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "\x00" in cleaned
+    ):
+        raise InvalidInputError(f"Invalid {field_name} for ref URI: {value!r}")
+    return cleaned
+
+
+def build_ref_uri(
+    space_id: str,
+    visibility: Visibility,
+    *,
+    user_id: str,
+    agent_id: str,
+    uri_hint: str | None,
+    source_id: str,
+) -> str:
+    """Build the canonical ``mem://`` offloaded reference URI preserving 4-tier ACL prefixes."""
+    clean_sid = _validate_ref_uri_segment(source_id, "source_id")
+    vis = Visibility(visibility)
+    if space_id == "personal" or space_id.startswith("personal:"):
+        clean_uid = _validate_ref_uri_segment(user_id, "user_id")
+        return f"mem://personal/{clean_uid}/refs/{clean_sid}.md"
+    if vis == Visibility.RESTRICTED:
+        bucket = normalize_restricted_uri_bucket(uri_hint or "mem://")
+        if bucket == "mem://":
+            return f"mem://refs/{clean_sid}.md"
+        return f"{bucket.rstrip('/')}/refs/{clean_sid}.md"
+    if vis == Visibility.PRIVATE:
+        clean_uid = _validate_ref_uri_segment(user_id, "user_id")
+        return f"mem://private/{clean_uid}/refs/{clean_sid}.md"
+    if vis == Visibility.AGENT:
+        clean_aid = _validate_ref_uri_segment(agent_id, "agent_id")
+        return f"mem://agent/{clean_aid}/refs/{clean_sid}.md"
+    space_slug = re.sub(r"/+", "/", space_id.replace("\\", "/").replace(":", "/")).strip("/")
+    if not space_slug:
+        return f"mem://team/refs/{clean_sid}.md"
+    if space_slug == "team" or space_slug.startswith("team/"):
+        return f"mem://{space_slug}/refs/{clean_sid}.md"
+    return f"mem://team/{space_slug}/refs/{clean_sid}.md"
 
 
 def validate_slot_write_preconditions(ctx: RequestContext, slot: MemorySlot) -> None:

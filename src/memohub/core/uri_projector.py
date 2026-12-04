@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import unicodedata
 import uuid
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -16,6 +17,8 @@ from memohub.core.slot_service import validate_slot_key
 from memohub.exceptions import InvalidInputError
 from memohub.models import (
     FactType,
+    GraphQueryResponse,
+    LinkType,
     MemoryItem,
     MemoryLayer,
     MemorySlot,
@@ -42,6 +45,132 @@ _WINDOWS_INVALID_CHARS = ("/", "\\", ":", "\x00", "<", ">", '"', "|", "?", "*")
 _PROFILE_URI_RE = re.compile(
     r"^mem://(?:personal/[^/]+/)?(?:profile/)?(?:static|dynamic|persona)\.md\Z"
 )
+_MERMAID_ESCAPE_TABLE = str.maketrans(
+    {
+        "#": "#35;",
+        '"': "#quot;",
+        "[": "#91;",
+        "]": "#93;",
+        "(": "#40;",
+        ")": "#41;",
+        "{": "#123;",
+        "}": "#125;",
+        "<": "#60;",
+        ">": "#62;",
+        ";": "#59;",
+        "|": "#124;",
+        "`": "#96;",
+        "%": "#37;",
+        "\\": "#92;",
+    }
+)
+_ALLOWED_MERMAID_LINK_TYPES = frozenset(lt.value for lt in LinkType)
+_BACKTICK_RUN_RE = re.compile(r"`+")
+
+
+def _safe_markdown_fence(content: str) -> str:
+    """Return a backtick code fence strictly longer than any backtick run in content."""
+    runs = [len(match.group(0)) for match in _BACKTICK_RUN_RE.finditer(content)]
+    return "`" * max(3, (max(runs) + 1) if runs else 3)
+
+
+def _escape_mermaid_label(text: str, *, max_len: int = 72) -> str:
+    """Sanitize and single-pass escape text for safe embedding inside Mermaid node labels."""
+    raw = str(text) if text is not None else ""
+    cleaned_chars = [
+        " "
+        if (
+            ch in ("\r", "\n", "\t")
+            or ord(ch) < 32
+            or ord(ch) == 127
+            or unicodedata.category(ch) in {"Cc", "Cf"}
+        )
+        else ch
+        for ch in raw
+    ]
+    cleaned = re.sub(r"\s+", " ", "".join(cleaned_chars)).strip()
+    while cleaned.startswith("%%"):
+        cleaned = cleaned[2:].lstrip()
+    if max_len > 0 and len(cleaned) > max_len:
+        if max_len > 3:
+            cleaned = cleaned[: max_len - 3].rstrip() + "..."
+        else:
+            cleaned = cleaned[:max_len]
+    escaped = cleaned.translate(_MERMAID_ESCAPE_TABLE)
+    return escaped if escaped else "-"
+
+
+def render_graph_mermaid(
+    graph: GraphQueryResponse,
+    *,
+    node_entity_ids: dict[str, list[str]] | None = None,
+) -> str:
+    """Render an ACL-filtered GraphQueryResponse as an escaped deterministic flowchart LR."""
+    if not graph.entities and not graph.nodes:
+        return "flowchart LR\n    %% empty authorized graph\n"
+
+    lines: list[str] = ["flowchart LR"]
+
+    entity_alias: dict[str, str] = {}
+    for ent in sorted(graph.entities, key=lambda e: (e.canonical_name, e.id)):
+        if ent.id in entity_alias:
+            continue
+        alias = f"E{len(entity_alias) + 1}"
+        entity_alias[ent.id] = alias
+        lines.append(f'    {alias}["Entity: {_escape_mermaid_label(ent.name)}"]')
+
+    node_alias: dict[str, str] = {}
+    for node in sorted(graph.nodes, key=lambda n: n.id):
+        if node.id in node_alias:
+            continue
+        alias = f"M{len(node_alias) + 1}"
+        node_alias[node.id] = alias
+        lines.append(f'    {alias}["{_escape_mermaid_label(node.content)}"]')
+
+    mention_edges: set[tuple[int, int]] = set()
+    seen_mem_edges: set[tuple[str, str, str]] = set()
+    valid_links = [
+        lnk
+        for lnk in graph.links
+        if lnk.from_memory_id in node_alias
+        and lnk.to_memory_id in node_alias
+        and lnk.link_type.value in _ALLOWED_MERMAID_LINK_TYPES
+    ]
+    valid_links.sort(
+        key=lambda lnk: (
+            int(node_alias[lnk.from_memory_id][1:]),
+            int(node_alias[lnk.to_memory_id][1:]),
+            lnk.link_type.value,
+            lnk.id,
+        )
+    )
+    for lnk in valid_links:
+        src_a = node_alias[lnk.from_memory_id]
+        dst_a = node_alias[lnk.to_memory_id]
+        rel = lnk.link_type.value
+        edge_key = (src_a, dst_a, rel)
+        if edge_key not in seen_mem_edges:
+            seen_mem_edges.add(edge_key)
+            lines.append(f"    {src_a} -->|{rel}| {dst_a}")
+        if lnk.entity_id and lnk.entity_id in entity_alias:
+            e_num = int(entity_alias[lnk.entity_id][1:])
+            mention_edges.add((e_num, int(src_a[1:])))
+            mention_edges.add((e_num, int(dst_a[1:])))
+
+    if node_entity_ids:
+        for nid, eids in node_entity_ids.items():
+            if nid not in node_alias:
+                continue
+            m_num = int(node_alias[nid][1:])
+            for eid in eids:
+                if eid in entity_alias:
+                    e_num = int(entity_alias[eid][1:])
+                    mention_edges.add((e_num, m_num))
+
+    for e_num, m_num in sorted(mention_edges):
+        lines.append(f"    E{e_num} -.->|mentions| M{m_num}")
+
+    return "\n".join(lines) + "\n"
 
 
 def _is_canonical_personal_space(space_id: str, subject_id: str) -> bool:
@@ -103,6 +232,15 @@ class UriProjector:
     def is_profile_uri(normalized_uri: str) -> bool:
         """Return True if normalized_uri points to a virtual profile Markdown leaf."""
         return _PROFILE_URI_RE.fullmatch(normalized_uri) is not None
+
+    @classmethod
+    def is_graph_uri(cls, uri: str) -> bool:
+        """Return True if uri points to a virtual graph.md Mermaid view (rejects traversal)."""
+        normalized = cls.normalize_uri(uri)
+        return normalized == "mem://graph.md" or normalized.endswith("/graph.md")
+
+    _escape_mermaid_label = staticmethod(_escape_mermaid_label)
+    render_graph_mermaid = staticmethod(render_graph_mermaid)
 
     @classmethod
     def _match_scope(cls, target_uri: str, item_uri: str) -> bool:
@@ -452,6 +590,23 @@ class UriProjector:
                         lines.append(f"- 派生父记忆 (Parents): {parent_list}")
             lines.append("")
             lines.append(m.text)
+            if bool(m.attrs.get("offloaded")) and sources:
+                primary_sid = m.attrs.get("offload_source_id")
+                ordered_sources = sorted(
+                    sources,
+                    key=lambda s: (0 if s.id == primary_sid else 1, s.occurred_at, s.id),
+                )
+                for src in ordered_sources:
+                    fence = _safe_markdown_fence(src.content)
+                    lines.extend(
+                        [
+                            "",
+                            f"### Offloaded Source Content (`{src.id}`)",
+                            f"{fence}text",
+                            src.content,
+                            fence,
+                        ]
+                    )
             blocks.append("\n".join(lines))
 
         for s in scoped_slots:
@@ -525,7 +680,10 @@ class UriProjector:
             lines = [f"## {ft}"]
             for m in grouped[ft]:
                 date_str = m.valid_from.strftime("%Y-%m-%d")
-                preview = m.summary_l0.strip() or m.text.strip()[:80]
+                if bool(m.attrs.get("offloaded")):
+                    preview = m.text.strip() or m.summary_l0.strip()
+                else:
+                    preview = m.summary_l0.strip() or m.text.strip()[:80]
                 lines.append(f"- `{m.id[:8]}` (`{ft}`, {date_str}): {preview}")
             sections.append("\n".join(lines))
         if slot_list:
@@ -637,6 +795,39 @@ class UriProjector:
             f"- source_ids: {sources_str}",
             "",
             item.text,
+            "",
+        ]
+        return "\n".join(lines)
+
+    @staticmethod
+    def render_ref_md(source: MemorySource, summary_item: MemoryItem) -> str:
+        """Render canonical UTF-8 Markdown + YAML frontmatter for an offloaded L0 reference."""
+        fence = _safe_markdown_fence(source.content)
+        lines = [
+            "---",
+            f"source_id: {source.id}",
+            f"memory_id: {summary_item.id}",
+            f"subject_id: {summary_item.user_id}",
+            f"space_id: {summary_item.space_id}",
+            f"visibility: {summary_item.visibility.value}",
+            f"kind: {source.kind}",
+            f"uri_path: {summary_item.uri_path}",
+            f"occurred_at: {source.occurred_at.isoformat()}",
+            f"pii_redacted: {str(source.pii_redacted).lower()}",
+            f"offload_chars: {len(source.content)}",
+            f"offload_lines: {len(source.content.splitlines())}",
+            "source_of_truth: memohub_db",
+            "---",
+            "",
+            f"# Offloaded Reference: {source.id}",
+            "",
+            "## Summary",
+            summary_item.text,
+            "",
+            "## Content",
+            f"{fence}text",
+            source.content,
+            fence,
             "",
         ]
         return "\n".join(lines)
@@ -845,6 +1036,47 @@ class UriProjector:
                     existing.unlink(missing_ok=True)
         return sorted(written)
 
+    def sync_personal_refs_md(
+        self,
+        space_id: str,
+        user_id: str,
+        ref_pairs: list[tuple[MemoryItem, MemorySource]],
+    ) -> list[Path]:
+        """Atomically project Personal offloaded refs to personal/{user_id}/refs/{source_id}.md."""
+        if not self.enable_local_md:
+            return []
+        personal_dir = self._safe_personal_dir(user_id)
+        refs_dir = (personal_dir / "refs").resolve()
+        if refs_dir.parent != personal_dir:
+            raise InvalidInputError(f"Resolved refs dir escapes personal dir: {user_id!r}")
+
+        active_pairs = [
+            (item, src)
+            for item, src in ref_pairs
+            if item.status == MemoryStatus.ACTIVE
+            and item.valid_to is None
+            and item.space_id == space_id
+            and item.user_id == user_id
+            and src.deleted_at is None
+            and src.space_id == space_id
+        ]
+        written: list[Path] = []
+        active_files: set[str] = set()
+        for item, src in active_pairs:
+            safe_id = self._validate_safe_filename_stem(src.id)
+            ref_path = (refs_dir / f"{safe_id}.md").resolve()
+            if ref_path.parent != refs_dir:
+                raise InvalidInputError(f"Reference path escapes personal refs dir: {src.id!r}")
+            self._atomic_write_text(ref_path, self.render_ref_md(src, item))
+            active_files.add(ref_path.name)
+            written.append(ref_path)
+
+        if refs_dir.is_dir():
+            for existing in refs_dir.glob("*.md"):
+                if existing.name not in active_files:
+                    existing.unlink(missing_ok=True)
+        return sorted(written)
+
     def sync_personal_workspace(
         self,
         profile: UserProfile | None,
@@ -852,6 +1084,7 @@ class UriProjector:
         subject_id: str,
         space_id: str,
         slots: list[MemorySlot] | None = None,
+        ref_pairs: list[tuple[MemoryItem, MemorySource]] | None = None,
     ) -> list[Path]:
         """Atomically project Personal profile + active L0/L1/category memories to local .md."""
         if not self.enable_local_md:
@@ -916,6 +1149,9 @@ class UriProjector:
 
         if slots is not None:
             written.extend(self.sync_personal_slots(subject_id, space_id, slots))
+
+        if ref_pairs is not None and (ref_pairs or (personal_dir / "refs").is_dir()):
+            written.extend(self.sync_personal_refs_md(space_id, subject_id, ref_pairs))
 
         return sorted(written)
 

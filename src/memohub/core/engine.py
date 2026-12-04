@@ -89,6 +89,7 @@ from memohub.models import (
 from memohub.storage.base import (
     StorageRepository,
     build_observation_uri,
+    build_ref_uri,
     compute_entity_owner_scope,
     effective_review_policy,
     eval_subject_erase_access,
@@ -306,12 +307,31 @@ class MemoHubEngine:
             occurred_at = occurred_at.astimezone(UTC)
 
         operation_id = f"op_{uuid.uuid4().hex[:12]}"
+        source_id = f"src_{uuid.uuid4().hex[:12]}"
         content_hash = hashlib.md5(guarded.sanitized_text.encode("utf-8")).hexdigest()
         source_metadata = dict(req.metadata)
+        source_metadata.pop("offloaded", None)
+        source_metadata.pop("offload_uri", None)
+        source_metadata.pop("offload_chars", None)
         source_metadata["actor_user_id"] = ctx.user_id
         source_metadata["actor_roles"] = list(ctx.roles)
+        should_offload = (req.kind.strip().lower() == "tool_log") or (
+            len(guarded.sanitized_text) > self.cfg.offload_threshold_chars
+        )
+        if should_offload:
+            ref_uri = build_ref_uri(
+                space_id,
+                req.visibility,
+                user_id=subject,
+                agent_id=ctx.agent_id,
+                uri_hint=req.uri_hint,
+                source_id=source_id,
+            )
+            source_metadata["offloaded"] = True
+            source_metadata["offload_uri"] = ref_uri
+            source_metadata["offload_chars"] = len(guarded.sanitized_text)
         source = MemorySource(
-            id=f"src_{uuid.uuid4().hex[:12]}",
+            id=source_id,
             tenant_id=ctx.tenant_id,
             space_id=space_id,
             subject_id=subject,
@@ -1953,7 +1973,7 @@ class MemoHubEngine:
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
         )
 
-    async def query_graph(
+    async def _query_graph_with_entity_map(
         self,
         ctx: RequestContext,
         space_id: str,
@@ -1963,8 +1983,7 @@ class MemoHubEngine:
         hops: int = 1,
         as_of: datetime | None = None,
         limit: int = 50,
-    ) -> GraphQueryResponse:
-        """Query authorized relational light-graph subgraph with SQL ACL & bi-temporal as_of."""
+    ) -> tuple[GraphQueryResponse, dict[str, list[str]]]:
         if isinstance(hops, bool) or not isinstance(hops, int) or hops < 0 or hops > 2:
             raise InvalidInputError(f"hops must be between 0 and 2, got {hops!r}")
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 200:
@@ -1982,13 +2001,67 @@ class MemoHubEngine:
             as_of=normalized_as_of,
             limit=limit,
         )
-        return GraphQueryResponse(
+        node_entity_ids: dict[str, list[str]] = {}
+        for item in items:
+            raw_eids = item.attrs.get("entity_ids")
+            if isinstance(raw_eids, list):
+                eids = [eid for eid in raw_eids if isinstance(eid, str) and eid]
+                if eids:
+                    node_entity_ids[item.id] = eids
+        graph = GraphQueryResponse(
             space_id=space_id,
             hops=hops,
             entities=entities,
             links=links,
             nodes=[GraphNodeSummary.from_memory_item(m) for m in items],
         )
+        return graph, node_entity_ids
+
+    async def query_graph(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        entity: str | None = None,
+        memory_id: str | None = None,
+        hops: int = 1,
+        as_of: datetime | None = None,
+        limit: int = 50,
+    ) -> GraphQueryResponse:
+        """Query authorized relational light-graph subgraph with SQL ACL & bi-temporal as_of."""
+        graph, _ = await self._query_graph_with_entity_map(
+            ctx,
+            space_id,
+            entity=entity,
+            memory_id=memory_id,
+            hops=hops,
+            as_of=as_of,
+            limit=limit,
+        )
+        return graph
+
+    async def query_graph_mermaid(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        entity: str | None = None,
+        memory_id: str | None = None,
+        hops: int = 1,
+        as_of: datetime | None = None,
+        limit: int = 50,
+    ) -> str:
+        """Query authorized light-graph subgraph and render escaped Mermaid flowchart LR."""
+        graph, node_entity_ids = await self._query_graph_with_entity_map(
+            ctx,
+            space_id,
+            entity=entity,
+            memory_id=memory_id,
+            hops=hops,
+            as_of=as_of,
+            limit=limit,
+        )
+        return self.projector.render_graph_mermaid(graph, node_entity_ids=node_entity_ids)
 
     @staticmethod
     def _resolve_profile_target(
@@ -2043,6 +2116,43 @@ class MemoHubEngine:
         as_of: datetime | None = None,
     ) -> str:
         normalized = self.projector.normalize_uri(uri)
+        normalized_as_of = _normalize_utc(as_of) if as_of is not None else None
+
+        if self.projector.is_graph_uri(normalized):
+            namespace_allowed = True
+            if normalized.startswith("mem://personal/"):
+                parts = normalized[len("mem://personal/") :].split("/")
+                if len(parts) < 2 or parts[0] != ctx.user_id:
+                    namespace_allowed = False
+            elif normalized.startswith("mem://private/"):
+                parts = normalized[len("mem://private/") :].split("/")
+                if len(parts) < 2 or parts[0] != ctx.user_id:
+                    namespace_allowed = False
+            elif normalized.startswith("mem://agent/"):
+                parts = normalized[len("mem://agent/") :].split("/")
+                if len(parts) < 2 or parts[0] != ctx.agent_id:
+                    namespace_allowed = False
+
+            if namespace_allowed:
+                graph, node_entity_ids = await self._query_graph_with_entity_map(
+                    ctx, space_id, hops=2, as_of=normalized_as_of
+                )
+            else:
+                graph = GraphQueryResponse(space_id=space_id, hops=2)
+                node_entity_ids = {}
+
+            if tier == UriTier.L0:
+                return (
+                    f"# Light Graph ({space_id})\n"
+                    f"entities={len(graph.entities)}, "
+                    f"links={len(graph.links)}, "
+                    f"nodes={len(graph.nodes)}"
+                )
+            mermaid = self.projector.render_graph_mermaid(
+                graph, node_entity_ids=node_entity_ids
+            )
+            return f"# Light Graph ({space_id})\n\n```mermaid\n{mermaid.rstrip()}\n```\n"
+
         if self.projector.is_profile_uri(normalized):
             target_subject = self._resolve_profile_target(space_id, normalized, ctx) or ctx.user_id
             profile = await self.repo.get_profile(ctx, space_id, target_subject)
@@ -2065,7 +2175,6 @@ class MemoHubEngine:
                 else normalized[: -len(".overview.md")]
             )
 
-        normalized_as_of = _normalize_utc(as_of) if as_of is not None else None
         items = await self.repo.list_by_uri(
             ctx, space_id, query_prefix, as_of=normalized_as_of
         )
@@ -2086,6 +2195,26 @@ class MemoHubEngine:
             slots=scoped_slots,
         )
 
+    async def _collect_personal_ref_pairs(
+        self, ctx: RequestContext, space_id: str, subject_id: str
+    ) -> list[tuple[MemoryItem, MemorySource]]:
+        ref_items = await self.repo.list_by_uri(
+            ctx, space_id, f"mem://personal/{subject_id}/refs/"
+        )
+        pairs: list[tuple[MemoryItem, MemorySource]] = []
+        for item in ref_items:
+            if not bool(item.attrs.get("offloaded")):
+                continue
+            prov_sources = await self.repo.get_provenance(ctx, item.id)
+            target_sid = item.attrs.get("offload_source_id")
+            matched_src = next(
+                (s for s in prov_sources if s.id == target_sid),
+                prov_sources[0] if prov_sources else None,
+            )
+            if matched_src is not None:
+                pairs.append((item, matched_src))
+        return pairs
+
     async def _sync_space_workspace_unlocked(
         self, ctx: RequestContext, space_id: str, subject_id: str
     ) -> None:
@@ -2094,8 +2223,14 @@ class MemoHubEngine:
         )
         current_profile = await self.repo.get_profile(ctx, space_id, subject_id)
         active_slots = await self.repo.list_slots(ctx, space_id, subject_id=subject_id)
+        ref_pairs = await self._collect_personal_ref_pairs(ctx, space_id, subject_id)
         self.projector.sync_personal_workspace(
-            current_profile, active_items, subject_id, space_id, slots=active_slots
+            current_profile,
+            active_items,
+            subject_id,
+            space_id,
+            slots=active_slots,
+            ref_pairs=ref_pairs,
         )
 
     async def _resync_personal_projection_if_exists(self, ctx: RequestContext) -> None:
@@ -2227,8 +2362,14 @@ class MemoHubEngine:
                 ctx, space_id, subject_id, limit=500
             )
             active_slots = await self.repo.list_slots(ctx, space_id, subject_id=subject_id)
+            ref_pairs = await self._collect_personal_ref_pairs(ctx, space_id, subject_id)
             synced_paths = self.projector.sync_personal_workspace(
-                saved_profile, active_items, subject_id, space_id, slots=active_slots
+                saved_profile,
+                active_items,
+                subject_id,
+                space_id,
+                slots=active_slots,
+                ref_pairs=ref_pairs,
             )
             return MdSyncResponse(
                 profile=saved_profile,
@@ -2338,8 +2479,9 @@ class MemoHubEngine:
         )
         current_profile = await self.repo.get_profile(ctx, space_id, subject)
         active_slots = await self.repo.list_slots(ctx, space_id, subject_id=subject)
+        ref_pairs = await self._collect_personal_ref_pairs(ctx, space_id, subject)
         self.projector.sync_personal_workspace(
-            current_profile, active_items, subject, space_id
+            current_profile, active_items, subject, space_id, ref_pairs=ref_pairs
         )
         self.projector.sync_personal_slots(subject, space_id, active_slots)
 

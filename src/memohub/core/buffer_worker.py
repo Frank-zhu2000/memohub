@@ -11,6 +11,7 @@ import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -24,6 +25,7 @@ from memohub.models import (
     EntityRecord,
     ExtractedFact,
     ExtractStatus,
+    FactType,
     LinkType,
     MemoryItem,
     MemoryLayer,
@@ -43,6 +45,7 @@ from memohub.models import (
 )
 from memohub.storage.base import (
     StorageRepository,
+    build_ref_uri,
     compute_entity_owner_scope,
     effective_review_policy,
     normalize_entity_name,
@@ -66,6 +69,71 @@ def _fact_md5(text: str) -> str:
     """Canonicalize fact text and compute its MD5 digest for L1 deduplication."""
     canonical = re.sub(r"\s+", " ", text.strip().lower())
     return hashlib.md5(canonical.encode("utf-8")).hexdigest()
+
+
+def _collapse_preview_line(line: str, max_chars: int) -> str:
+    compact = re.sub(r"\s+", " ", line).strip()
+    if len(compact) <= max_chars:
+        return compact
+    if max_chars <= 3:
+        return compact[:max_chars]
+    return compact[: max_chars - 3].rstrip() + "..."
+
+
+def _is_offload_source(source: MemorySource, threshold_chars: int) -> bool:
+    """Return True when an L0 source must be symbolically offloaded instead of LLM-extracted."""
+    return (
+        source.kind.strip().lower() == "tool_log"
+        or bool(source.metadata.get("offloaded"))
+        or len(source.content) > threshold_chars
+    )
+
+
+def _build_offload_summary(source: MemorySource) -> tuple[str, str]:
+    """Deterministically build a compact <=360-char index summary and <=120-char L0 abstract."""
+    text = source.content or ""
+    all_lines = text.splitlines()
+    line_count = len(all_lines)
+    char_count = len(text)
+    non_empty = [re.sub(r"\s+", " ", ln).strip() for ln in all_lines if ln.strip()]
+    kind_label = (source.kind or "tool_log").strip() or "tool_log"
+
+    header = f"[offloaded:{kind_label}] {line_count} lines, {char_count} chars (ref={source.id})"
+    if not non_empty:
+        compact = f"{header}."
+        return compact[:360], compact[:120]
+
+    first_preview = _collapse_preview_line(non_empty[0], 108)
+    if len(non_empty) == 1:
+        compact = f"{header} | preview: {first_preview}"
+    else:
+        last_preview = _collapse_preview_line(non_empty[-1], 108)
+        compact = f"{header} | head: {first_preview} | tail: {last_preview}"
+
+    if len(compact) > 360:
+        compact = compact[:357].rstrip() + "..."
+
+    l0 = (
+        f"[{kind_label}] {line_count} lines, {char_count} chars: "
+        f"{_collapse_preview_line(non_empty[0], 64)}"
+    )
+    if len(l0) > 120:
+        l0 = l0[:117].rstrip() + "..."
+    return compact, l0
+
+
+@dataclass(frozen=True)
+class _PreparedOffload:
+    source: MemorySource
+    visibility: Visibility
+    user_id: str
+    agent_id: str
+    ref_uri: str
+    compact_summary: str
+    summary_l0: str
+    content_hash: str
+    route_to_review: bool
+    existing_match: MemoryItem | None
 
 
 def extract_bounded_entities(
@@ -597,51 +665,24 @@ class ExtractionBufferWorker:
             return 0, False
 
         trusted_ids = [s.id for s in trusted]
-        effective_visibility = _strictest_visibility(trusted)
+        offload_sources = [
+            s for s in trusted if _is_offload_source(s, self.cfg.offload_threshold_chars)
+        ]
+        normal_sources = [
+            s for s in trusted if not _is_offload_source(s, self.cfg.offload_threshold_chars)
+        ]
+        normal_ids = [s.id for s in normal_sources]
+
+        effective_visibility = (
+            _strictest_visibility(normal_sources)
+            if normal_sources
+            else _strictest_visibility(trusted)
+        )
         item_user_id = (
             actor_ctx.user_id if effective_visibility == Visibility.PRIVATE else subject_id
         )
         try:
             # --- Phase 1: Read-only prep + external LLM/Embedding calls (no DB write mutations) ---
-            raw_existing_items = await self.repo.list_active_memories_for_subject(
-                actor_ctx, space_id, item_user_id, limit=100
-            )
-            existing_items = [
-                m for m in raw_existing_items if m.layer == MemoryLayer.L1_FACT
-            ][:50]
-            index_to_item: dict[int, MemoryItem] = {
-                idx: item for idx, item in enumerate(existing_items, start=1)
-            }
-            existing_indexed = [(idx, item.text) for idx, item in index_to_item.items()]
-
-            active_slots = sorted(
-                await self.repo.list_slots(actor_ctx, space_id, subject_id=item_user_id),
-                key=lambda s: s.slot_key,
-            )[:50]
-            index_to_slot: dict[int, MemorySlot] = {
-                idx: slot for idx, slot in enumerate(active_slots, start=1)
-            }
-            existing_slot_tuples = [
-                (idx, slot.slot_key, slot.value, slot.value_type.value)
-                for idx, slot in index_to_slot.items()
-            ]
-
-            combined_text = "\n".join(s.content for s in trusted)
-            batch_valid_from = max(_ensure_utc(s.occurred_at) for s in trusted)
-            if existing_slot_tuples and _router_accepts_existing_slots(self.router):
-                result = await self.router.extract_facts_and_profile(
-                    combined_text,
-                    existing_indexed,
-                    reference_time=batch_valid_from,
-                    existing_slots=existing_slot_tuples,
-                )
-            else:
-                result = await self.router.extract_facts_and_profile(
-                    combined_text,
-                    existing_indexed,
-                    reference_time=batch_valid_from,
-                )
-
             space = await self.repo.get_space(actor_ctx, space_id)
             if space is not None:
                 is_personal = space.kind == SpaceKind.PERSONAL
@@ -654,116 +695,230 @@ class ExtractionBufferWorker:
                 else False
             )
             actor_is_approver = await self.repo.is_space_approver(actor_ctx, space_id)
-            route_facts_to_review = requires_review(
-                review_policy,
-                effective_visibility,
-                is_slot_conflict=False,
-                actor_is_approver=actor_is_approver,
-                require_self_approval=require_self_approval,
-            )
 
-            # Validate 1..K slot proposals (NEVER directly overwrite memory_slots)
+            index_to_item: dict[int, MemoryItem] = {}
             valid_slot_proposals: list[tuple[MemorySlot, SlotProposal]] = []
-            seen_proposed_slot_keys: set[str] = set()
-            for prop in result.slot_proposals:
-                if (
-                    not isinstance(prop.slot_index, int)
-                    or isinstance(prop.slot_index, bool)
-                    or prop.slot_index not in index_to_slot
-                ):
-                    continue
-                target_slot = index_to_slot[prop.slot_index]
-                if target_slot.slot_key in seen_proposed_slot_keys:
-                    continue
-                if _slot_values_equal(prop.proposed_value, target_slot.value):
-                    continue
-                try:
-                    validate_slot_value(
-                        prop.proposed_value,
-                        target_slot.value_type,
-                        target_slot.schema_spec,
-                    )
-                except InvalidInputError:
-                    logger.warning(
-                        "Dropping invalid LLM slot proposal for slot=%s (type mismatch)",
-                        target_slot.slot_key,
-                    )
-                    continue
-                seen_proposed_slot_keys.add(target_slot.slot_key)
-                valid_slot_proposals.append((target_slot, prop))
-
-            # Validate 1..N integer indices and ignore out-of-range/hallucinated indices.
             invalidation_times: dict[int, datetime] = {}
-            if not route_facts_to_review:
-                for raw_idx in result.invalidate_indices:
-                    if (
-                        isinstance(raw_idx, int)
-                        and not isinstance(raw_idx, bool)
-                        and raw_idx in index_to_item
-                    ):
-                        invalidation_times.setdefault(raw_idx, batch_valid_from)
-                for fact in result.add:
-                    fact_vf = (
-                        _ensure_utc(fact.valid_from)
-                        if fact.valid_from is not None
-                        else batch_valid_from
+            facts_to_reinforce: list[MemoryItem] = []
+            facts_to_insert: list[tuple[str, ExtractedFact]] = []
+            vectors: list[list[float]] = []
+            route_facts_to_review = False
+            should_update_profile = False
+            existing_profile: UserProfile | None = None
+            result = None
+            batch_valid_from = max(_ensure_utc(s.occurred_at) for s in trusted)
+
+            if normal_sources:
+                raw_existing_items = await self.repo.list_active_memories_for_subject(
+                    actor_ctx, space_id, item_user_id, limit=100
+                )
+                existing_items = [
+                    m
+                    for m in raw_existing_items
+                    if m.layer == MemoryLayer.L1_FACT and not bool(m.attrs.get("offloaded"))
+                ][:50]
+                index_to_item = {idx: item for idx, item in enumerate(existing_items, start=1)}
+                existing_indexed = [(idx, item.text) for idx, item in index_to_item.items()]
+
+                active_slots = sorted(
+                    await self.repo.list_slots(actor_ctx, space_id, subject_id=item_user_id),
+                    key=lambda s: s.slot_key,
+                )[:50]
+                index_to_slot: dict[int, MemorySlot] = {
+                    idx: slot for idx, slot in enumerate(active_slots, start=1)
+                }
+                existing_slot_tuples = [
+                    (idx, slot.slot_key, slot.value, slot.value_type.value)
+                    for idx, slot in index_to_slot.items()
+                ]
+
+                combined_text = "\n".join(s.content for s in normal_sources)
+                batch_valid_from = max(_ensure_utc(s.occurred_at) for s in normal_sources)
+                if existing_slot_tuples and _router_accepts_existing_slots(self.router):
+                    result = await self.router.extract_facts_and_profile(
+                        combined_text,
+                        existing_indexed,
+                        reference_time=batch_valid_from,
+                        existing_slots=existing_slot_tuples,
                     )
-                    for raw_idx in fact.supersedes_indices:
+                else:
+                    result = await self.router.extract_facts_and_profile(
+                        combined_text,
+                        existing_indexed,
+                        reference_time=batch_valid_from,
+                    )
+
+                route_facts_to_review = requires_review(
+                    review_policy,
+                    effective_visibility,
+                    is_slot_conflict=False,
+                    actor_is_approver=actor_is_approver,
+                    require_self_approval=require_self_approval,
+                )
+
+                # Validate 1..K slot proposals (NEVER directly overwrite memory_slots)
+                seen_proposed_slot_keys: set[str] = set()
+                for prop in result.slot_proposals:
+                    if (
+                        not isinstance(prop.slot_index, int)
+                        or isinstance(prop.slot_index, bool)
+                        or prop.slot_index not in index_to_slot
+                    ):
+                        continue
+                    target_slot = index_to_slot[prop.slot_index]
+                    if target_slot.slot_key in seen_proposed_slot_keys:
+                        continue
+                    if _slot_values_equal(prop.proposed_value, target_slot.value):
+                        continue
+                    try:
+                        validate_slot_value(
+                            prop.proposed_value,
+                            target_slot.value_type,
+                            target_slot.schema_spec,
+                        )
+                    except InvalidInputError:
+                        logger.warning(
+                            "Dropping invalid LLM slot proposal for slot=%s (type mismatch)",
+                            target_slot.slot_key,
+                        )
+                        continue
+                    seen_proposed_slot_keys.add(target_slot.slot_key)
+                    valid_slot_proposals.append((target_slot, prop))
+
+                # Validate 1..N integer indices and ignore out-of-range/hallucinated indices.
+                if not route_facts_to_review:
+                    for raw_idx in result.invalidate_indices:
                         if (
                             isinstance(raw_idx, int)
                             and not isinstance(raw_idx, bool)
                             and raw_idx in index_to_item
                         ):
-                            invalidation_times[raw_idx] = fact_vf
+                            invalidation_times.setdefault(raw_idx, batch_valid_from)
+                    for fact in result.add:
+                        fact_vf = (
+                            _ensure_utc(fact.valid_from)
+                            if fact.valid_from is not None
+                            else batch_valid_from
+                        )
+                        for raw_idx in fact.supersedes_indices:
+                            if (
+                                isinstance(raw_idx, int)
+                                and not isinstance(raw_idx, bool)
+                                and raw_idx in index_to_item
+                            ):
+                                invalidation_times[raw_idx] = fact_vf
 
-            invalidated_target_ids = {index_to_item[idx].id for idx in invalidation_times}
+                invalidated_target_ids = {index_to_item[idx].id for idx in invalidation_times}
 
-            # Dual-layer L1 MD5 deduplication: within-batch first, then DB active hash lookup.
-            seen_batch_hashes: set[str] = set()
-            deduped_facts: list[tuple[str, ExtractedFact]] = []
-            for fact in result.add:
-                cleaned_text = fact.text.strip()
-                if not cleaned_text:
-                    continue
-                fact_hash = _fact_md5(cleaned_text)
-                if fact_hash in seen_batch_hashes:
-                    continue
-                seen_batch_hashes.add(fact_hash)
-                deduped_facts.append((fact_hash, fact))
+                # Dual-layer L1 MD5 deduplication: within-batch first, then DB active hash lookup.
+                seen_batch_hashes: set[str] = set()
+                deduped_facts: list[tuple[str, ExtractedFact]] = []
+                for fact in result.add:
+                    cleaned_text = fact.text.strip()
+                    if not cleaned_text:
+                        continue
+                    fact_hash = _fact_md5(cleaned_text)
+                    if fact_hash in seen_batch_hashes:
+                        continue
+                    seen_batch_hashes.add(fact_hash)
+                    deduped_facts.append((fact_hash, fact))
 
-            facts_to_reinforce: list[MemoryItem] = []
-            facts_to_insert: list[tuple[str, ExtractedFact]] = []
-            for fact_hash, fact in deduped_facts:
-                existing_match = await self.repo.find_active_by_hash(
-                    actor_ctx, space_id, item_user_id, fact_hash
+                for fact_hash, fact in deduped_facts:
+                    existing_match = await self.repo.find_active_by_hash(
+                        actor_ctx, space_id, item_user_id, fact_hash
+                    )
+                    if (
+                        existing_match is not None
+                        and existing_match.layer == MemoryLayer.L1_FACT
+                        and existing_match.id not in invalidated_target_ids
+                    ):
+                        if not route_facts_to_review:
+                            facts_to_reinforce.append(existing_match)
+                    else:
+                        facts_to_insert.append((fact_hash, fact))
+
+                if facts_to_insert and not route_facts_to_review:
+                    vectors = await self.router.embed([f.text.strip() for _, f in facts_to_insert])
+
+                should_update_profile = (
+                    not route_facts_to_review
+                    and bool(result.profile_static or result.profile_dynamic)
+                    and (
+                        (is_personal and actor_ctx.user_id == subject_id)
+                        or (not is_personal and effective_visibility == Visibility.TEAM)
+                    )
                 )
-                if (
-                    existing_match is not None
-                    and existing_match.layer == MemoryLayer.L1_FACT
-                    and existing_match.id not in invalidated_target_ids
-                ):
-                    if not route_facts_to_review:
-                        facts_to_reinforce.append(existing_match)
-                else:
-                    facts_to_insert.append((fact_hash, fact))
-
-            vectors: list[list[float]] = []
-            if facts_to_insert and not route_facts_to_review:
-                vectors = await self.router.embed([f.text.strip() for _, f in facts_to_insert])
-
-            should_update_profile = (
-                not route_facts_to_review
-                and bool(result.profile_static or result.profile_dynamic)
-                and (
-                    (is_personal and actor_ctx.user_id == subject_id)
-                    or (not is_personal and effective_visibility == Visibility.TEAM)
+                existing_profile = (
+                    await self.repo.get_profile(actor_ctx, space_id, subject_id)
+                    if should_update_profile
+                    else None
                 )
-            )
-            existing_profile = (
-                await self.repo.get_profile(actor_ctx, space_id, subject_id)
-                if should_update_profile
-                else None
-            )
+
+            prepared_offloads: list[_PreparedOffload] = []
+            offload_vectors: dict[str, list[float]] = {}
+            if offload_sources:
+                for src in offload_sources:
+                    src_vis = src.visibility
+                    src_user_id = (
+                        actor_ctx.user_id if src_vis == Visibility.PRIVATE else subject_id
+                    )
+                    src_agent_id = src.agent_id or actor_ctx.agent_id
+                    ref_uri = build_ref_uri(
+                        space_id,
+                        src_vis,
+                        user_id=src_user_id,
+                        agent_id=src_agent_id,
+                        uri_hint=src.uri_hint,
+                        source_id=src.id,
+                    )
+                    compact_summary, summary_l0 = _build_offload_summary(src)
+                    offload_hash = _fact_md5(compact_summary)
+                    route_src_to_review = requires_review(
+                        review_policy,
+                        src_vis,
+                        is_slot_conflict=False,
+                        actor_is_approver=actor_is_approver,
+                        require_self_approval=require_self_approval,
+                    )
+                    matched_existing: MemoryItem | None = None
+                    if not route_src_to_review:
+                        candidate = await self.repo.find_active_by_hash(
+                            actor_ctx, space_id, src_user_id, offload_hash
+                        )
+                        if (
+                            candidate is not None
+                            and candidate.layer == MemoryLayer.L1_FACT
+                            and candidate.visibility == src_vis
+                            and candidate.uri_path == ref_uri
+                        ):
+                            matched_existing = candidate
+                    prepared_offloads.append(
+                        _PreparedOffload(
+                            source=src,
+                            visibility=src_vis,
+                            user_id=src_user_id,
+                            agent_id=src_agent_id,
+                            ref_uri=ref_uri,
+                            compact_summary=compact_summary,
+                            summary_l0=summary_l0,
+                            content_hash=offload_hash,
+                            route_to_review=route_src_to_review,
+                            existing_match=matched_existing,
+                        )
+                    )
+                to_embed_offloads = [
+                    p
+                    for p in prepared_offloads
+                    if not p.route_to_review and p.existing_match is None
+                ]
+                if to_embed_offloads:
+                    raw_offload_vecs = await self.router.embed(
+                        [p.compact_summary for p in to_embed_offloads]
+                    )
+                    offload_vectors = {
+                        p.source.id: vec
+                        for p, vec in zip(to_embed_offloads, raw_offload_vecs, strict=True)
+                    }
 
             # --- Phase 2: Abort before any DB mutations if erasure occurred mid-flight ---
             if self._current_epoch(actor_ctx.tenant_id, space_id, subject_id) != iteration_epoch:
@@ -783,331 +938,440 @@ class ExtractionBufferWorker:
                 )
 
             extractor_model = getattr(self.router, "model_name", self.cfg.llm_model)
-            agent_id = trusted[-1].agent_id or actor_ctx.agent_id
+            agent_id = (
+                normal_sources[-1].agent_id
+                if normal_sources
+                else trusted[-1].agent_id
+            ) or actor_ctx.agent_id
             now = utc_now()
-
-            if valid_slot_proposals:
-                for target_slot, prop in valid_slot_proposals:
-                    slot_review = ReviewItem(
-                        id=f"revq_{uuid.uuid4().hex[:12]}",
-                        tenant_id=actor_ctx.tenant_id,
-                        space_id=space_id,
-                        subject_id=target_slot.subject_id,
-                        kind=ReviewKind.SLOT_UPDATE,
-                        status=ReviewStatus.PENDING,
-                        visibility=target_slot.visibility,
-                        uri_path=target_slot.uri_path,
-                        target_key=target_slot.slot_key,
-                        expected_version=target_slot.version,
-                        payload={
-                            "slot_key": target_slot.slot_key,
-                            "proposed_value": prop.proposed_value,
-                            "value_type": target_slot.value_type.value,
-                            "current_value": target_slot.value,
-                            "schema_spec": (
-                                target_slot.schema_spec.model_dump(mode="json")
-                                if target_slot.schema_spec is not None
-                                else None
-                            ),
-                            "source_ids": trusted_ids,
-                            "reason": prop.reason,
-                            "confidence": float(prop.confidence),
-                        },
-                        submitted_by=actor_ctx.user_id,
-                        submitted_agent_id=agent_id,
-                        created_at=now,
-                    )
-                    await self.repo.create_review(actor_ctx, slot_review)
-
-            if route_facts_to_review:
-                for fact_hash, fact in facts_to_insert:
-                    cleaned_text = fact.text.strip()
-                    provisional_id = f"mem_{uuid.uuid4().hex[:12]}"
-                    valid_from = (
-                        _ensure_utc(fact.valid_from)
-                        if fact.valid_from is not None
-                        else batch_valid_from
-                    )
-                    uri_path = _build_uri(space_id, item_user_id, fact, provisional_id, trusted)
-                    bounded_entities = _extract_bounded_entities(fact, self.guard)
-                    mem_review = ReviewItem(
-                        id=f"revq_{uuid.uuid4().hex[:12]}",
-                        tenant_id=actor_ctx.tenant_id,
-                        space_id=space_id,
-                        subject_id=item_user_id,
-                        kind=ReviewKind.MEMORY_ITEM,
-                        status=ReviewStatus.PENDING,
-                        visibility=effective_visibility,
-                        uri_path=uri_path,
-                        target_key=fact_hash,
-                        payload={
-                            "text": cleaned_text,
-                            "summary_l0": fact.summary_l0.strip() or cleaned_text[:80],
-                            "fact_type": fact.fact_type.value,
-                            "uri_subpath": fact.uri_subpath,
-                            "uri_path": uri_path,
-                            "content_hash": fact_hash,
-                            "valid_from": valid_from.isoformat(),
-                            "mentioned_at": batch_valid_from.isoformat(),
-                            "confidence": float(fact.confidence),
-                            "source_ids": trusted_ids,
-                            "extractor_model": extractor_model,
-                            "prompt_version": self.cfg.prompt_version,
-                            "entities": [name for name, _ in bounded_entities],
-                        },
-                        submitted_by=actor_ctx.user_id,
-                        submitted_agent_id=agent_id,
-                        created_at=now,
-                    )
-                    await self.repo.create_review(actor_ctx, mem_review)
-                await self.repo.mark_sources_status(
-                    trusted_ids, ExtractStatus.DONE, tenant_id=actor_ctx.tenant_id
-                )
-                return 0, False
-
-            invalidated_by_idx: dict[int, MemoryItem] = {}
-            for idx, valid_to_dt in invalidation_times.items():
-                target = index_to_item[idx]
-                invalidated = await self.repo.invalidate_memory(
-                    actor_ctx,
-                    target.id,
-                    valid_to=valid_to_dt,
-                    reason="superseded_by_new_fact",
-                )
-                if invalidated:
-                    invalidated_by_idx[idx] = target
-                else:
-                    logger.warning(
-                        "Failed to invalidate memory=%s (write ACL denied or not active) "
-                        "for tenant=%s space=%s user=%s",
-                        target.id,
-                        actor_ctx.tenant_id,
-                        space_id,
-                        actor_ctx.user_id,
-                    )
-
             written_count = 0
-            for existing_match in facts_to_reinforce:
-                reinforced = await self.repo.reinforce_memory(
-                    actor_ctx, existing_match.id, trusted_ids
-                )
-                if reinforced is None:
-                    logger.warning(
-                        "Failed to reinforce memory=%s (write ACL denied or not active) "
-                        "for tenant=%s space=%s user=%s",
-                        existing_match.id,
-                        actor_ctx.tenant_id,
-                        space_id,
-                        actor_ctx.user_id,
-                    )
-                else:
-                    written_count += 1
+            invalidated_by_idx: dict[int, MemoryItem] = {}
 
-            if facts_to_insert:
-                for (fact_hash, fact), vec in zip(facts_to_insert, vectors, strict=True):
-                    cleaned_text = fact.text.strip()
-                    memory_id = f"mem_{uuid.uuid4().hex[:12]}"
-                    valid_from = (
-                        _ensure_utc(fact.valid_from)
-                        if fact.valid_from is not None
-                        else batch_valid_from
-                    )
-                    item_uri = _build_uri(
-                        space_id, item_user_id, fact, memory_id, trusted
-                    )
-                    bounded_entities = _extract_bounded_entities(fact, self.guard)
-                    entity_uri = (
-                        normalize_restricted_uri_bucket(item_uri)
-                        if effective_visibility == Visibility.RESTRICTED
-                        else item_uri
-                    )
-                    owner_scope = compute_entity_owner_scope(
-                        effective_visibility,
-                        user_id=item_user_id,
-                        agent_id=agent_id,
-                        uri_path=entity_uri,
-                    )
-                    persisted_entities: list[EntityRecord] = []
-                    for display_name, canonical_name in bounded_entities:
-                        ent_rec = EntityRecord(
+            if normal_sources:
+                if valid_slot_proposals:
+                    for target_slot, prop in valid_slot_proposals:
+                        slot_review = ReviewItem(
+                            id=f"revq_{uuid.uuid4().hex[:12]}",
                             tenant_id=actor_ctx.tenant_id,
                             space_id=space_id,
-                            visibility=effective_visibility,
-                            owner_scope=owner_scope,
-                            user_id=item_user_id,
-                            agent_id=agent_id,
-                            uri_path=entity_uri,
-                            name=display_name,
-                            canonical_name=canonical_name,
+                            subject_id=target_slot.subject_id,
+                            kind=ReviewKind.SLOT_UPDATE,
+                            status=ReviewStatus.PENDING,
+                            visibility=target_slot.visibility,
+                            uri_path=target_slot.uri_path,
+                            target_key=target_slot.slot_key,
+                            expected_version=target_slot.version,
+                            payload={
+                                "slot_key": target_slot.slot_key,
+                                "proposed_value": prop.proposed_value,
+                                "value_type": target_slot.value_type.value,
+                                "current_value": target_slot.value,
+                                "schema_spec": (
+                                    target_slot.schema_spec.model_dump(mode="json")
+                                    if target_slot.schema_spec is not None
+                                    else None
+                                ),
+                                "source_ids": normal_ids,
+                                "reason": prop.reason,
+                                "confidence": float(prop.confidence),
+                            },
+                            submitted_by=actor_ctx.user_id,
+                            submitted_agent_id=agent_id,
                             created_at=now,
-                            updated_at=now,
                         )
-                        try:
-                            persisted = await self.repo.upsert_entity(actor_ctx, ent_rec)
-                        except PermissionError:
+                        await self.repo.create_review(actor_ctx, slot_review)
+
+                if route_facts_to_review:
+                    for fact_hash, fact in facts_to_insert:
+                        cleaned_text = fact.text.strip()
+                        provisional_id = f"mem_{uuid.uuid4().hex[:12]}"
+                        valid_from = (
+                            _ensure_utc(fact.valid_from)
+                            if fact.valid_from is not None
+                            else batch_valid_from
+                        )
+                        uri_path = _build_uri(
+                            space_id, item_user_id, fact, provisional_id, normal_sources
+                        )
+                        bounded_entities = _extract_bounded_entities(fact, self.guard)
+                        mem_review = ReviewItem(
+                            id=f"revq_{uuid.uuid4().hex[:12]}",
+                            tenant_id=actor_ctx.tenant_id,
+                            space_id=space_id,
+                            subject_id=item_user_id,
+                            kind=ReviewKind.MEMORY_ITEM,
+                            status=ReviewStatus.PENDING,
+                            visibility=effective_visibility,
+                            uri_path=uri_path,
+                            target_key=fact_hash,
+                            payload={
+                                "text": cleaned_text,
+                                "summary_l0": fact.summary_l0.strip() or cleaned_text[:80],
+                                "fact_type": fact.fact_type.value,
+                                "uri_subpath": fact.uri_subpath,
+                                "uri_path": uri_path,
+                                "content_hash": fact_hash,
+                                "valid_from": valid_from.isoformat(),
+                                "mentioned_at": batch_valid_from.isoformat(),
+                                "confidence": float(fact.confidence),
+                                "source_ids": normal_ids,
+                                "extractor_model": extractor_model,
+                                "prompt_version": self.cfg.prompt_version,
+                                "entities": [name for name, _ in bounded_entities],
+                            },
+                            submitted_by=actor_ctx.user_id,
+                            submitted_agent_id=agent_id,
+                            created_at=now,
+                        )
+                        await self.repo.create_review(actor_ctx, mem_review)
+                else:
+                    for idx, valid_to_dt in invalidation_times.items():
+                        target = index_to_item[idx]
+                        invalidated = await self.repo.invalidate_memory(
+                            actor_ctx,
+                            target.id,
+                            valid_to=valid_to_dt,
+                            reason="superseded_by_new_fact",
+                        )
+                        if invalidated:
+                            invalidated_by_idx[idx] = target
+                        else:
                             logger.warning(
-                                "Failed to upsert entity=%r (write ACL denied) "
+                                "Failed to invalidate memory=%s (write ACL denied or not active) "
                                 "for tenant=%s space=%s user=%s",
-                                canonical_name,
+                                target.id,
                                 actor_ctx.tenant_id,
                                 space_id,
                                 actor_ctx.user_id,
                             )
-                            continue
-                        persisted_entities.append(persisted)
 
-                    item_attrs: dict[str, Any] = (
-                        {
-                            "entity_ids": [e.id for e in persisted_entities],
-                            "entities": [e.canonical_name for e in persisted_entities],
-                        }
-                        if persisted_entities
-                        else {}
-                    )
-                    item = MemoryItem(
-                        id=memory_id,
+                    for existing_match in facts_to_reinforce:
+                        reinforced = await self.repo.reinforce_memory(
+                            actor_ctx, existing_match.id, normal_ids
+                        )
+                        if reinforced is None:
+                            logger.warning(
+                                "Failed to reinforce memory=%s (write ACL denied or not active) "
+                                "for tenant=%s space=%s user=%s",
+                                existing_match.id,
+                                actor_ctx.tenant_id,
+                                space_id,
+                                actor_ctx.user_id,
+                            )
+                        else:
+                            written_count += 1
+
+                    if facts_to_insert:
+                        for (fact_hash, fact), vec in zip(facts_to_insert, vectors, strict=True):
+                            cleaned_text = fact.text.strip()
+                            memory_id = f"mem_{uuid.uuid4().hex[:12]}"
+                            valid_from = (
+                                _ensure_utc(fact.valid_from)
+                                if fact.valid_from is not None
+                                else batch_valid_from
+                            )
+                            item_uri = _build_uri(
+                                space_id, item_user_id, fact, memory_id, normal_sources
+                            )
+                            bounded_entities = _extract_bounded_entities(fact, self.guard)
+                            entity_uri = (
+                                normalize_restricted_uri_bucket(item_uri)
+                                if effective_visibility == Visibility.RESTRICTED
+                                else item_uri
+                            )
+                            owner_scope = compute_entity_owner_scope(
+                                effective_visibility,
+                                user_id=item_user_id,
+                                agent_id=agent_id,
+                                uri_path=entity_uri,
+                            )
+                            persisted_entities: list[EntityRecord] = []
+                            for display_name, canonical_name in bounded_entities:
+                                ent_rec = EntityRecord(
+                                    tenant_id=actor_ctx.tenant_id,
+                                    space_id=space_id,
+                                    visibility=effective_visibility,
+                                    owner_scope=owner_scope,
+                                    user_id=item_user_id,
+                                    agent_id=agent_id,
+                                    uri_path=entity_uri,
+                                    name=display_name,
+                                    canonical_name=canonical_name,
+                                    created_at=now,
+                                    updated_at=now,
+                                )
+                                try:
+                                    persisted = await self.repo.upsert_entity(actor_ctx, ent_rec)
+                                except PermissionError:
+                                    logger.warning(
+                                        "Failed to upsert entity=%r (write ACL denied) "
+                                        "for tenant=%s space=%s user=%s",
+                                        canonical_name,
+                                        actor_ctx.tenant_id,
+                                        space_id,
+                                        actor_ctx.user_id,
+                                    )
+                                    continue
+                                persisted_entities.append(persisted)
+
+                            item_attrs: dict[str, Any] = (
+                                {
+                                    "entity_ids": [e.id for e in persisted_entities],
+                                    "entities": [e.canonical_name for e in persisted_entities],
+                                }
+                                if persisted_entities
+                                else {}
+                            )
+                            item = MemoryItem(
+                                id=memory_id,
+                                tenant_id=actor_ctx.tenant_id,
+                                space_id=space_id,
+                                user_id=item_user_id,
+                                agent_id=agent_id,
+                                visibility=effective_visibility,
+                                uri_path=item_uri,
+                                layer=MemoryLayer.L1_FACT,
+                                fact_type=fact.fact_type,
+                                text=cleaned_text,
+                                summary_l0=fact.summary_l0.strip() or cleaned_text[:80],
+                                content_hash=fact_hash,
+                                attrs=item_attrs,
+                                valid_from=valid_from,
+                                recorded_at=now,
+                                mentioned_at=batch_valid_from,
+                                confidence=fact.confidence,
+                                proof_count=1,
+                                status=MemoryStatus.ACTIVE,
+                                source_ids=normal_ids,
+                                extractor_model=extractor_model,
+                                prompt_version=self.cfg.prompt_version,
+                                version=1,
+                            )
+                            await self.repo.upsert_memory(actor_ctx, item, vec)
+
+                            for ent in persisted_entities:
+                                peer_ids = await self.repo.find_recent_memories_for_entity(
+                                    actor_ctx,
+                                    space_id,
+                                    ent.id,
+                                    exclude_memory_id=item.id,
+                                    limit=5,
+                                )
+                                for peer_id in peer_ids:
+                                    if peer_id == item.id:
+                                        continue
+                                    await self.repo.upsert_memory_link(
+                                        actor_ctx,
+                                        MemoryLink(
+                                            tenant_id=actor_ctx.tenant_id,
+                                            space_id=space_id,
+                                            from_memory_id=item.id,
+                                            to_memory_id=peer_id,
+                                            link_type=LinkType.ENTITY_COOCCURRENCE,
+                                            entity_id=ent.id,
+                                            weight=1.0,
+                                            created_at=now,
+                                        ),
+                                    )
+
+                            seen_causal_targets: set[str] = set()
+                            for raw_idx in fact.causal_parent_indices:
+                                if (
+                                    isinstance(raw_idx, int)
+                                    and not isinstance(raw_idx, bool)
+                                    and raw_idx in index_to_item
+                                ):
+                                    parent = index_to_item[raw_idx]
+                                    if (
+                                        parent.id != item.id
+                                        and parent.id not in seen_causal_targets
+                                    ):
+                                        seen_causal_targets.add(parent.id)
+                                        await self.repo.upsert_memory_link(
+                                            actor_ctx,
+                                            MemoryLink(
+                                                tenant_id=actor_ctx.tenant_id,
+                                                space_id=space_id,
+                                                from_memory_id=item.id,
+                                                to_memory_id=parent.id,
+                                                link_type=LinkType.CAUSAL,
+                                                entity_id="",
+                                                weight=1.0,
+                                                created_at=now,
+                                            ),
+                                        )
+
+                            seen_supersedes_targets: set[str] = set()
+                            for raw_idx in fact.supersedes_indices:
+                                if (
+                                    isinstance(raw_idx, int)
+                                    and not isinstance(raw_idx, bool)
+                                    and raw_idx in invalidated_by_idx
+                                ):
+                                    old_item = invalidated_by_idx[raw_idx]
+                                    if (
+                                        old_item.id != item.id
+                                        and old_item.id not in seen_supersedes_targets
+                                    ):
+                                        seen_supersedes_targets.add(old_item.id)
+                                        await self.repo.upsert_memory_link(
+                                            actor_ctx,
+                                            MemoryLink(
+                                                tenant_id=actor_ctx.tenant_id,
+                                                space_id=space_id,
+                                                from_memory_id=item.id,
+                                                to_memory_id=old_item.id,
+                                                link_type=LinkType.SUPERSEDES,
+                                                entity_id="",
+                                                weight=1.0,
+                                                created_at=now,
+                                            ),
+                                        )
+
+                            written_count += 1
+
+                    if should_update_profile and result is not None:
+                        profile = existing_profile or UserProfile(
+                            tenant_id=actor_ctx.tenant_id,
+                            space_id=space_id,
+                            subject_id=subject_id,
+                        )
+                        profile.static_facts = merge_profile_entries(
+                            profile.static_facts, result.profile_static
+                        )
+                        profile.dynamic_context = merge_profile_entries(
+                            profile.dynamic_context, result.profile_dynamic
+                        )
+                        profile.updated_at = utc_now()
+                        profile.rendered_md = self.projector.render_profile_md(profile)
+                        try:
+                            await self.repo.save_profile(actor_ctx, profile)
+                        except PermissionError:
+                            logger.warning(
+                                "Failed to save profile for subject=%s (write ACL denied) "
+                                "for tenant=%s space=%s user=%s",
+                                subject_id,
+                                actor_ctx.tenant_id,
+                                space_id,
+                                actor_ctx.user_id,
+                            )
+
+            for prep in prepared_offloads:
+                src = prep.source
+                offload_attrs: dict[str, Any] = {
+                    "offloaded": True,
+                    "offload_source_id": src.id,
+                    "offload_chars": len(src.content),
+                    "offload_lines": len(src.content.splitlines()),
+                    "offload_kind": src.kind,
+                }
+                src_occurred = _ensure_utc(src.occurred_at)
+                if prep.route_to_review:
+                    offload_review = ReviewItem(
+                        id=f"revq_{uuid.uuid4().hex[:12]}",
                         tenant_id=actor_ctx.tenant_id,
                         space_id=space_id,
-                        user_id=item_user_id,
-                        agent_id=agent_id,
-                        visibility=effective_visibility,
-                        uri_path=item_uri,
+                        subject_id=prep.user_id,
+                        kind=ReviewKind.MEMORY_ITEM,
+                        status=ReviewStatus.PENDING,
+                        visibility=prep.visibility,
+                        uri_path=prep.ref_uri,
+                        target_key=prep.content_hash,
+                        payload={
+                            "text": prep.compact_summary,
+                            "summary_l0": prep.summary_l0,
+                            "fact_type": FactType.EXPERIENCE.value,
+                            "uri_subpath": "refs",
+                            "uri_path": prep.ref_uri,
+                            "content_hash": prep.content_hash,
+                            "valid_from": src_occurred.isoformat(),
+                            "mentioned_at": src_occurred.isoformat(),
+                            "confidence": 1.0,
+                            "source_ids": [src.id],
+                            "attrs": offload_attrs,
+                            "extractor_model": "symbolic_offload",
+                            "prompt_version": self.cfg.prompt_version,
+                        },
+                        submitted_by=actor_ctx.user_id,
+                        submitted_agent_id=prep.agent_id,
+                        created_at=now,
+                    )
+                    await self.repo.create_review(actor_ctx, offload_review)
+                elif prep.existing_match is not None:
+                    reinforced = await self.repo.reinforce_memory(
+                        actor_ctx, prep.existing_match.id, [src.id]
+                    )
+                    if reinforced is not None:
+                        written_count += 1
+                else:
+                    offload_item = MemoryItem(
+                        id=f"mem_{uuid.uuid4().hex[:12]}",
+                        tenant_id=actor_ctx.tenant_id,
+                        space_id=space_id,
+                        user_id=prep.user_id,
+                        agent_id=prep.agent_id,
+                        visibility=prep.visibility,
+                        uri_path=prep.ref_uri,
                         layer=MemoryLayer.L1_FACT,
-                        fact_type=fact.fact_type,
-                        text=cleaned_text,
-                        summary_l0=fact.summary_l0.strip() or cleaned_text[:80],
-                        content_hash=fact_hash,
-                        attrs=item_attrs,
-                        valid_from=valid_from,
+                        fact_type=FactType.EXPERIENCE,
+                        text=prep.compact_summary,
+                        summary_l0=prep.summary_l0,
+                        content_hash=prep.content_hash,
+                        attrs=offload_attrs,
+                        valid_from=src_occurred,
                         recorded_at=now,
-                        mentioned_at=batch_valid_from,
-                        confidence=fact.confidence,
+                        mentioned_at=src_occurred,
+                        confidence=1.0,
                         proof_count=1,
                         status=MemoryStatus.ACTIVE,
-                        source_ids=trusted_ids,
-                        extractor_model=extractor_model,
+                        source_ids=[src.id],
+                        extractor_model="symbolic_offload",
                         prompt_version=self.cfg.prompt_version,
                         version=1,
                     )
-                    await self.repo.upsert_memory(actor_ctx, item, vec)
-
-                    for ent in persisted_entities:
-                        peer_ids = await self.repo.find_recent_memories_for_entity(
-                            actor_ctx,
-                            space_id,
-                            ent.id,
-                            exclude_memory_id=item.id,
-                            limit=5,
-                        )
-                        for peer_id in peer_ids:
-                            if peer_id == item.id:
-                                continue
-                            await self.repo.upsert_memory_link(
-                                actor_ctx,
-                                MemoryLink(
-                                    tenant_id=actor_ctx.tenant_id,
-                                    space_id=space_id,
-                                    from_memory_id=item.id,
-                                    to_memory_id=peer_id,
-                                    link_type=LinkType.ENTITY_COOCCURRENCE,
-                                    entity_id=ent.id,
-                                    weight=1.0,
-                                    created_at=now,
-                                ),
-                            )
-
-                    seen_causal_targets: set[str] = set()
-                    for raw_idx in fact.causal_parent_indices:
-                        if (
-                            isinstance(raw_idx, int)
-                            and not isinstance(raw_idx, bool)
-                            and raw_idx in index_to_item
-                        ):
-                            parent = index_to_item[raw_idx]
-                            if parent.id != item.id and parent.id not in seen_causal_targets:
-                                seen_causal_targets.add(parent.id)
-                                await self.repo.upsert_memory_link(
-                                    actor_ctx,
-                                    MemoryLink(
-                                        tenant_id=actor_ctx.tenant_id,
-                                        space_id=space_id,
-                                        from_memory_id=item.id,
-                                        to_memory_id=parent.id,
-                                        link_type=LinkType.CAUSAL,
-                                        entity_id="",
-                                        weight=1.0,
-                                        created_at=now,
-                                    ),
-                                )
-
-                    seen_supersedes_targets: set[str] = set()
-                    for raw_idx in fact.supersedes_indices:
-                        if (
-                            isinstance(raw_idx, int)
-                            and not isinstance(raw_idx, bool)
-                            and raw_idx in invalidated_by_idx
-                        ):
-                            old_item = invalidated_by_idx[raw_idx]
-                            if (
-                                old_item.id != item.id
-                                and old_item.id not in seen_supersedes_targets
-                            ):
-                                seen_supersedes_targets.add(old_item.id)
-                                await self.repo.upsert_memory_link(
-                                    actor_ctx,
-                                    MemoryLink(
-                                        tenant_id=actor_ctx.tenant_id,
-                                        space_id=space_id,
-                                        from_memory_id=item.id,
-                                        to_memory_id=old_item.id,
-                                        link_type=LinkType.SUPERSEDES,
-                                        entity_id="",
-                                        weight=1.0,
-                                        created_at=now,
-                                    ),
-                                )
-
+                    await self.repo.upsert_memory(
+                        actor_ctx, offload_item, offload_vectors[src.id]
+                    )
                     written_count += 1
 
-            if should_update_profile:
-                profile = existing_profile or UserProfile(
-                    tenant_id=actor_ctx.tenant_id,
-                    space_id=space_id,
-                    subject_id=subject_id,
-                )
-                profile.static_facts = merge_profile_entries(
-                    profile.static_facts, result.profile_static
-                )
-                profile.dynamic_context = merge_profile_entries(
-                    profile.dynamic_context, result.profile_dynamic
-                )
-                profile.updated_at = utc_now()
-                profile.rendered_md = self.projector.render_profile_md(profile)
-                try:
-                    await self.repo.save_profile(actor_ctx, profile)
-                except PermissionError:
-                    logger.warning(
-                        "Failed to save profile for subject=%s (write ACL denied) "
-                        "for tenant=%s space=%s user=%s",
-                        subject_id,
-                        actor_ctx.tenant_id,
-                        space_id,
-                        actor_ctx.user_id,
-                    )
-
+            has_direct_mutations = (
+                written_count > 0 or bool(invalidated_by_idx) or should_update_profile
+            )
             if (
-                self.cfg.mode == "personal"
+                has_direct_mutations
+                and self.cfg.mode == "personal"
                 and is_personal
                 and _is_canonical_personal_space(space_id, subject_id)
                 and self.projector.enable_local_md
                 and actor_ctx.user_id == subject_id
+                and self._current_epoch(actor_ctx.tenant_id, space_id, subject_id)
+                == iteration_epoch
             ):
                 active_items = await self.repo.list_active_memories_for_subject(
                     actor_ctx, space_id, subject_id, limit=500
                 )
                 current_profile = await self.repo.get_profile(actor_ctx, space_id, subject_id)
+                ref_items = await self.repo.list_by_uri(
+                    actor_ctx, space_id, f"mem://personal/{subject_id}/refs/"
+                )
+                ref_pairs: list[tuple[MemoryItem, MemorySource]] = []
+                for ref_item in ref_items:
+                    if not bool(ref_item.attrs.get("offloaded")):
+                        continue
+                    prov_sources = await self.repo.get_provenance(actor_ctx, ref_item.id)
+                    target_sid = ref_item.attrs.get("offload_source_id")
+                    matched_src = next(
+                        (s for s in prov_sources if s.id == target_sid),
+                        prov_sources[0] if prov_sources else None,
+                    )
+                    if matched_src is not None:
+                        ref_pairs.append((ref_item, matched_src))
                 self.projector.sync_personal_workspace(
-                    current_profile, active_items, subject_id, space_id
+                    current_profile,
+                    active_items,
+                    subject_id,
+                    space_id,
+                    ref_pairs=ref_pairs,
                 )
 
             await self.repo.mark_sources_status(

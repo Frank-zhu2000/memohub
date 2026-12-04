@@ -5848,7 +5848,7 @@
     },
     "/v1/spaces/{space_id}/graph": {
       "get": {
-        "description": "Query visibility-bucketed `entities`, `memory_links`, and compact authorized memory nodes in `space_id` via SQL-pushed tenant isolation, four-tier ACL, and optional bi-temporal `as_of` filtering (`hops` in `0..2`).",
+        "description": "Query visibility-bucketed `entities`, `memory_links`, and compact authorized memory nodes in `space_id` via SQL-pushed tenant isolation, four-tier ACL, and optional bi-temporal `as_of` filtering (`hops` in `0..2`). Supports `format=json` (default) and `format=mermaid` (`text/vnd.mermaid` escaped `flowchart LR` view).",
         "operationId": "query_graph_v1_spaces__space_id__graph_get",
         "parameters": [
           {
@@ -5934,6 +5934,20 @@
             }
           },
           {
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "default": "json",
+              "enum": [
+                "json",
+                "mermaid"
+              ],
+              "title": "Format",
+              "type": "string"
+            }
+          },
+          {
             "in": "header",
             "name": "x-tenant-id",
             "required": false,
@@ -5970,6 +5984,11 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GraphQueryResponse"
+                }
+              },
+              "text/vnd.mermaid": {
+                "schema": {
+                  "type": "string"
                 }
               }
             },

@@ -200,6 +200,7 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
         "rerank_base_url_configured": rerank_url_ok,
         "dream_background_enabled": bool(cfg.dream_interval_s > 0.0),
         "dream_interval_s": float(cfg.dream_interval_s),
+        "offload_threshold_chars": int(cfg.offload_threshold_chars),
         "sqlite_path": cfg.sqlite_path,
         "md_export_dir": cfg.md_export_dir,
         "enable_md_projection": cfg.enable_md_projection,
@@ -407,6 +408,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         f"background_enabled={report['dream_background_enabled']} "
         f"(interval_s={report['dream_interval_s']})"
     )
+    print(f"  Offload limit:  {report['offload_threshold_chars']} chars")
     print(f"  SQLite path:    {report['sqlite_path']}")
     print(f"  MD export dir:  {report['md_export_dir']} (enabled={report['enable_md_projection']})")
     print(f"  Postgres DSN:   {report['postgres_dsn_redacted']}")

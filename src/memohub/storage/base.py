@@ -1,5 +1,7 @@
 """Abstract StorageRepository defining the single-core dual-profile contract."""
 
+import re
+import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from datetime import datetime
@@ -7,8 +9,10 @@ from typing import Any, Literal
 
 from memohub.models import (
     AclEntry,
+    EntityRecord,
     ExtractStatus,
     MemoryItem,
+    MemoryLink,
     MemoryRevision,
     MemorySlot,
     MemorySource,
@@ -24,6 +28,100 @@ from memohub.models import (
     UserProfile,
     Visibility,
 )
+
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_ENTITY_STRIP_CHARS = (
+    " \t\r\n\u3000"
+    "'\"`“”‘’《》「」『』【】〈〉"
+    "()[]{}<>.,;:!?，。；：！？、~*-—–·"
+)
+_ENTITY_MAX_LEN = 120
+_RESTRICTED_LEAF_SUFFIXES = (".md", ".txt", ".json", ".yaml", ".yml", ".log")
+
+
+def normalize_entity_name(name: str) -> str:
+    """Normalize entity display text into a canonical lookup key.
+
+    Steps:
+    1. Apply Unicode NFKC normalization and collapse internal whitespace.
+    2. Strip surrounding whitespace, quotes, brackets, and separating punctuation
+       while preserving meaningful internal tokens (e.g. ``Node.js``, ``C++``, ``C#``).
+    3. Lowercase via ``casefold()`` and cap length at 120 characters.
+    4. Require at least one alphanumeric/CJK character, and minimum length >= 1 for CJK
+       or >= 2 for ASCII/Latin strings; return ``""`` otherwise.
+    """
+    if not isinstance(name, str):
+        return ""
+    normalized = unicodedata.normalize("NFKC", name)
+    collapsed = re.sub(r"\s+", " ", normalized).strip(_ENTITY_STRIP_CHARS)
+    cleaned = collapsed.casefold()
+    if len(cleaned) > _ENTITY_MAX_LEN:
+        cleaned = cleaned[:_ENTITY_MAX_LEN].strip(_ENTITY_STRIP_CHARS)
+    if not cleaned or not any(ch.isalnum() for ch in cleaned):
+        return ""
+    if _CJK_CHAR_RE.search(cleaned) is None and len(cleaned) < 2:
+        return ""
+    return cleaned
+
+
+def normalize_restricted_uri_bucket(uri_path: str) -> str:
+    """Extract the canonical ``mem://`` directory prefix for restricted entity bucketing.
+
+    Leaf files (such as ``*.md``) map to their parent directory, trailing slashes are
+    stripped, ``..`` segments are safely resolved within ``mem://``, and empty or
+    non-``mem://`` inputs fall back to ``"mem://"``.
+    """
+    if not isinstance(uri_path, str):
+        return "mem://"
+    raw = uri_path.strip().replace("\\", "/")
+    if not raw:
+        return "mem://"
+    lowered = raw.lower()
+    if lowered.startswith("mem://"):
+        rest = raw[6:]
+    elif "://" in raw:
+        return "mem://"
+    elif lowered.startswith("mem:"):
+        rest = raw[4:]
+    else:
+        rest = raw
+
+    had_trailing_slash = rest.endswith("/")
+    segments: list[str] = []
+    for seg in rest.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if segments:
+                segments.pop()
+            continue
+        segments.append(seg)
+
+    if not segments:
+        return "mem://"
+    if not had_trailing_slash and segments[-1].lower().endswith(_RESTRICTED_LEAF_SUFFIXES):
+        segments.pop()
+    if not segments:
+        return "mem://"
+    return f"mem://{'/'.join(segments)}"
+
+
+def compute_entity_owner_scope(
+    visibility: Visibility,
+    *,
+    user_id: str,
+    agent_id: str,
+    uri_path: str,
+) -> str:
+    """Compute the visibility-bucket partition key (``owner_scope``) for an entity node."""
+    vis = Visibility(visibility)
+    if vis == Visibility.PRIVATE:
+        return f"user:{user_id}"
+    if vis == Visibility.AGENT:
+        return f"agent:{agent_id}"
+    if vis == Visibility.RESTRICTED:
+        return f"uri:{normalize_restricted_uri_bucket(uri_path)}"
+    return "team"
 
 
 def validate_slot_write_preconditions(ctx: RequestContext, slot: MemorySlot) -> None:
@@ -517,3 +615,52 @@ class StorageRepository(ABC):
         schema_validator: Callable[[MemorySlot, SlotSchemaSpec | None], None] | None = None,
     ) -> ReviewItem | None:
         """Atomically transition a review item and apply/retract materialized memory or slot."""
+
+    @abstractmethod
+    async def upsert_entity(self, ctx: RequestContext, entity: EntityRecord) -> EntityRecord:
+        """Idempotently upsert a visibility-bucketed entity node and bump mention_count."""
+
+    @abstractmethod
+    async def upsert_memory_link(self, ctx: RequestContext, link: MemoryLink) -> MemoryLink:
+        """Idempotently upsert a light-graph edge between two memory items."""
+
+    @abstractmethod
+    async def find_recent_memories_for_entity(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        entity_id: str,
+        *,
+        exclude_memory_id: str | None = None,
+        limit: int = 5,
+    ) -> list[str]:
+        """Return recent authorized active memory IDs linked to entity_id in the same bucket."""
+
+    @abstractmethod
+    async def expand_graph_neighbors(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        seed_memory_ids: list[str],
+        *,
+        hops: int = 1,
+        as_of: datetime | None = None,
+        uri_prefix: str | None = None,
+        filters: RecallFilters | None = None,
+        limit: int = 20,
+    ) -> list[tuple[MemoryItem, int, float]]:
+        """Expand 1-2 hop graph neighbors with per-hop SQL-pushed ACL, filters, and as_of."""
+
+    @abstractmethod
+    async def query_graph(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        entity_name: str | None = None,
+        memory_id: str | None = None,
+        hops: int = 1,
+        as_of: datetime | None = None,
+        limit: int = 50,
+    ) -> tuple[list[EntityRecord], list[MemoryLink], list[MemoryItem]]:
+        """Query authorized subgraph of entities, memory_links, and memory_items via SQL ACL."""

@@ -31,6 +31,7 @@ from memohub.models import (
     AclGrantRequest,
     BusinessEventRequest,
     BusinessEventResponse,
+    GraphQueryResponse,
     MdSyncRequest,
     MdSyncResponse,
     MemoryItem,
@@ -118,6 +119,13 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
         "description": (
             "Space-level `review_policy` configuration and human-in-the-loop `review_queue` "
             "approval, rejection, submitter cancellation, and CAS-guarded retraction."
+        ),
+    },
+    {
+        "name": "graph",
+        "description": (
+            "Visibility-bucketed relational 1-2 hop entity and causal light-graph read queries "
+            "with SQL-pushed ACL and bi-temporal `as_of` filtering."
         ),
     },
     {
@@ -355,7 +363,7 @@ _ERR_422_GUARD: dict[str, Any] = {
 }
 _ERR_503: dict[str, Any] = {
     "model": ErrorResponse,
-    "description": "Missing required cloud LLM or Embedding API configuration.",
+    "description": "Missing required cloud LLM, Embedding, or Rerank API configuration.",
 }
 
 
@@ -508,8 +516,8 @@ async def list_acl(
     summary="Hybrid Vector + Chinese BM25 recall",
     description=(
         "Execute SQL-level ACL-enforced RRF hybrid search (vector similarity + jieba FTS), "
-        "optional fast-path `UserProfile` inclusion, bi-temporal `as_of` replay, and token budget "
-        "assembly with timeout degradation."
+        "optional 1-2 hop light-graph expansion, optional cloud Rerank, fast-path `UserProfile` "
+        "inclusion, bi-temporal `as_of` replay, and token budget assembly with timeout degradation."
     ),
     responses={401: _ERR_401, 422: _ERR_422, 503: _ERR_503},
 )
@@ -520,6 +528,39 @@ async def recall(
     ctx: ContextDep,
 ) -> RecallResponse:
     return await engine.recall(ctx, space_id, req)
+
+
+@app.get(
+    "/v1/spaces/{space_id}/graph",
+    tags=["graph"],
+    response_model=GraphQueryResponse,
+    summary="Query authorized relational light-graph subgraph",
+    description=(
+        "Query visibility-bucketed `entities`, `memory_links`, and compact authorized memory "
+        "nodes in `space_id` via SQL-pushed tenant isolation, four-tier ACL, and optional "
+        "bi-temporal `as_of` filtering (`hops` in `0..2`)."
+    ),
+    responses={401: _ERR_401, 422: _ERR_422},
+)
+async def query_graph(
+    space_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    entity: Annotated[str | None, Query()] = None,
+    memory_id: Annotated[str | None, Query()] = None,
+    hops: Annotated[int, Query(ge=0, le=2)] = 1,
+    as_of: Annotated[datetime | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> GraphQueryResponse:
+    return await engine.query_graph(
+        ctx,
+        space_id,
+        entity=entity,
+        memory_id=memory_id,
+        hops=hops,
+        as_of=as_of,
+        limit=limit,
+    )
 
 
 @app.put(

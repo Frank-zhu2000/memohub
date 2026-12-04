@@ -32,10 +32,10 @@ MemoHub 是面向 **多 Harness × 个人日常 × 团队协作 × 企业 Agent 
 6. **协议合规红线**
    - 仅净室借鉴 `OpenViking` 虚拟目录分层理念，**严禁复制任何 AGPL 代码**。
    - 严禁引入 `memt-1.0`（PolyForm NC）任何代码。
-7. **版本范围红线（v0.1 已完成 / v0.2 已激活）**
-   - **实线已完成（v0.1）**：双模存储、写入守卫、DB-backed `Per-User Buffer` 批抽 + MD5 去重 + UUID→整数映射、双时间轴 `as_of`、双层 User Profile 快路径、向量+中文 BM25 RRF 混合召回、`mem://` L0-L2 & MD 投影、四档 ACL/溯源/级联删除、MCP+Skill、Claude Code Hook、`/compat/mem0`。
-   - **v0.2 范围（已激活）**：结构化槽位 `memory_slot`、业务事件适配器、团队审批流 `review_queue`、轻量零代码 `LLM Proxy`、多 Harness 原生薄壳、固定 Judge 评测。
-   - **虚线禁止提前实现（v0.3~v1.0）**：实体轻图 `entity/memory_link`、Reflect 问答、夜间 Dream 归纳、删除证明报告与 KMS 毁钥。仅允许在接口/文档层面预留扩展位。
+7. **版本范围红线（v0.1 / v0.2 已完成，v0.3 已激活）**
+   - **实线已完成（v0.1.0 & v0.2.0）**：双模存储、写入守卫、DB-backed `Per-User Buffer` 批抽 + MD5 去重 + UUID→整数映射、双时间轴 `as_of`、双层 User Profile 快路径、向量+中文 BM25 RRF 混合召回、`mem://` L0-L2 & MD 投影、四档 ACL/溯源/级联删除、MCP+Skill、Claude Code Hook、`/compat/mem0`、结构化槽位 `memory_slot` + 业务事件适配器、团队审批流 `review_queue` + 一键撤回、轻量零代码 `LLM Proxy`、多 Harness 原生薄壳（Cursor/Codex/OpenCode/AgentScope）、64 题 Q1–Q8 评测与独立固定 Judge。
+   - **v0.3 范围（已激活，M1–M4）**：① 关系型 1–2 跳实体/因果轻图（`entities` & `memory_links`，同可见性桶隔离 + 每跳 SQL ACL 下推，严禁引入 Neo4j/FalkorDB）与可选云端 Rerank；② 同可见性桶异步归纳（`L2_observation`）+ 夜间 Dream 整理 + PG `FOR SHARE` 并发屏障；③ `Reflect` 逐层下钻问答（默认只读 + 整数索引防幻觉引用 + MCP `memory_reflect`）；④ 编码场景超长工具日志符号化卸载（DB 真相源 + `mem://.../refs/*.md` & 本地投影）+ Mermaid 轻图视图 + 96 题 Q1–Q12 评测与 `v0.3.0` 发版。
+   - **虚线禁止提前实现（v1.0）**：Redis 热缓存/分布式锁、对象存储（MinIO/S3/COS）加密归档、被遗忘权 `dry_run` + 删除证明报告与主体 KMS 毁钥、轻量 Web 治理控制台、Helm Chart 与租户配额/成本看板。仅允许在接口/文档层面预留扩展位。
 8. **同级只读参考库查阅原则**
    - 父目录 `..\` 下存放的参考源码库仅作只读参考，**必须按文件名/主题定点精准查阅，严禁全量递归扫描**，严禁修改父目录中任何非 `memohub` 文件。
 

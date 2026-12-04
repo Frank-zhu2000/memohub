@@ -9,7 +9,7 @@ import threading
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -19,10 +19,13 @@ from memohub.exceptions import ConflictError, EmbeddingDimensionError, InvalidIn
 from memohub.models import (
     AclEntry,
     AclPermission,
+    EntityRecord,
     ExtractStatus,
     FactType,
+    LinkType,
     MemoryItem,
     MemoryLayer,
+    MemoryLink,
     MemoryRevision,
     MemorySlot,
     MemorySource,
@@ -45,11 +48,14 @@ from memohub.storage.base import (
     build_erase_space_filter,
     build_recall_filter_sql,
     can_approve_review_item,
+    compute_entity_owner_scope,
     eval_acl_manage_access,
     eval_profile_write_access,
     eval_review_approver_access,
     eval_space_write_access,
     eval_subject_erase_access,
+    normalize_entity_name,
+    normalize_restricted_uri_bucket,
     recall_filters_are_empty,
     validate_slot_write_preconditions,
 )
@@ -58,6 +64,13 @@ from memohub.storage.tokenizer import build_fts5_query, tokenize_for_fts
 _MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations" / "sqlite"
 _RRF_K = 60
 _MAX_VEC_K = 4096
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _dt_us(dt: datetime) -> int:
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return (dt.astimezone(UTC) - _EPOCH_UTC) // timedelta(microseconds=1)
 
 
 def _iso(dt: datetime | None) -> str | None:
@@ -155,6 +168,134 @@ def _sqlite_uri_prefix_match_sql(uri_expr: str) -> str:
         ")"
         ")"
     )
+
+
+def _sqlite_entity_uri_prefix_match_sql(uri_expr: str) -> str:
+    return (
+        "length(a.resource_uri_prefix) > 0 AND ("
+        f"{uri_expr} = a.resource_uri_prefix "
+        "OR ("
+        f"substr({uri_expr}, -1) != '/' "
+        f"AND {uri_expr} || '/' = a.resource_uri_prefix"
+        ") "
+        "OR ("
+        "substr(a.resource_uri_prefix, -1) = '/' "
+        f"AND substr({uri_expr}, 1, length(a.resource_uri_prefix)) = a.resource_uri_prefix"
+        ") "
+        "OR ("
+        "substr(a.resource_uri_prefix, -1) != '/' "
+        f"AND substr({uri_expr}, 1, length(a.resource_uri_prefix) + 1) "
+        "= a.resource_uri_prefix || '/'"
+        ")"
+        ")"
+    )
+
+
+def _sqlite_param_uri_prefix_clause(
+    uri_expr: str, uri_prefix: str
+) -> tuple[str, list[Any]]:
+    if uri_prefix.endswith("/"):
+        return (
+            f"substr({uri_expr}, 1, length(?)) = ?",
+            [uri_prefix, uri_prefix],
+        )
+    with_slash = f"{uri_prefix}/"
+    return (
+        f"({uri_expr} = ? OR substr({uri_expr}, 1, length(?)) = ?)",
+        [uri_prefix, with_slash, with_slash],
+    )
+
+
+def _memory_graph_acl_clause(
+    ctx: RequestContext, write: bool = False
+) -> tuple[str, list[Any]]:
+    is_admin = 1 if "admin" in ctx.roles else 0
+    perms_sql = "('write', 'admin')" if write else "('read', 'write', 'admin')"
+    uri_match_sql = _sqlite_uri_prefix_match_sql("m.uri_path")
+    sql = f"""(
+        (m.visibility = 'private' AND m.user_id = ?)
+        OR (m.visibility = 'agent' AND m.agent_id = ?)
+        OR (
+            m.visibility = 'team' AND (
+                ? = 1
+                OR EXISTS (
+                    SELECT 1 FROM spaces sp
+                    WHERE sp.tenant_id = m.tenant_id AND sp.id = m.space_id AND sp.owner_id = ?
+                )
+                OR EXISTS (
+                    SELECT 1 FROM memory_acl a
+                    WHERE a.tenant_id = m.tenant_id AND a.space_id = m.space_id
+                      AND a.principal_id = ? AND a.permission IN {perms_sql}
+                )
+            )
+        )
+        OR (
+            m.visibility = 'restricted' AND (
+                ? = 1
+                OR EXISTS (
+                    SELECT 1 FROM memory_acl a
+                    WHERE a.tenant_id = m.tenant_id AND a.space_id = m.space_id
+                      AND a.principal_id = ? AND a.permission IN {perms_sql}
+                      AND {uri_match_sql}
+                )
+            )
+        )
+    )"""
+    params: list[Any] = [
+        ctx.user_id,
+        ctx.agent_id,
+        is_admin,
+        ctx.user_id,
+        ctx.user_id,
+        is_admin,
+        ctx.user_id,
+    ]
+    return sql, params
+
+
+def _entity_acl_clause(ctx: RequestContext, write: bool = False) -> tuple[str, list[Any]]:
+    is_admin = 1 if "admin" in ctx.roles else 0
+    perms_sql = "('write', 'admin')" if write else "('read', 'write', 'admin')"
+    uri_match_sql = _sqlite_entity_uri_prefix_match_sql("e.uri_path")
+    sql = f"""(
+        (e.visibility = 'private' AND e.user_id = ?)
+        OR (e.visibility = 'agent' AND e.agent_id = ?)
+        OR (
+            e.visibility = 'team' AND (
+                ? = 1
+                OR EXISTS (
+                    SELECT 1 FROM spaces sp
+                    WHERE sp.tenant_id = e.tenant_id AND sp.id = e.space_id AND sp.owner_id = ?
+                )
+                OR EXISTS (
+                    SELECT 1 FROM memory_acl a
+                    WHERE a.tenant_id = e.tenant_id AND a.space_id = e.space_id
+                      AND a.principal_id = ? AND a.permission IN {perms_sql}
+                )
+            )
+        )
+        OR (
+            e.visibility = 'restricted' AND (
+                ? = 1
+                OR EXISTS (
+                    SELECT 1 FROM memory_acl a
+                    WHERE a.tenant_id = e.tenant_id AND a.space_id = e.space_id
+                      AND a.principal_id = ? AND a.permission IN {perms_sql}
+                      AND {uri_match_sql}
+                )
+            )
+        )
+    )"""
+    params: list[Any] = [
+        ctx.user_id,
+        ctx.agent_id,
+        is_admin,
+        ctx.user_id,
+        ctx.user_id,
+        is_admin,
+        ctx.user_id,
+    ]
+    return sql, params
 
 
 def _slot_acl_clause(ctx: RequestContext, write: bool = False) -> tuple[str, list[Any]]:
@@ -349,6 +490,39 @@ def _row_to_slot(row: sqlite3.Row) -> MemorySlot:
         status=MemoryStatus(row["status"]),
         version=int(row["version"]),
         updated_by=row["updated_by"],
+    )
+
+
+def _row_to_entity(row: sqlite3.Row) -> EntityRecord:
+    return EntityRecord(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        space_id=row["space_id"],
+        visibility=Visibility(row["visibility"]),
+        owner_scope=row["owner_scope"],
+        user_id=row["user_id"],
+        agent_id=row["agent_id"],
+        uri_path=row["uri_path"],
+        name=row["name"],
+        canonical_name=row["canonical_name"],
+        entity_type=row["entity_type"],
+        mention_count=int(row["mention_count"]),
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
+        updated_at=_parse_dt(row["updated_at"]) or utc_now(),
+    )
+
+
+def _row_to_link(row: sqlite3.Row) -> MemoryLink:
+    return MemoryLink(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        space_id=row["space_id"],
+        from_memory_id=row["from_memory_id"],
+        to_memory_id=row["to_memory_id"],
+        link_type=LinkType(row["link_type"]),
+        entity_id=row["entity_id"] or "",
+        weight=float(row["weight"]),
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
     )
 
 
@@ -1566,6 +1740,15 @@ class SqliteRepository(StorageRepository):
                 reviews_filter = build_erase_space_filter(
                     "review_queue", space_id, exclude_personal=exclude_personal, pg=False
                 )
+                links_filter = build_erase_space_filter(
+                    "memory_links", space_id, exclude_personal=exclude_personal, pg=False
+                )
+                entities_filter = build_erase_space_filter(
+                    "entities", space_id, exclude_personal=exclude_personal, pg=False
+                )
+                space_scope_params: list[Any] = (
+                    [ctx.tenant_id, space_id] if space_id is not None else [ctx.tenant_id]
+                )
 
                 prov_cur = conn.execute(
                     f"""
@@ -1622,12 +1805,65 @@ class SqliteRepository(StorageRepository):
                     """,
                     [ctx.tenant_id, *subject_params],
                 )
+                links_cur = conn.execute(
+                    f"""
+                    DELETE FROM memory_links
+                    WHERE tenant_id = ?{links_filter}
+                      AND (
+                          from_memory_id IN (
+                              SELECT id FROM memory_items
+                              WHERE tenant_id = ? AND user_id = ?{items_filter}
+                          )
+                          OR to_memory_id IN (
+                              SELECT id FROM memory_items
+                              WHERE tenant_id = ? AND user_id = ?{items_filter}
+                          )
+                          OR entity_id IN (
+                              SELECT id FROM entities
+                              WHERE tenant_id = ? AND visibility = 'private'
+                                AND user_id = ?{entities_filter}
+                          )
+                      )
+                    """,
+                    [*space_scope_params, *subject_params, *subject_params, *subject_params],
+                )
                 items_cur = conn.execute(
                     f"""
                     DELETE FROM memory_items
                     WHERE tenant_id = ? AND user_id = ?{items_filter}
                     """,
                     subject_params,
+                )
+                entities_cur = conn.execute(
+                    f"""
+                    DELETE FROM entities
+                    WHERE tenant_id = ?{entities_filter}
+                      AND (
+                          (visibility = 'private' AND user_id = ?)
+                          OR (
+                              user_id = ?
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM memory_links l
+                                  WHERE l.tenant_id = entities.tenant_id
+                                    AND l.space_id = entities.space_id
+                                    AND l.entity_id = entities.id
+                              )
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM memory_items m
+                                  WHERE m.tenant_id = entities.tenant_id
+                                    AND m.space_id = entities.space_id
+                                    AND json_valid(m.attrs_json)
+                                    AND json_type(m.attrs_json, '$.entity_ids') = 'array'
+                                    AND EXISTS (
+                                        SELECT 1
+                                        FROM json_each(m.attrs_json, '$.entity_ids') je
+                                        WHERE je.value = entities.id
+                                    )
+                              )
+                          )
+                      )
+                    """,
+                    [*space_scope_params, subject_id, subject_id],
                 )
                 sources_cur = conn.execute(
                     f"""
@@ -1665,6 +1901,8 @@ class SqliteRepository(StorageRepository):
                     "revisions": rev_cur.rowcount,
                     "slots": slots_cur.rowcount,
                     "reviews": reviews_cur.rowcount,
+                    "memory_links": links_cur.rowcount,
+                    "entities": entities_cur.rowcount,
                 }
 
     def _fetch_space_write_row(
@@ -3075,3 +3313,678 @@ class SqliteRepository(StorageRepository):
                 ).fetchone()
                 assert final_row is not None
                 return self._row_to_review(final_row)
+
+    async def upsert_entity(self, ctx: RequestContext, entity: EntityRecord) -> EntityRecord:
+        if entity.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant entity write denied")
+        if entity.visibility == Visibility.PRIVATE and entity.user_id != ctx.user_id:
+            raise PermissionError("Cannot write another user's private entity")
+        if entity.visibility == Visibility.AGENT and entity.agent_id != ctx.agent_id:
+            raise PermissionError("Cannot write another agent's entity")
+
+        canonical_name = normalize_entity_name(entity.canonical_name.strip() or entity.name)
+        if not canonical_name:
+            raise ValueError("Entity canonical_name must normalize to a non-empty value")
+        display_name = entity.name.strip() or canonical_name
+        entity_type = entity.entity_type.strip() or "concept"
+        uri_path = (
+            normalize_restricted_uri_bucket(entity.uri_path)
+            if entity.visibility == Visibility.RESTRICTED
+            else (entity.uri_path or "mem://")
+        )
+        owner_scope = compute_entity_owner_scope(
+            entity.visibility,
+            user_id=entity.user_id,
+            agent_id=entity.agent_id,
+            uri_path=uri_path,
+        )
+        entity_id = entity.id or str(uuid.uuid4())
+        mention_count = max(1, int(entity.mention_count))
+        created_iso = _iso(entity.created_at)
+        updated_iso = _iso(entity.updated_at)
+
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                space_row = self._fetch_space_write_row(conn, ctx, entity.space_id)
+                is_personal_space = (
+                    space_row is not None and space_row["kind"] == SpaceKind.PERSONAL.value
+                ) or entity.space_id.startswith("personal:")
+                if is_personal_space or entity.visibility in (
+                    Visibility.TEAM,
+                    Visibility.RESTRICTED,
+                ):
+                    if not eval_space_write_access(ctx, entity.space_id, space_row):
+                        raise PermissionError(
+                            f"Entity write ACL denied for space {entity.space_id!r}"
+                        )
+                if entity.visibility == Visibility.RESTRICTED and "admin" not in ctx.roles:
+                    uri_match_sql = _sqlite_entity_uri_prefix_match_sql("?")
+                    uri_ok = conn.execute(
+                        f"""
+                        SELECT 1 FROM memory_acl a
+                        WHERE a.tenant_id = ? AND a.space_id = ?
+                          AND a.principal_id = ? AND a.permission IN ('write', 'admin')
+                          AND {uri_match_sql}
+                        LIMIT 1
+                        """,
+                        (
+                            ctx.tenant_id,
+                            entity.space_id,
+                            ctx.user_id,
+                            uri_path,
+                            uri_path,
+                            uri_path,
+                            uri_path,
+                            uri_path,
+                        ),
+                    ).fetchone()
+                    if uri_ok is None:
+                        raise PermissionError("Write ACL denied for restricted entity URI")
+
+                row = conn.execute(
+                    """
+                    INSERT INTO entities (
+                        id, tenant_id, space_id, visibility, owner_scope, user_id, agent_id,
+                        uri_path, name, canonical_name, entity_type, mention_count,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (tenant_id, space_id, visibility, owner_scope, canonical_name)
+                    DO UPDATE SET
+                        mention_count = entities.mention_count + 1,
+                        updated_at = excluded.updated_at
+                    RETURNING *
+                    """,
+                    (
+                        entity_id,
+                        ctx.tenant_id,
+                        entity.space_id,
+                        entity.visibility.value,
+                        owner_scope,
+                        entity.user_id,
+                        entity.agent_id,
+                        uri_path,
+                        display_name,
+                        canonical_name,
+                        entity_type,
+                        mention_count,
+                        created_iso,
+                        updated_iso,
+                    ),
+                ).fetchone()
+                assert row is not None
+                return _row_to_entity(row)
+
+    async def upsert_memory_link(self, ctx: RequestContext, link: MemoryLink) -> MemoryLink:
+        if link.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant memory link write denied")
+        if not link.from_memory_id or not link.to_memory_id:
+            raise ValueError("MemoryLink endpoints must be non-empty")
+        if link.from_memory_id == link.to_memory_id:
+            raise ValueError("Self-loop memory link is not allowed")
+        if link.weight <= 0:
+            raise ValueError("MemoryLink weight must be positive")
+
+        link_id = link.id or str(uuid.uuid4())
+        entity_id = link.entity_id or ""
+        created_iso = _iso(link.created_at)
+
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                row = conn.execute(
+                    """
+                    INSERT INTO memory_links (
+                        id, tenant_id, space_id, from_memory_id, to_memory_id,
+                        link_type, entity_id, weight, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (
+                        tenant_id, space_id, from_memory_id, to_memory_id, link_type, entity_id
+                    )
+                    DO UPDATE SET weight = MAX(memory_links.weight, excluded.weight)
+                    RETURNING *
+                    """,
+                    (
+                        link_id,
+                        ctx.tenant_id,
+                        link.space_id,
+                        link.from_memory_id,
+                        link.to_memory_id,
+                        link.link_type.value,
+                        entity_id,
+                        float(link.weight),
+                        created_iso,
+                    ),
+                ).fetchone()
+                assert row is not None
+                return _row_to_link(row)
+
+    async def find_recent_memories_for_entity(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        entity_id: str,
+        *,
+        exclude_memory_id: str | None = None,
+        limit: int = 5,
+    ) -> list[str]:
+        if limit <= 0 or not entity_id:
+            return []
+
+        entity_acl_sql, entity_acl_params = _entity_acl_clause(ctx, write=False)
+        mem_acl_sql, mem_acl_params = _memory_graph_acl_clause(ctx, write=False)
+
+        with self._read_conn() as conn:
+            ent_row = conn.execute(
+                f"""
+                SELECT e.*
+                FROM entities e
+                WHERE e.tenant_id = ? AND e.space_id = ? AND e.id = ?
+                  AND {entity_acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, space_id, entity_id, *entity_acl_params],
+            ).fetchone()
+            if ent_row is None:
+                return []
+
+            entity = _row_to_entity(ent_row)
+            clauses = [
+                "m.tenant_id = ?",
+                "m.space_id = ?",
+                "m.status = 'active'",
+                "m.valid_to IS NULL",
+                mem_acl_sql,
+                "m.visibility = ?",
+            ]
+            params: list[Any] = [
+                ctx.tenant_id,
+                space_id,
+                *mem_acl_params,
+                entity.visibility.value,
+            ]
+
+            restricted_bucket: str | None = None
+            if entity.visibility == Visibility.PRIVATE:
+                clauses.append("m.user_id = ?")
+                params.append(entity.user_id)
+            elif entity.visibility == Visibility.AGENT:
+                clauses.append("m.agent_id = ?")
+                params.append(entity.agent_id)
+            elif entity.visibility == Visibility.RESTRICTED:
+                restricted_bucket = (
+                    entity.owner_scope[4:]
+                    if entity.owner_scope.startswith("uri:")
+                    else normalize_restricted_uri_bucket(entity.uri_path)
+                )
+                uri_sql, uri_params = _sqlite_param_uri_prefix_clause(
+                    "m.uri_path", restricted_bucket
+                )
+                clauses.append(uri_sql)
+                params.extend(uri_params)
+
+            clauses.append(
+                """(
+                    EXISTS (
+                        SELECT 1 FROM memory_links l
+                        WHERE l.tenant_id = m.tenant_id
+                          AND l.space_id = m.space_id
+                          AND l.entity_id = ?
+                          AND (l.from_memory_id = m.id OR l.to_memory_id = m.id)
+                    )
+                    OR (
+                        json_valid(m.attrs_json)
+                        AND json_type(m.attrs_json, '$.entity_ids') = 'array'
+                        AND EXISTS (
+                            SELECT 1 FROM json_each(m.attrs_json, '$.entity_ids') je
+                            WHERE je.value = ?
+                        )
+                    )
+                )"""
+            )
+            params.extend([entity_id, entity_id])
+
+            if exclude_memory_id:
+                clauses.append("m.id != ?")
+                params.append(exclude_memory_id)
+
+            where_sql = " AND ".join(clauses)
+            if restricted_bucket is None:
+                rows = conn.execute(
+                    f"""
+                    SELECT m.id
+                    FROM memory_items m
+                    WHERE {where_sql}
+                    ORDER BY m.recorded_at DESC, m.id DESC
+                    LIMIT ?
+                    """,
+                    [*params, limit],
+                ).fetchall()
+                return [str(r["id"]) for r in rows]
+
+            rows = conn.execute(
+                f"""
+                SELECT m.id, m.uri_path
+                FROM memory_items m
+                WHERE {where_sql}
+                ORDER BY m.recorded_at DESC, m.id DESC
+                """,
+                params,
+            ).fetchall()
+            matched_ids: list[str] = []
+            for r in rows:
+                if normalize_restricted_uri_bucket(r["uri_path"]) == restricted_bucket:
+                    matched_ids.append(str(r["id"]))
+                    if len(matched_ids) >= limit:
+                        break
+            return matched_ids
+
+    def _expand_graph_neighbors_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        ctx: RequestContext,
+        space_id: str,
+        seed_memory_ids: list[str],
+        *,
+        hops: int,
+        as_of: datetime | None,
+        uri_prefix: str | None,
+        filters: RecallFilters | None,
+        limit: int,
+        seeds_prevalidated: bool = False,
+    ) -> list[tuple[MemoryItem, int, float]]:
+        unique_seeds = list(dict.fromkeys(mid for mid in seed_memory_ids if mid))
+        if hops == 0 or limit <= 0 or not unique_seeds or recall_filters_are_empty(filters):
+            return []
+
+        temp_sql, temp_params = _temporal_clause(as_of)
+        acl_sql, acl_params = _memory_graph_acl_clause(ctx, write=False)
+        entity_acl_sql, entity_acl_params = _entity_acl_clause(ctx, write=False)
+        link_entity_guard_sql = f"""(
+            l.entity_id = ''
+            OR EXISTS (
+                SELECT 1 FROM entities e
+                WHERE e.id = l.entity_id
+                  AND e.tenant_id = l.tenant_id
+                  AND e.space_id = l.space_id
+                  AND {entity_acl_sql}
+            )
+        )"""
+
+        if seeds_prevalidated:
+            authorized_seed_ids = unique_seeds
+        else:
+            seed_ph = ",".join("?" for _ in unique_seeds)
+            seed_rows = conn.execute(
+                f"""
+                SELECT m.id
+                FROM memory_items m
+                WHERE m.tenant_id = ? AND m.space_id = ?
+                  AND m.id IN ({seed_ph})
+                  AND {temp_sql}
+                  AND {acl_sql}
+                """,
+                [ctx.tenant_id, space_id, *unique_seeds, *temp_params, *acl_params],
+            ).fetchall()
+            authorized_seed_ids = [str(r["id"]) for r in seed_rows]
+            if not authorized_seed_ids:
+                return []
+
+        filter_clauses, filter_params = build_recall_filter_sql(filters, pg=False)
+        base_clauses = [
+            "m.tenant_id = ?",
+            "m.space_id = ?",
+            temp_sql,
+            acl_sql,
+            *filter_clauses,
+        ]
+        base_params: list[Any] = [
+            ctx.tenant_id,
+            space_id,
+            *temp_params,
+            *acl_params,
+            *filter_params,
+        ]
+        if uri_prefix:
+            uri_sql, uri_params = _sqlite_param_uri_prefix_clause("m.uri_path", uri_prefix)
+            base_clauses.append(uri_sql)
+            base_params.extend(uri_params)
+
+        def _fetch_hop(
+            frontier_ids: list[str], exclude_ids: set[str]
+        ) -> list[sqlite3.Row]:
+            frontier_ph = ",".join("?" for _ in frontier_ids)
+            sorted_excludes = sorted(exclude_ids)
+            excl_ph = ",".join("?" for _ in sorted_excludes)
+            where_sql = " AND ".join([*base_clauses, f"m.id NOT IN ({excl_ph})"])
+            return conn.execute(
+                f"""
+                WITH hop_edges AS (
+                    SELECT l.from_memory_id AS _parent_id,
+                           l.to_memory_id AS _neighbor_id,
+                           l.weight AS _edge_weight
+                    FROM memory_links l
+                    WHERE l.tenant_id = ? AND l.space_id = ?
+                      AND l.from_memory_id IN ({frontier_ph})
+                      AND {link_entity_guard_sql}
+                    UNION ALL
+                    SELECT l.to_memory_id AS _parent_id,
+                           l.from_memory_id AS _neighbor_id,
+                           l.weight AS _edge_weight
+                    FROM memory_links l
+                    WHERE l.tenant_id = ? AND l.space_id = ?
+                      AND l.to_memory_id IN ({frontier_ph})
+                      AND {link_entity_guard_sql}
+                )
+                SELECT m.*, he._parent_id, he._edge_weight
+                FROM hop_edges he
+                JOIN memory_items m ON m.id = he._neighbor_id
+                WHERE {where_sql}
+                """,
+                [
+                    ctx.tenant_id,
+                    space_id,
+                    *frontier_ids,
+                    *entity_acl_params,
+                    ctx.tenant_id,
+                    space_id,
+                    *frontier_ids,
+                    *entity_acl_params,
+                    *base_params,
+                    *sorted_excludes,
+                ],
+            ).fetchall()
+
+        excluded: set[str] = set(unique_seeds)
+        hop1_rows = _fetch_hop(authorized_seed_ids, excluded)
+        rows_by_id: dict[str, sqlite3.Row] = {}
+        hop1_weights: dict[str, float] = {}
+        for r in hop1_rows:
+            mid = str(r["id"])
+            w = float(r["_edge_weight"])
+            if mid not in hop1_weights or w > hop1_weights[mid]:
+                hop1_weights[mid] = w
+                rows_by_id[mid] = r
+
+        hop2_weights: dict[str, float] = {}
+        if hops == 2 and hop1_weights:
+            hop1_ids = sorted(hop1_weights.keys())
+            excluded_hop2 = excluded | set(hop1_ids)
+            hop2_rows = _fetch_hop(hop1_ids, excluded_hop2)
+            for r in hop2_rows:
+                mid = str(r["id"])
+                parent_w = hop1_weights[str(r["_parent_id"])]
+                eff_w = min(parent_w, float(r["_edge_weight"]))
+                if mid not in hop2_weights or eff_w > hop2_weights[mid]:
+                    hop2_weights[mid] = eff_w
+                    rows_by_id[mid] = r
+
+        candidates: list[tuple[str, int, float]] = [
+            *((mid, 1, w) for mid, w in hop1_weights.items()),
+            *((mid, 2, w) for mid, w in hop2_weights.items()),
+        ]
+        if not candidates:
+            return []
+
+        candidates.sort(
+            key=lambda entry: (
+                entry[1],
+                -entry[2],
+                -_dt_us(_parse_dt(rows_by_id[entry[0]]["recorded_at"]) or utc_now()),
+                entry[0],
+            )
+        )
+        top_candidates = candidates[:limit]
+        ordered_rows = [rows_by_id[mid] for mid, _, _ in top_candidates]
+        hydrated = self._hydrate_items(conn, ctx.tenant_id, ordered_rows)
+        return [
+            (item, hop_dist, weight)
+            for item, (_, hop_dist, weight) in zip(hydrated, top_candidates, strict=True)
+        ]
+
+    async def expand_graph_neighbors(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        seed_memory_ids: list[str],
+        *,
+        hops: int = 1,
+        as_of: datetime | None = None,
+        uri_prefix: str | None = None,
+        filters: RecallFilters | None = None,
+        limit: int = 20,
+    ) -> list[tuple[MemoryItem, int, float]]:
+        if isinstance(hops, bool) or not isinstance(hops, int) or hops < 0 or hops > 2:
+            raise ValueError(f"hops must be 0, 1, or 2, got {hops!r}")
+        if hops == 0 or limit <= 0 or not seed_memory_ids or recall_filters_are_empty(filters):
+            return []
+        with self._read_conn() as conn:
+            return self._expand_graph_neighbors_in_conn(
+                conn,
+                ctx,
+                space_id,
+                seed_memory_ids,
+                hops=hops,
+                as_of=as_of,
+                uri_prefix=uri_prefix,
+                filters=filters,
+                limit=limit,
+                seeds_prevalidated=False,
+            )
+
+    async def query_graph(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        entity_name: str | None = None,
+        memory_id: str | None = None,
+        hops: int = 1,
+        as_of: datetime | None = None,
+        limit: int = 50,
+    ) -> tuple[list[EntityRecord], list[MemoryLink], list[MemoryItem]]:
+        if isinstance(hops, bool) or not isinstance(hops, int) or hops < 0 or hops > 2:
+            raise ValueError(f"hops must be 0, 1, or 2, got {hops!r}")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit!r}")
+
+        entity_acl_sql, entity_acl_params = _entity_acl_clause(ctx, write=False)
+        mem_acl_sql, mem_acl_params = _memory_graph_acl_clause(ctx, write=False)
+        temp_sql, temp_params = _temporal_clause(as_of)
+
+        with self._read_conn() as conn:
+            entities_by_id: dict[str, EntityRecord] = {}
+            seed_rows: list[sqlite3.Row] = []
+
+            if entity_name is not None:
+                canonical = normalize_entity_name(entity_name)
+                if not canonical:
+                    return [], [], []
+                ent_rows = conn.execute(
+                    f"""
+                    SELECT e.*
+                    FROM entities e
+                    WHERE e.tenant_id = ? AND e.space_id = ?
+                      AND e.canonical_name = ?
+                      AND {entity_acl_sql}
+                    ORDER BY e.mention_count DESC, e.updated_at DESC, e.id ASC
+                    LIMIT ?
+                    """,
+                    [ctx.tenant_id, space_id, canonical, *entity_acl_params, limit],
+                ).fetchall()
+                if not ent_rows:
+                    return [], [], []
+                for er in ent_rows:
+                    ent = _row_to_entity(er)
+                    entities_by_id[ent.id] = ent
+                matched_entity_ids = list(entities_by_id.keys())
+                ent_ph = ",".join("?" for _ in matched_entity_ids)
+                mem_clauses = [
+                    "m.tenant_id = ?",
+                    "m.space_id = ?",
+                    temp_sql,
+                    mem_acl_sql,
+                    f"""(
+                        EXISTS (
+                            SELECT 1 FROM memory_links l
+                            WHERE l.tenant_id = m.tenant_id
+                              AND l.space_id = m.space_id
+                              AND l.entity_id IN ({ent_ph})
+                              AND (l.from_memory_id = m.id OR l.to_memory_id = m.id)
+                        )
+                        OR (
+                            json_valid(m.attrs_json)
+                            AND json_type(m.attrs_json, '$.entity_ids') = 'array'
+                            AND EXISTS (
+                                SELECT 1 FROM json_each(m.attrs_json, '$.entity_ids') je
+                                WHERE je.value IN ({ent_ph})
+                            )
+                        )
+                    )""",
+                ]
+                mem_params: list[Any] = [
+                    ctx.tenant_id,
+                    space_id,
+                    *temp_params,
+                    *mem_acl_params,
+                    *matched_entity_ids,
+                    *matched_entity_ids,
+                ]
+                if memory_id is not None:
+                    mem_clauses.append("m.id = ?")
+                    mem_params.append(memory_id)
+                seed_rows = conn.execute(
+                    f"""
+                    SELECT m.*
+                    FROM memory_items m
+                    WHERE {" AND ".join(mem_clauses)}
+                    ORDER BY m.recorded_at DESC, m.id ASC
+                    LIMIT ?
+                    """,
+                    [*mem_params, limit],
+                ).fetchall()
+                if memory_id is not None and not seed_rows:
+                    return [], [], []
+            elif memory_id is not None:
+                mem_row = conn.execute(
+                    f"""
+                    SELECT m.*
+                    FROM memory_items m
+                    WHERE m.tenant_id = ? AND m.space_id = ? AND m.id = ?
+                      AND {temp_sql}
+                      AND {mem_acl_sql}
+                    LIMIT 1
+                    """,
+                    [ctx.tenant_id, space_id, memory_id, *temp_params, *mem_acl_params],
+                ).fetchone()
+                if mem_row is None:
+                    return [], [], []
+                seed_rows = [mem_row]
+            else:
+                seed_rows = conn.execute(
+                    f"""
+                    SELECT m.*
+                    FROM memory_items m
+                    WHERE m.tenant_id = ? AND m.space_id = ?
+                      AND {temp_sql}
+                      AND {mem_acl_sql}
+                    ORDER BY m.recorded_at DESC, m.id ASC
+                    LIMIT ?
+                    """,
+                    [ctx.tenant_id, space_id, *temp_params, *mem_acl_params, limit],
+                ).fetchall()
+                ent_rows = conn.execute(
+                    f"""
+                    SELECT e.*
+                    FROM entities e
+                    WHERE e.tenant_id = ? AND e.space_id = ?
+                      AND {entity_acl_sql}
+                    ORDER BY e.mention_count DESC, e.updated_at DESC, e.id ASC
+                    LIMIT ?
+                    """,
+                    [ctx.tenant_id, space_id, *entity_acl_params, limit],
+                ).fetchall()
+                for er in ent_rows:
+                    ent = _row_to_entity(er)
+                    entities_by_id[ent.id] = ent
+
+            nodes: list[MemoryItem] = self._hydrate_items(conn, ctx.tenant_id, seed_rows[:limit])
+            if hops in (1, 2) and nodes and len(nodes) < limit:
+                expanded = self._expand_graph_neighbors_in_conn(
+                    conn,
+                    ctx,
+                    space_id,
+                    [n.id for n in nodes],
+                    hops=hops,
+                    as_of=as_of,
+                    uri_prefix=None,
+                    filters=None,
+                    limit=limit - len(nodes),
+                    seeds_prevalidated=True,
+                )
+                seen_node_ids = {n.id for n in nodes}
+                for neighbor_item, _, _ in expanded:
+                    if neighbor_item.id not in seen_node_ids:
+                        seen_node_ids.add(neighbor_item.id)
+                        nodes.append(neighbor_item)
+
+            links: list[MemoryLink] = []
+            if nodes:
+                node_ids = [n.id for n in nodes]
+                node_ph = ",".join("?" for _ in node_ids)
+                link_rows = conn.execute(
+                    f"""
+                    SELECT l.*
+                    FROM memory_links l
+                    WHERE l.tenant_id = ? AND l.space_id = ?
+                      AND l.from_memory_id IN ({node_ph})
+                      AND l.to_memory_id IN ({node_ph})
+                      AND (
+                          l.entity_id = ''
+                          OR EXISTS (
+                              SELECT 1 FROM entities e
+                              WHERE e.id = l.entity_id
+                                AND e.tenant_id = l.tenant_id
+                                AND e.space_id = l.space_id
+                                AND {entity_acl_sql}
+                          )
+                      )
+                    ORDER BY l.weight DESC, l.created_at DESC, l.id ASC
+                    """,
+                    [ctx.tenant_id, space_id, *node_ids, *node_ids, *entity_acl_params],
+                ).fetchall()
+                links = [_row_to_link(lr) for lr in link_rows]
+
+            referenced_entity_ids: list[str] = []
+            for lnk in links:
+                if lnk.entity_id and lnk.entity_id not in entities_by_id:
+                    referenced_entity_ids.append(lnk.entity_id)
+            for node in nodes:
+                raw_eids = node.attrs.get("entity_ids")
+                if isinstance(raw_eids, list):
+                    for raw_eid in raw_eids:
+                        if (
+                            isinstance(raw_eid, str)
+                            and raw_eid
+                            and raw_eid not in entities_by_id
+                        ):
+                            referenced_entity_ids.append(raw_eid)
+            missing_entity_ids = list(dict.fromkeys(referenced_entity_ids))
+            if missing_entity_ids and len(entities_by_id) < limit:
+                ref_ph = ",".join("?" for _ in missing_entity_ids)
+                extra_ent_rows = conn.execute(
+                    f"""
+                    SELECT e.*
+                    FROM entities e
+                    WHERE e.tenant_id = ? AND e.space_id = ?
+                      AND e.id IN ({ref_ph})
+                      AND {entity_acl_sql}
+                    ORDER BY e.mention_count DESC, e.updated_at DESC, e.id ASC
+                    """,
+                    [ctx.tenant_id, space_id, *missing_entity_ids, *entity_acl_params],
+                ).fetchall()
+                for er in extra_ent_rows:
+                    if len(entities_by_id) >= limit:
+                        break
+                    ent = _row_to_entity(er)
+                    entities_by_id.setdefault(ent.id, ent)
+
+            return list(entities_by_id.values())[:limit], links, nodes

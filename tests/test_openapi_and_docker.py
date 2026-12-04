@@ -43,6 +43,7 @@ _EXPECTED_TAGS = {
     "slots",
     "events",
     "reviews",
+    "graph",
     "mem0-compat",
 }
 
@@ -54,6 +55,7 @@ _EXPECTED_CORE_PATHS = {
     "/v1/personal/md/sync",
     "/v1/spaces/{space_id}/acl",
     "/v1/spaces/{space_id}/recall",
+    "/v1/spaces/{space_id}/graph",
     "/v1/spaces/{space_id}/slots/{slot_key}",
     "/v1/spaces/{space_id}/slots",
     "/v1/spaces/{space_id}/slots/{slot_key}:invalidate",
@@ -97,6 +99,10 @@ _EXPECTED_RESPONSE_SCHEMAS = {
     "SpaceRecord",
     "ReviewItem",
     "ReviewListResponse",
+    "EntityRecord",
+    "MemoryLink",
+    "GraphNodeSummary",
+    "GraphQueryResponse",
     "ErrorResponse",
     "ConflictErrorResponse",
     "WriteBlockedErrorResponse",

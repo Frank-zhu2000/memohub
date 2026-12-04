@@ -47,6 +47,13 @@ class Settings(BaseSettings):
     judge_model: str = ""
     judge_timeout_s: float = Field(default=60.0, gt=0.0)
 
+    # Optional Cloud Rerank (v0.3-M1; disabled by default, fail-fast when enabled)
+    enable_rerank: bool = False
+    rerank_base_url: str = ""
+    rerank_api_key: str = ""
+    rerank_model: str = ""
+    rerank_timeout_s: float = Field(default=15.0, gt=0.0)
+
     # Pipeline tuning
     buffer_turns: int = 5
     buffer_flush_interval_s: float = 30.0

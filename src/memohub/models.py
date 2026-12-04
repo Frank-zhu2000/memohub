@@ -1,5 +1,6 @@
 """Core domain models: bi-temporal facts, dual-layer profiles, 4-tier ACL, mem:// URI."""
 
+import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -98,6 +99,13 @@ class ReviewStatus(StrEnum):
     REJECTED = "rejected"
     CANCELLED = "cancelled"
     RETRACTED = "retracted"
+
+
+class LinkType(StrEnum):
+    ENTITY_COOCCURRENCE = "entity_cooccurrence"
+    CAUSAL = "causal"
+    SUPERSEDES = "supersedes"
+    RELATED = "related"
 
 
 class RequestContext(BaseModel):
@@ -205,6 +213,8 @@ class ExtractedFact(BaseModel):
     valid_from: datetime | None = None
     confidence: float = 0.85
     supersedes_indices: list[int] = Field(default_factory=list)
+    entities: list[str] = Field(default_factory=list)
+    causal_parent_indices: list[int] = Field(default_factory=list)
 
 
 class SlotProposal(BaseModel):
@@ -379,6 +389,8 @@ class RecallRequest(BaseModel):
     include_slots: bool = True
     uri_prefix: str | None = None
     filters: RecallFilters | None = None
+    graph_hops: int = Field(default=0, ge=0, le=2)
+    enable_rerank: bool | None = None
 
 
 class RecallResponse(BaseModel):
@@ -389,6 +401,8 @@ class RecallResponse(BaseModel):
     degraded: bool = False
     truncated_count: int = 0
     latency_ms: float = 0.0
+    graph_expanded_count: int = 0
+    reranked: bool = False
 
 
 class SpaceConfigUpdateRequest(BaseModel):
@@ -437,3 +451,81 @@ class ReviewDecisionRequest(BaseModel):
 
 class ReviewListResponse(BaseModel):
     reviews: list[ReviewItem] = Field(default_factory=list)
+
+
+class EntityRecord(BaseModel):
+    """Visibility-bucketed lightweight entity node for relational 1-2 hop graph."""
+
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    tenant_id: str
+    space_id: str
+    visibility: Visibility = Visibility.PRIVATE
+    owner_scope: str = ""
+    user_id: str = ""
+    agent_id: str = "default"
+    uri_path: str = "mem://"
+    name: str
+    canonical_name: str
+    entity_type: str = "concept"
+    mention_count: int = 1
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class MemoryLink(BaseModel):
+    """Directed or associative edge between two memory items in the relational light graph."""
+
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    tenant_id: str
+    space_id: str
+    from_memory_id: str
+    to_memory_id: str
+    link_type: LinkType
+    entity_id: str = ""
+    weight: float = Field(default=1.0, gt=0.0)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class GraphNodeSummary(BaseModel):
+    """Compact authorized memory node projection returned in GraphQueryResponse."""
+
+    id: str
+    space_id: str
+    user_id: str
+    visibility: Visibility = Visibility.PRIVATE
+    uri_path: str = "mem://"
+    layer: MemoryLayer = MemoryLayer.L1_FACT
+    category: str = FactType.WORLD.value
+    content: str
+    status: MemoryStatus = MemoryStatus.ACTIVE
+    valid_from: datetime = Field(default_factory=utc_now)
+    valid_to: datetime | None = None
+    version: int = 1
+
+    @classmethod
+    def from_memory_item(cls, item: MemoryItem) -> "GraphNodeSummary":
+        """Project a full authorized MemoryItem into a compact GraphNodeSummary."""
+        return cls(
+            id=item.id,
+            space_id=item.space_id,
+            user_id=item.user_id,
+            visibility=item.visibility,
+            uri_path=item.uri_path,
+            layer=item.layer,
+            category=item.fact_type.value,
+            content=item.text,
+            status=item.status,
+            valid_from=item.valid_from,
+            valid_to=item.valid_to,
+            version=item.version,
+        )
+
+
+class GraphQueryResponse(BaseModel):
+    """Authorized relational light-graph subgraph query response."""
+
+    space_id: str
+    hops: int
+    entities: list[EntityRecord] = Field(default_factory=list)
+    links: list[MemoryLink] = Field(default_factory=list)
+    nodes: list[GraphNodeSummary] = Field(default_factory=list)

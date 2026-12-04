@@ -26,6 +26,7 @@ from memohub.models import (
     FactType,
     LinkType,
     MemoryItem,
+    MemoryLayer,
     MemoryLink,
     MemorySlot,
     MemorySource,
@@ -287,13 +288,13 @@ def test_docker_compose_uses_named_volume_and_no_host_bind_mount() -> None:
 
 
 async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -> None:
-    # All 40 abstract methods of StorageRepository must be concrete on PostgresRepository
+    # All 44 abstract methods of StorageRepository must be concrete on PostgresRepository
     abstract_methods = {
         name
         for name, val in inspect.getmembers(StorageRepository)
         if getattr(val, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 40
+    assert len(abstract_methods) == 44
     for method_name in abstract_methods:
         impl = getattr(PostgresRepository, method_name)
         assert impl is not getattr(StorageRepository, method_name)
@@ -2293,6 +2294,699 @@ async def test_postgres_cascade_erase_subject_11_table_links_and_orphan_entities
     assert "visibility = 'private' AND user_id = %s" in delete_sqls[entities_idx]
     assert "FROM memory_links l" in delete_sqls[entities_idx]
     assert "jsonb_array_elements_text(" in delete_sqls[entities_idx]
+    _assert_sql_placeholders_balanced(pool)
+
+
+async def test_postgres_list_active_l1_for_dream_4tier_write_acl_and_ordering() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    alice = RequestContext(
+        tenant_id="t_dream", user_id="alice", agent_id="agent_a", roles=["member"]
+    )
+    t1 = datetime(2026, 9, 1, 10, 0, tzinfo=UTC)
+
+    for bad_limit in (0, -5, True):
+        with pytest.raises(ValueError):
+            await repo.list_active_l1_for_dream(alice, "team:eng", limit=bad_limit)
+    assert pool.executed == []
+
+    fact = MemoryItem(
+        id="m_l1_1",
+        tenant_id="t_dream",
+        space_id="team:eng",
+        user_id="alice",
+        agent_id="agent_a",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/eng/world/m1.md",
+        layer=MemoryLayer.L1_FACT,
+        text="团队使用 PostgreSQL 16 + pgvector",
+        content_hash="h_l1_1",
+        recorded_at=t1,
+    )
+    pool.fetchall_queue.extend(
+        [
+            [_fake_item_row(fact)],
+            [{"memory_id": "m_l1_1", "source_id": "src_l1_1"}],
+        ]
+    )
+    items = await repo.list_active_l1_for_dream(
+        alice, "team:eng", visibility=Visibility.TEAM, limit=50
+    )
+    assert [it.id for it in items] == ["m_l1_1"]
+    assert items[0].source_ids == ["src_l1_1"]
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_dream",))
+    sql, params = pool.executed[1]
+    assert "m.layer = 'L1_fact'" in sql
+    assert "m.status = 'active'" in sql
+    assert "m.valid_to IS NULL" in sql
+    assert "m.visibility = %s" in sql
+    assert "(m.visibility = 'private' AND m.user_id = %s)" in sql
+    assert "(m.visibility = 'agent' AND m.agent_id = %s)" in sql
+    assert "a.permission IN ('write', 'admin')" in sql
+    assert "sp.kind = 'personal'" in sql
+    assert "RIGHT(a.resource_uri_prefix, 1)" in sql
+    assert "a.resource_uri_prefix || '/'" in sql
+    assert "ORDER BY m.recorded_at DESC, m.id ASC" in sql
+    assert "LIMIT %s" in sql
+    assert "team" in params
+    assert params[-1] == 50
+    _assert_sql_placeholders_balanced(pool)
+
+
+async def test_postgres_update_memory_decay_weights_validation_acl_and_no_version_bump() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    alice = RequestContext(
+        tenant_id="t_decay", user_id="alice", agent_id="agent_a", roles=["member"]
+    )
+
+    assert await repo.update_memory_decay_weights(alice, "team:eng", {}) == 0
+    for bad_weights in (
+        {"m1": 0.0},
+        {"m1": -0.2},
+        {"m1": 1.01},
+        {"m1": float("nan")},
+        {"m1": float("inf")},
+        {"m1": True},
+        {"": 0.5},
+    ):
+        with pytest.raises(ValueError):
+            await repo.update_memory_decay_weights(alice, "team:eng", bad_weights)  # type: ignore[arg-type]
+    assert pool.executed == []
+
+    pool.next_rowcount = 1
+    updated = await repo.update_memory_decay_weights(
+        alice, "team:eng", {"m2": 0.5, "m1": 0.7071}
+    )
+    assert updated == 2
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_decay",))
+    assert pool.tx_events == ["begin", "commit"]
+    # Deterministic sorted ID order: m1 then m2
+    sql1, params1 = pool.executed[1]
+    sql2, params2 = pool.executed[2]
+    assert params1[0] == pytest.approx(0.7071) and params1[3] == "m1"
+    assert params2[0] == pytest.approx(0.5) and params2[3] == "m2"
+    for sql in (sql1, sql2):
+        assert "UPDATE memory_items AS m" in sql
+        assert "jsonb_set(" in sql
+        assert "COALESCE(attrs_json, '{}'::jsonb)" in sql
+        assert "'{decay_weight}'" in sql
+        assert "to_jsonb(%s::double precision)" in sql
+        assert "m.status = 'active'" in sql
+        assert "m.valid_to IS NULL" in sql
+        assert "a.permission IN ('write', 'admin')" in sql
+        assert "version =" not in sql
+    _assert_sql_placeholders_balanced(pool)
+
+
+async def test_postgres_commit_dream_observation_for_share_lock_supersede_and_guards() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    alice = RequestContext(
+        tenant_id="t_dream", user_id="alice", agent_id="agent_a", roles=["member"]
+    )
+    t1 = datetime(2026, 9, 2, 10, 0, tzinfo=UTC)
+
+    obs_team = MemoryItem(
+        id="obs_team_1",
+        tenant_id="t_dream",
+        space_id="team:eng",
+        user_id="alice",
+        agent_id="agent_a",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/eng/observations/obs_team_1.md",
+        layer=MemoryLayer.L2_OBSERVATION,
+        fact_type=FactType.WORLD,
+        text="团队长期坚持 PostgreSQL 16 与双模测试门禁",
+        summary_l0="PostgreSQL 16 双模规范",
+        recorded_at=t1,
+    )
+
+    # 1. Pre-transaction guards fail fast with zero SQL
+    with pytest.raises(PermissionError):
+        await repo.commit_dream_observation(
+            alice,
+            obs_team.model_copy(update={"tenant_id": "other_t"}),
+            [1.0, 0.0, 0.0, 0.0],
+            bucket_scope="team",
+            expected_parent_versions={"p1": 1},
+            parent_source_pairs=[],
+        )
+    with pytest.raises(ValueError):
+        await repo.commit_dream_observation(
+            alice,
+            obs_team.model_copy(update={"layer": MemoryLayer.L1_FACT}),
+            [1.0, 0.0, 0.0, 0.0],
+            bucket_scope="team",
+            expected_parent_versions={"p1": 1},
+            parent_source_pairs=[],
+        )
+    with pytest.raises(ValueError):
+        await repo.commit_dream_observation(
+            alice,
+            obs_team,
+            [1.0, 0.0],  # wrong embedding dim
+            bucket_scope="team",
+            expected_parent_versions={"p1": 1},
+            parent_source_pairs=[],
+        )
+    with pytest.raises(ValueError):
+        await repo.commit_dream_observation(
+            alice,
+            obs_team,
+            [1.0, 0.0, 0.0, 0.0],
+            bucket_scope="team",
+            expected_parent_versions={},
+            parent_source_pairs=[],
+        )
+    with pytest.raises(PermissionError, match="bucket_scope mismatch"):
+        await repo.commit_dream_observation(
+            alice,
+            obs_team,
+            [1.0, 0.0, 0.0, 0.0],
+            bucket_scope="user:alice",
+            expected_parent_versions={"p1": 1},
+            parent_source_pairs=[],
+        )
+    with pytest.raises(PermissionError):
+        await repo.commit_dream_observation(
+            alice,
+            obs_team.model_copy(update={"visibility": Visibility.PRIVATE, "user_id": "bob"}),
+            [1.0, 0.0, 0.0, 0.0],
+            bucket_scope="user:bob",
+            expected_parent_versions={"p1": 1},
+            parent_source_pairs=[],
+        )
+    with pytest.raises(PermissionError):
+        await repo.commit_dream_observation(
+            alice,
+            obs_team.model_copy(update={"visibility": Visibility.AGENT, "agent_id": "agent_b"}),
+            [1.0, 0.0, 0.0, 0.0],
+            bucket_scope="agent:agent_b",
+            expected_parent_versions={"p1": 1},
+            parent_source_pairs=[],
+        )
+    assert pool.executed == []
+
+    # 2. Happy path: advisory lock -> write ACL -> FOR SHARE -> supersede prior obs ->
+    #    insert L2_observation, deduped memory_provenance, memory_links, memory_revisions
+    persisted_obs = obs_team.model_copy(
+        update={
+            "attrs": {"bucket_scope": "team", "parent_memory_ids": ["p1", "p2"]},
+            "content_hash": "computed_h",
+        }
+    )
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "boss", "has_write_acl": True},  # space write row
+            _fake_item_row(persisted_obs),  # INSERT INTO memory_items RETURNING *
+        ]
+    )
+    pool.fetchall_queue.extend(
+        [
+            [
+                {
+                    "id": "p1",
+                    "version": 1,
+                    "status": "active",
+                    "valid_to": None,
+                    "visibility": "team",
+                    "user_id": "alice",
+                    "agent_id": "agent_a",
+                    "uri_path": "mem://team/eng/world/p1.md",
+                },
+                {
+                    "id": "p2",
+                    "version": 2,
+                    "status": "active",
+                    "valid_to": None,
+                    "visibility": "team",
+                    "user_id": "bob",
+                    "agent_id": "agent_b",
+                    "uri_path": "mem://team/eng/world/p2.md",
+                },
+            ],  # SELECT ... FOR SHARE
+            [
+                {
+                    "id": "obs_old_1",
+                    "status": "active",
+                    "valid_to": None,
+                    "version": 1,
+                }
+            ],  # active prior L2_observation in same bucket
+        ]
+    )
+    committed = await repo.commit_dream_observation(
+        alice,
+        obs_team,
+        [1.0, 0.0, 0.0, 0.0],
+        bucket_scope="team",
+        expected_parent_versions={"p2": 2, "p1": 1},
+        parent_source_pairs=[("p1", "src_shared"), ("p2", "src_shared"), ("p2", "")],
+        supersede_existing_in_bucket=True,
+    )
+    assert committed is not None
+    assert committed.id == "obs_team_1"
+    assert committed.attrs["bucket_scope"] == "team"
+    assert committed.attrs["parent_memory_ids"] == ["p1", "p2"]
+    assert committed.source_ids == ["src_shared"]
+    assert pool.tx_events == ["begin", "commit"]
+
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_dream",))
+    assert pool.executed[1] == (
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        ("dream:t_dream:team:eng:team:team",),
+    )
+    # Lock key must be psycopg3 TEXT-dumpable
+    assert (
+        len(Transformer().dump_sequence(list(pool.executed[1][1]), [PyFormat.TEXT])) == 1
+    )
+    for_share_sql, for_share_params = pool.executed[3]
+    assert "FOR SHARE" in for_share_sql
+    assert "id = ANY(%s)" in for_share_sql
+    assert for_share_params == ("t_dream", "team:eng", ["p1", "p2"])
+
+    sqls = [sql for sql, _ in pool.executed]
+    assert any(
+        "attrs_json ->> 'bucket_scope' = %s" in s and "layer = 'L2_observation'" in s
+        for s in sqls
+    )
+    assert any(
+        "UPDATE memory_items" in s
+        and "status = 'invalidated'" in s
+        and "version = version + 1" in s
+        for s in sqls
+    )
+    sup_rev_calls = [
+        params
+        for sql, params in pool.executed
+        if "INSERT INTO memory_revisions" in sql and "dream_superseded" in params
+    ]
+    assert len(sup_rev_calls) == 1
+    assert sup_rev_calls[0][3] == "invalidate"
+    assert sup_rev_calls[0][4] == "dream_superseded"
+
+    insert_obs_calls = [
+        (sql, params)
+        for sql, params in pool.executed
+        if "INSERT INTO memory_items" in sql
+    ]
+    assert len(insert_obs_calls) == 1
+    insert_obs_params = insert_obs_calls[0][1]
+    assert any(isinstance(p, Vector) for p in insert_obs_params)
+    assert any(
+        isinstance(p, Jsonb)
+        and p.obj.get("bucket_scope") == "team"
+        and p.obj.get("parent_memory_ids") == ["p1", "p2"]
+        for p in insert_obs_params
+    )
+
+    prov_calls = [
+        (sql, params)
+        for sql, params in pool.executed
+        if "INSERT INTO memory_provenance" in sql
+    ]
+    assert len(prov_calls) == 1  # deduplicated src_shared, skipped empty ""
+    assert "ON CONFLICT (memory_id, source_id) DO NOTHING" in prov_calls[0][0]
+    assert prov_calls[0][1][2] == "src_shared"
+    assert prov_calls[0][1][3] == "p1"
+
+    link_calls = [
+        (sql, params)
+        for sql, params in pool.executed
+        if "INSERT INTO memory_links" in sql
+    ]
+    assert len(link_calls) == 2
+    assert {params[4] for _, params in link_calls} == {"p1", "p2"}
+    assert all(params[5] == "related" and params[6] == "" for _, params in link_calls)
+
+    consolidate_rev_calls = [
+        params
+        for sql, params in pool.executed
+        if "INSERT INTO memory_revisions" in sql and "dream_consolidate" in params
+    ]
+    assert len(consolidate_rev_calls) == 1
+    assert consolidate_rev_calls[0][4] == "dream_consolidation"
+    _assert_sql_placeholders_balanced(pool)
+
+    # 3. Parent version drift / invalidation / missing row aborts cleanly returning None
+    for drift_label, drifted_rows in (
+        (
+            "version_bumped",
+            [
+                {
+                    "id": "p1",
+                    "version": 2,  # expected 1!
+                    "status": "active",
+                    "valid_to": None,
+                    "visibility": "team",
+                    "user_id": "alice",
+                    "agent_id": "agent_a",
+                    "uri_path": "mem://team/eng/world/p1.md",
+                }
+            ],
+        ),
+        (
+            "invalidated",
+            [
+                {
+                    "id": "p1",
+                    "version": 1,
+                    "status": "invalidated",
+                    "valid_to": t1,
+                    "visibility": "team",
+                    "user_id": "alice",
+                    "agent_id": "agent_a",
+                    "uri_path": "mem://team/eng/world/p1.md",
+                }
+            ],
+        ),
+        ("erased_missing", []),
+    ):
+        pool.executed.clear()
+        pool.fetchone_queue.append({"kind": "team", "owner_id": "boss", "has_write_acl": True})
+        pool.fetchall_queue.append(drifted_rows)
+        aborted = await repo.commit_dream_observation(
+            alice,
+            obs_team,
+            [1.0, 0.0, 0.0, 0.0],
+            bucket_scope="team",
+            expected_parent_versions={"p1": 1},
+            parent_source_pairs=[("p1", "s1")],
+        )
+        assert aborted is None, drift_label
+        assert not any(
+            sql.lstrip().startswith(("INSERT", "UPDATE")) for sql, _ in pool.executed
+        ), drift_label
+        _assert_sql_placeholders_balanced(pool)
+
+    # 4. Cross-bucket parent raises PermissionError and rolls back without writes
+    pool.executed.clear()
+    pool.tx_events.clear()
+    pool.fetchone_queue.append({"kind": "team", "owner_id": "boss", "has_write_acl": True})
+    pool.fetchall_queue.append(
+        [
+            {
+                "id": "p_priv",
+                "version": 1,
+                "status": "active",
+                "valid_to": None,
+                "visibility": "private",
+                "user_id": "alice",
+                "agent_id": "agent_a",
+                "uri_path": "mem://private/alice/p.md",
+            }
+        ]
+    )
+    with pytest.raises(PermissionError, match="Cross-bucket consolidation forbidden"):
+        await repo.commit_dream_observation(
+            alice,
+            obs_team,
+            [1.0, 0.0, 0.0, 0.0],
+            bucket_scope="team",
+            expected_parent_versions={"p_priv": 1},
+            parent_source_pairs=[],
+        )
+    assert pool.tx_events == ["begin", "rollback"]
+    assert not any(sql.lstrip().startswith(("INSERT", "UPDATE")) for sql, _ in pool.executed)
+    _assert_sql_placeholders_balanced(pool)
+
+    # 5. Restricted write ACL: ZERO exemption for non-admin space owner or space_row is None
+    obs_restricted = obs_team.model_copy(
+        update={
+            "id": "obs_rest_1",
+            "visibility": Visibility.RESTRICTED,
+            "uri_path": "mem://team/eng/sec/observations/obs_rest_1.md",
+        }
+    )
+    for space_row_case in (
+        {"kind": "team", "owner_id": "alice", "has_write_acl": False},  # non-admin space owner!
+        None,  # uninitialized space!
+    ):
+        pool.executed.clear()
+        pool.tx_events.clear()
+        pool.fetchone_queue.extend([space_row_case, None])  # space_row + denied memory_acl
+        with pytest.raises(PermissionError, match="Write ACL denied"):
+            await repo.commit_dream_observation(
+                alice,
+                obs_restricted,
+                [1.0, 0.0, 0.0, 0.0],
+                bucket_scope="uri:mem://team/eng/sec",
+                expected_parent_versions={"p_sec": 1},
+                parent_source_pairs=[],
+            )
+        assert pool.tx_events == ["begin", "rollback"]
+        assert any("FROM memory_acl a" in sql for sql, _ in pool.executed)
+        assert not any("FOR SHARE" in sql for sql, _ in pool.executed)
+        _assert_sql_placeholders_balanced(pool)
+
+    # 5b. Restricted observation with explicit write ACL strips /observations to match parent bucket
+    pool.executed.clear()
+    persisted_rest = obs_restricted.model_copy(
+        update={
+            "attrs": {
+                "bucket_scope": "uri:mem://team/eng/sec",
+                "parent_memory_ids": ["p_sec"],
+            },
+            "content_hash": "h_rest",
+        }
+    )
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "boss", "has_write_acl": True},
+            {"ok": 1},  # explicit restricted memory_acl write grant
+            _fake_item_row(persisted_rest),
+        ]
+    )
+    pool.fetchall_queue.extend(
+        [
+            [
+                {
+                    "id": "p_sec",
+                    "version": 1,
+                    "status": "active",
+                    "valid_to": None,
+                    "visibility": "restricted",
+                    "user_id": "alice",
+                    "agent_id": "agent_a",
+                    "uri_path": "mem://team/eng/sec/secret1.md",
+                }
+            ],
+            [],  # no prior active observation
+        ]
+    )
+    committed_rest = await repo.commit_dream_observation(
+        alice,
+        obs_restricted,
+        [1.0, 0.0, 0.0, 0.0],
+        bucket_scope="uri:mem://team/eng/sec",
+        expected_parent_versions={"p_sec": 1},
+        parent_source_pairs=[("p_sec", "src_sec")],
+    )
+    assert committed_rest is not None
+    assert committed_rest.attrs["bucket_scope"] == "uri:mem://team/eng/sec"
+    assert pool.executed[1] == (
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        ("dream:t_dream:team:eng:restricted:uri:mem://team/eng/sec",),
+    )
+    _assert_sql_placeholders_balanced(pool)
+
+
+async def test_postgres_list_active_spaces_for_dream_rls_and_acl_sql() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    alice = RequestContext(
+        tenant_id="t_spaces", user_id="alice", agent_id="agent_a", roles=["member"]
+    )
+    t1 = datetime(2026, 9, 3, 10, 0, tzinfo=UTC)
+
+    for bad_limit in (0, -1, True):
+        with pytest.raises(ValueError):
+            await repo.list_active_spaces_for_dream(alice, limit=bad_limit)
+    assert pool.executed == []
+
+    pool.fetchall_queue.append(
+        [
+            {
+                "id": "personal:alice",
+                "tenant_id": "t_spaces",
+                "kind": "personal",
+                "owner_id": "alice",
+                "default_visibility": "private",
+                "config_json": {},
+                "created_at": t1,
+            },
+            {
+                "id": "team:eng",
+                "tenant_id": "t_spaces",
+                "kind": "team",
+                "owner_id": "boss",
+                "default_visibility": "team",
+                "config_json": {},
+                "created_at": t1,
+            },
+        ]
+    )
+    spaces = await repo.list_active_spaces_for_dream(alice, limit=25)
+    assert [sp.id for sp in spaces] == ["personal:alice", "team:eng"]
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_spaces",))
+    sql, params = pool.executed[1]
+    assert "FROM spaces sp" in sql
+    assert "sp.tenant_id = %s" in sql
+    assert "(sp.kind = 'personal' AND sp.owner_id = %s)" in sql
+    assert "sp.kind != 'personal'" in sql
+    assert "a.permission IN ('write', 'admin')" in sql
+    assert "ORDER BY sp.created_at DESC, sp.id ASC" in sql
+    assert params == ("t_spaces", "alice", 0, "alice", "alice", 25)
+    _assert_sql_placeholders_balanced(pool)
+
+
+async def test_postgres_recall_filters_layers_sql_pushdown_in_hybrid_and_graph() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    alice = RequestContext(
+        tenant_id="t_layers", user_id="alice", agent_id="agent_a", roles=["member"]
+    )
+
+    # 1. Empty layers list short-circuits with zero SQL
+    assert (
+        await repo.hybrid_search(
+            alice,
+            "team:eng",
+            "PostgreSQL",
+            [1.0, 0.0, 0.0, 0.0],
+            filters=RecallFilters(layers=[]),
+        )
+        == []
+    )
+    assert (
+        await repo.expand_graph_neighbors(
+            alice,
+            "team:eng",
+            ["m_seed"],
+            hops=1,
+            filters=RecallFilters(layers=[]),
+        )
+        == []
+    )
+    assert pool.executed == []
+
+    # 2. hybrid_search pushes m.layer = ANY(%s) into BOTH vec and FTS queries
+    pool.fetchall_queue.extend([[], []])
+    await repo.hybrid_search(
+        alice,
+        "team:eng",
+        "PostgreSQL 架构",
+        [1.0, 0.0, 0.0, 0.0],
+        filters=RecallFilters(layers=[MemoryLayer.L2_OBSERVATION]),
+    )
+    for idx in (1, 2):
+        sql, params = pool.executed[idx]
+        assert "m.layer = ANY(%s)" in sql
+        assert ["L2_observation"] in params
+    _assert_sql_placeholders_balanced(pool)
+
+    # 3. expand_graph_neighbors pushes m.layer = ANY(%s) into hop-1 query
+    pool.executed.clear()
+    pool.fetchall_queue.extend([[{"id": "m_seed"}], []])
+    await repo.expand_graph_neighbors(
+        alice,
+        "team:eng",
+        ["m_seed"],
+        hops=1,
+        filters=RecallFilters(layers=[MemoryLayer.L2_OBSERVATION]),
+    )
+    hop1_sql, hop1_params = pool.executed[2]
+    assert "m.layer = ANY(%s)" in hop1_sql
+    assert ["L2_observation"] in hop1_params
+    _assert_sql_placeholders_balanced(pool)
+
+
+async def test_postgres_cascade_erase_subject_derived_l2_observation_closure() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    admin = RequestContext(
+        tenant_id="t_erase_obs", user_id="boss", agent_id="agent_admin", roles=["admin"]
+    )
+
+    # 1. Space-scoped erasure merges Bob's derived shared team L2_observation into erased IDs
+    pool.fetchone_queue.append({"kind": "team", "owner_id": "boss"})
+    pool.fetchall_queue.extend(
+        [
+            [{"id": "m_alice_1"}],  # initial subject memory_items
+            [{"id": "obs_team_bob"}],  # derived L2_observation citing m_alice_1
+        ]
+    )
+    pool.next_rowcount = 2
+    counts = await repo.cascade_erase_subject(admin, "team:eng", "alice")
+    assert counts["items"] == 2
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_erase_obs",))
+
+    derived_select_calls = [
+        (sql, params)
+        for sql, params in pool.executed
+        if "m.layer = 'L2_observation'" in sql
+    ]
+    assert len(derived_select_calls) == 1
+    derived_sql, derived_params = derived_select_calls[0]
+    assert "p.parent_memory_id = ANY(%s)" in derived_sql
+    assert "jsonb_typeof(m.attrs_json -> 'parent_memory_ids') = 'array'" in derived_sql
+    assert "jsonb_array_elements_text(" in derived_sql
+    assert "je.val = ANY(%s)" in derived_sql
+    assert derived_params == ["t_erase_obs", "team:eng", ["m_alice_1"], ["m_alice_1"]]
+
+    expected_erased = ["m_alice_1", "obs_team_bob"]
+    for table in ("memory_provenance", "memory_revisions", "memory_links", "memory_items"):
+        matching = [
+            (sql, params)
+            for sql, params in pool.executed
+            if f"DELETE FROM {table}" in sql
+        ]
+        assert len(matching) == 1, table
+        del_sql, del_params = matching[0]
+        assert expected_erased in del_params, f"{table} missing derived obs ID"
+        if table == "memory_items":
+            assert "(user_id = %s OR id = ANY(%s))" in del_sql
+    _assert_sql_placeholders_balanced(pool)
+
+    # 2. Admin global erasure (space_id=None) excludes personal spaces in derived closure query too
+    pool.executed.clear()
+    pool.fetchall_queue.extend(
+        [
+            [{"id": "m_alice_shared"}],
+            [{"id": "obs_shared_2"}],
+        ]
+    )
+    await repo.cascade_erase_subject(admin, None, "alice")
+    global_derived_sql = next(
+        sql for sql, _ in pool.executed if "m.layer = 'L2_observation'" in sql
+    )
+    assert "LEFT(m.space_id, 9) != 'personal:'" in global_derived_sql
+    assert "sp.kind = 'personal'" in global_derived_sql
     _assert_sql_placeholders_balanced(pool)
 
 

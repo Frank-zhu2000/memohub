@@ -43,9 +43,17 @@ from memohub.models import (
     RequestContext,
     RetainRequest,
     RetainResponse,
+    ReviewDecisionRequest,
+    ReviewItem,
+    ReviewKind,
+    ReviewListResponse,
+    ReviewStatus,
+    ReviewSubmitRequest,
     SlotInvalidateRequest,
     SlotListResponse,
     SlotUpsertRequest,
+    SpaceConfigUpdateRequest,
+    SpaceRecord,
     UriNode,
     UriTier,
     UserProfile,
@@ -103,6 +111,13 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
         "description": (
             "HMAC-SHA256 verified, idempotent business event adapters (`order`, `ticket`, "
             "`github_ci`, `generic`) projecting into structured slots and optional narratives."
+        ),
+    },
+    {
+        "name": "reviews",
+        "description": (
+            "Space-level `review_policy` configuration and human-in-the-loop `review_queue` "
+            "approval, rejection, submitter cancellation, and CAS-guarded retraction."
         ),
     },
     {
@@ -724,6 +739,199 @@ async def ingest_event(
             ]
         ) from exc
     return await engine.ingest_event(ctx, space_id, req)
+
+
+@app.patch(
+    "/v1/spaces/{space_id}/config",
+    tags=["reviews"],
+    response_model=SpaceRecord,
+    summary="Update space review_policy configuration",
+    description=(
+        "Update space-level `review_policy` (`none`, `restricted_only`, `team_and_restricted`, "
+        "`all`) and optional `review_require_self_approval` flag. Restricted to space `owner`, "
+        "`admin` role, or space-wide `ADMIN` ACL."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422},
+)
+async def update_space_config(
+    space_id: str,
+    req: SpaceConfigUpdateRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> SpaceRecord:
+    return await engine.update_space_config(ctx, space_id, req)
+
+
+@app.post(
+    "/v1/spaces/{space_id}/reviews",
+    status_code=201,
+    tags=["reviews"],
+    response_model=ReviewItem,
+    summary="Submit a pending review_queue proposal",
+    description=(
+        "Validate, guard against prompt injection, and enqueue a pending `memory_item` or "
+        "`slot_update` proposal into `review_queue` without polluting recall indexes."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422_GUARD},
+)
+async def submit_review(
+    space_id: str,
+    req: ReviewSubmitRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> ReviewItem:
+    return await engine.submit_review(ctx, space_id, req)
+
+
+@app.get(
+    "/v1/spaces/{space_id}/reviews",
+    tags=["reviews"],
+    response_model=ReviewListResponse,
+    summary="List caller-visible review_queue items",
+    description=(
+        "List `review_queue` proposals visible to the caller in `space_id` via SQL-pushed "
+        "tenant, approver, and private-owner isolation filters."
+    ),
+    responses={401: _ERR_401, 422: _ERR_422},
+)
+async def list_reviews(
+    space_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    status: Annotated[ReviewStatus | None, Query()] = None,
+    kind: Annotated[ReviewKind | None, Query()] = None,
+    subject_id: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+) -> ReviewListResponse:
+    reviews = await engine.list_reviews(
+        ctx, space_id, status=status, kind=kind, subject_id=subject_id, limit=limit
+    )
+    return ReviewListResponse(reviews=reviews)
+
+
+@app.get(
+    "/v1/spaces/{space_id}/reviews/{review_id}",
+    tags=["reviews"],
+    response_model=ReviewItem,
+    summary="Get a single review_queue proposal",
+    description=(
+        "Fetch a single review item by `review_id` when visible to the caller; hidden private "
+        "or cross-tenant records return HTTP 404."
+    ),
+    responses={401: _ERR_401, 404: _ERR_404},
+)
+async def get_review(
+    space_id: str,
+    review_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> ReviewItem:
+    item = await engine.get_review(ctx, space_id, review_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Review item not found")
+    return item
+
+
+@app.post(
+    "/v1/spaces/{space_id}/reviews/{review_id}:approve",
+    tags=["reviews"],
+    response_model=ReviewItem,
+    summary="Atomically approve and materialize a review_queue proposal",
+    description=(
+        "Approve a `pending` review item: materializes `memory_item` (vector + FTS + provenance) "
+        "or CAS-applies `slot_update` (HTTP 409 on version drift) and writes `memory_revisions`."
+    ),
+    responses={
+        401: _ERR_401,
+        403: _ERR_403,
+        404: _ERR_404,
+        409: _ERR_409,
+        422: _ERR_422_GUARD,
+        503: _ERR_503,
+    },
+)
+async def approve_review(
+    space_id: str,
+    review_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    req: ReviewDecisionRequest | None = None,
+) -> ReviewItem:
+    reason = req.reason if req is not None else ""
+    item = await engine.approve_review(ctx, space_id, review_id, reason=reason)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Review item not found")
+    return item
+
+
+@app.post(
+    "/v1/spaces/{space_id}/reviews/{review_id}:reject",
+    tags=["reviews"],
+    response_model=ReviewItem,
+    summary="Reject a pending review_queue proposal",
+    description="Transition a `pending` review item to `rejected` (approvers only).",
+    responses={401: _ERR_401, 403: _ERR_403, 404: _ERR_404, 409: _ERR_409},
+)
+async def reject_review(
+    space_id: str,
+    review_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    req: ReviewDecisionRequest | None = None,
+) -> ReviewItem:
+    reason = req.reason if req is not None else ""
+    item = await engine.reject_review(ctx, space_id, review_id, reason=reason)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Review item not found")
+    return item
+
+
+@app.post(
+    "/v1/spaces/{space_id}/reviews/{review_id}:cancel",
+    tags=["reviews"],
+    response_model=ReviewItem,
+    summary="Cancel a caller-submitted pending review_queue proposal",
+    description="Allow the original submitter to cancel their own `pending` review item.",
+    responses={401: _ERR_401, 403: _ERR_403, 404: _ERR_404, 409: _ERR_409},
+)
+async def cancel_review(
+    space_id: str,
+    review_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    req: ReviewDecisionRequest | None = None,
+) -> ReviewItem:
+    reason = req.reason if req is not None else ""
+    item = await engine.cancel_review(ctx, space_id, review_id, reason=reason)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Review item not found")
+    return item
+
+
+@app.post(
+    "/v1/spaces/{space_id}/reviews/{review_id}:retract",
+    tags=["reviews"],
+    response_model=ReviewItem,
+    summary="Retract an approved review_queue proposal with CAS protection",
+    description=(
+        "One-click retract for an `approved` review item: invalidates approved `memory_item` or "
+        "restores pre-approval `memory_slot` value (HTTP 409 if the slot drifted to a newer "
+        "version) while recording `memory_revisions`."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 404: _ERR_404, 409: _ERR_409},
+)
+async def retract_review(
+    space_id: str,
+    review_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    req: ReviewDecisionRequest | None = None,
+) -> ReviewItem:
+    reason = req.reason if req is not None else ""
+    item = await engine.retract_review(ctx, space_id, review_id, reason=reason)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Review item not found")
+    return item
 
 
 @app.get(

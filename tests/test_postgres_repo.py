@@ -52,6 +52,7 @@ _TENANT_TABLES = (
     "memory_revisions",
     "memory_acl",
     "memory_slots",
+    "review_queue",
 )
 
 
@@ -241,13 +242,13 @@ def test_docker_compose_uses_named_volume_and_no_host_bind_mount() -> None:
 
 
 async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -> None:
-    # All 29 abstract methods of StorageRepository must be concrete on PostgresRepository
+    # All 35 abstract methods of StorageRepository must be concrete on PostgresRepository
     abstract_methods = {
         name
         for name, val in inspect.getmembers(StorageRepository)
         if getattr(val, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 29
+    assert len(abstract_methods) == 35
     for method_name in abstract_methods:
         impl = getattr(PostgresRepository, method_name)
         assert impl is not getattr(StorageRepository, method_name)
@@ -322,8 +323,9 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     pool.next_rowcount = 1
     await repo.cascade_erase_subject(boss_admin, None, "alice")
     delete_sqls = [sql for sql, _ in pool.executed if "DELETE FROM" in sql]
-    assert len(delete_sqls) == 6
+    assert len(delete_sqls) == 7
     assert any("DELETE FROM memory_slots" in sql for sql in delete_sqls)
+    assert any("DELETE FROM review_queue" in sql for sql in delete_sqls)
     assert any(
         "DELETE FROM memory_revisions" in sql and "FROM memory_slots" in sql
         for sql in delete_sqls
@@ -489,6 +491,7 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
         "provenance": 2,
         "revisions": 2,
         "slots": 2,
+        "reviews": 2,
     }
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_rls",))
 
@@ -1428,6 +1431,103 @@ async def test_postgres_save_event_and_slots_advisory_locks_and_rollback_hygiene
         )
     assert pool.tx_events == ["begin", "rollback"]
     assert "src_ev_pg_rolled_back" not in repo._source_tenants
+
+
+async def test_postgres_decide_review_for_update_advisory_lock_and_rollback_on_drift() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    owner = RequestContext(tenant_id="t_pg_rev", user_id="owner", roles=["owner"])
+    t0 = datetime(2026, 7, 1, 9, 0, tzinfo=UTC)
+
+    # 1. Approve slot_update acquires FOR UPDATE on review_queue + advisory lock + slot FOR UPDATE
+    review_row = {
+        "id": "revq_pg_1",
+        "tenant_id": "t_pg_rev",
+        "space_id": "team:eng",
+        "subject_id": "svc",
+        "kind": "slot_update",
+        "status": "pending",
+        "visibility": "team",
+        "uri_path": "mem://team/eng/slots/account.tier.md",
+        "target_key": "account.tier",
+        "expected_version": 1,
+        "payload_json": {"proposed_value": "pro"},
+        "snapshot_json": {},
+        "submitted_by": "bob",
+        "submitted_agent_id": "claude",
+        "decided_by": None,
+        "decision_reason": "",
+        "created_at": t0,
+        "decided_at": None,
+        "retracted_at": None,
+    }
+    existing_slot_row = {
+        "id": "slot_pg_v1",
+        "tenant_id": "t_pg_rev",
+        "space_id": "team:eng",
+        "subject_id": "svc",
+        "agent_id": "claude",
+        "slot_key": "account.tier",
+        "value_json": "free",
+        "value_type": "string",
+        "schema_spec_json": None,
+        "visibility": "team",
+        "uri_path": "mem://team/eng/slots/account.tier.md",
+        "source_id": None,
+        "valid_from": t0,
+        "valid_to": None,
+        "recorded_at": t0,
+        "expired_at": None,
+        "status": "active",
+        "version": 2,  # drifted from expected_version=1
+        "updated_by": "owner",
+    }
+    pool.fetchone_queue.extend(
+        [
+            review_row,
+            {
+                "id": "team:eng",
+                "tenant_id": "t_pg_rev",
+                "kind": "team",
+                "owner_id": "owner",
+                "default_visibility": "team",
+                "config_json": {},
+                "created_at": t0,
+                "has_admin_acl": False,
+            },
+            existing_slot_row,
+        ]
+    )
+    with pytest.raises(ConflictError) as exc:
+        await repo.decide_review(
+            owner,
+            "team:eng",
+            "revq_pg_1",
+            action="approve",
+            materialized_slot=MemorySlot(
+                id="slot_pg_v2",
+                tenant_id="t_pg_rev",
+                space_id="team:eng",
+                subject_id="svc",
+                slot_key="account.tier",
+                value="pro",
+                value_type=SlotValueType.STRING,
+                visibility=Visibility.TEAM,
+                uri_path="mem://team/eng/slots/account.tier.md",
+                updated_by="owner",
+            ),
+        )
+    assert exc.value.expected_version == 1
+    assert exc.value.actual_version == 2
+    assert pool.tx_events == ["begin", "rollback"]
+    sqls = [sql for sql, _ in pool.executed]
+    assert any("FROM review_queue" in s and "FOR UPDATE" in s for s in sqls)
+    assert any("pg_advisory_xact_lock" in s for s in sqls)
+    assert any("FROM memory_slots" in s and "FOR UPDATE" in s for s in sqls)
 
 
 @pytest.mark.postgres

@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import sqlite_vec
 
@@ -29,6 +29,9 @@ from memohub.models import (
     MemoryStatus,
     RecallFilters,
     RequestContext,
+    ReviewItem,
+    ReviewKind,
+    ReviewStatus,
     SlotSchemaSpec,
     SlotValueType,
     SpaceKind,
@@ -41,8 +44,10 @@ from memohub.storage.base import (
     StorageRepository,
     build_erase_space_filter,
     build_recall_filter_sql,
+    can_approve_review_item,
     eval_acl_manage_access,
     eval_profile_write_access,
+    eval_review_approver_access,
     eval_space_write_access,
     eval_subject_erase_access,
     recall_filters_are_empty,
@@ -1558,6 +1563,9 @@ class SqliteRepository(StorageRepository):
                 slots_filter = build_erase_space_filter(
                     "memory_slots", space_id, exclude_personal=exclude_personal, pg=False
                 )
+                reviews_filter = build_erase_space_filter(
+                    "review_queue", space_id, exclude_personal=exclude_personal, pg=False
+                )
 
                 prov_cur = conn.execute(
                     f"""
@@ -1642,6 +1650,13 @@ class SqliteRepository(StorageRepository):
                     """,
                     subject_params,
                 )
+                reviews_cur = conn.execute(
+                    f"""
+                    DELETE FROM review_queue
+                    WHERE tenant_id = ? AND subject_id = ?{reviews_filter}
+                    """,
+                    subject_params,
+                )
                 return {
                     "items": items_cur.rowcount,
                     "sources": sources_cur.rowcount,
@@ -1649,6 +1664,7 @@ class SqliteRepository(StorageRepository):
                     "provenance": prov_cur.rowcount,
                     "revisions": rev_cur.rowcount,
                     "slots": slots_cur.rowcount,
+                    "reviews": reviews_cur.rowcount,
                 }
 
     def _fetch_space_write_row(
@@ -2159,3 +2175,903 @@ class SqliteRepository(StorageRepository):
                     )
                     applied_slots.append(saved_slot)
                 return saved_source, True, applied_slots
+
+    def _row_to_review(self, row: sqlite3.Row) -> ReviewItem:
+        return ReviewItem(
+            id=row["id"],
+            tenant_id=row["tenant_id"],
+            space_id=row["space_id"],
+            subject_id=row["subject_id"],
+            kind=ReviewKind(row["kind"]),
+            status=ReviewStatus(row["status"]),
+            visibility=Visibility(row["visibility"]),
+            uri_path=row["uri_path"] or "",
+            target_key=row["target_key"] or "",
+            expected_version=(
+                int(row["expected_version"]) if row["expected_version"] is not None else None
+            ),
+            payload=json.loads(row["payload_json"] or "{}"),
+            snapshot=json.loads(row["snapshot_json"] or "{}"),
+            submitted_by=row["submitted_by"],
+            submitted_agent_id=row["submitted_agent_id"] or "default",
+            decided_by=row["decided_by"],
+            decision_reason=row["decision_reason"] or "",
+            created_at=_parse_dt(row["created_at"]) or utc_now(),
+            decided_at=_parse_dt(row["decided_at"]),
+            retracted_at=_parse_dt(row["retracted_at"]),
+        )
+
+    def _fetch_space_approver_row(
+        self,
+        conn: sqlite3.Connection,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        uri_path: str | None = None,
+    ) -> sqlite3.Row | None:
+        if uri_path:
+            uri_match_sql = _sqlite_uri_prefix_match_sql("?")
+            return conn.execute(
+                f"""
+                SELECT
+                    sp.id,
+                    sp.tenant_id,
+                    sp.kind,
+                    sp.owner_id,
+                    sp.default_visibility,
+                    sp.config_json,
+                    sp.created_at,
+                    EXISTS (
+                        SELECT 1 FROM memory_acl a
+                        WHERE a.tenant_id = sp.tenant_id
+                          AND a.space_id = sp.id
+                          AND a.principal_id = ?
+                          AND a.permission = 'admin'
+                          AND (a.resource_uri_prefix = 'mem://' OR {uri_match_sql})
+                    ) AS has_admin_acl
+                FROM spaces sp
+                WHERE sp.tenant_id = ? AND sp.id = ?
+                LIMIT 1
+                """,
+                (ctx.user_id, uri_path, uri_path, uri_path, ctx.tenant_id, space_id),
+            ).fetchone()
+        return conn.execute(
+            """
+            SELECT
+                sp.id,
+                sp.tenant_id,
+                sp.kind,
+                sp.owner_id,
+                sp.default_visibility,
+                sp.config_json,
+                sp.created_at,
+                EXISTS (
+                    SELECT 1 FROM memory_acl a
+                    WHERE a.tenant_id = sp.tenant_id
+                      AND a.space_id = sp.id
+                      AND a.principal_id = ?
+                      AND a.permission = 'admin'
+                      AND a.resource_uri_prefix = 'mem://'
+                ) AS has_admin_acl
+            FROM spaces sp
+            WHERE sp.tenant_id = ? AND sp.id = ?
+            LIMIT 1
+            """,
+            (ctx.user_id, ctx.tenant_id, space_id),
+        ).fetchone()
+
+    async def update_space_config(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        config_patch: dict[str, Any],
+    ) -> SpaceRecord:
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                row = self._fetch_space_approver_row(conn, ctx, space_id)
+                if not eval_review_approver_access(ctx, space_id, row):
+                    raise PermissionError(
+                        f"Only space owner or admin may update config for space {space_id!r}"
+                    )
+                if row is None:
+                    is_personal = space_id == "personal" or space_id.startswith("personal:")
+                    new_space = SpaceRecord(
+                        id=space_id,
+                        tenant_id=ctx.tenant_id,
+                        kind=SpaceKind.PERSONAL if is_personal else SpaceKind.TEAM,
+                        owner_id=ctx.user_id,
+                        default_visibility=(
+                            Visibility.PRIVATE if is_personal else Visibility.TEAM
+                        ),
+                        config=dict(config_patch),
+                    )
+                    return self._ensure_space_in_tx(conn, ctx, new_space)
+
+                existing_cfg = json.loads(row["config_json"] or "{}")
+                merged_cfg = {**existing_cfg, **config_patch}
+                conn.execute(
+                    """
+                    UPDATE spaces
+                    SET config_json = ?
+                    WHERE tenant_id = ? AND id = ?
+                    """,
+                    (json.dumps(merged_cfg, ensure_ascii=False), ctx.tenant_id, space_id),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM spaces WHERE tenant_id = ? AND id = ? LIMIT 1",
+                    (ctx.tenant_id, space_id),
+                ).fetchone()
+                assert updated is not None
+                return _row_to_space(updated)
+
+    async def is_space_approver(self, ctx: RequestContext, space_id: str) -> bool:
+        with self._read_conn() as conn:
+            row = self._fetch_space_approver_row(conn, ctx, space_id)
+        return eval_review_approver_access(ctx, space_id, row)
+
+    async def create_review(self, ctx: RequestContext, review: ReviewItem) -> ReviewItem:
+        if review.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant review submission denied")
+        if review.visibility == Visibility.PRIVATE and review.subject_id != ctx.user_id:
+            raise PermissionError("Cannot submit a private review item for another user")
+
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO review_queue (
+                        id, tenant_id, space_id, subject_id, kind, status, visibility,
+                        uri_path, target_key, expected_version, payload_json, snapshot_json,
+                        submitted_by, submitted_agent_id, decided_by, decision_reason,
+                        created_at, decided_at, retracted_at
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?,
+                        ?, ?, ?
+                    )
+                    """,
+                    (
+                        review.id,
+                        ctx.tenant_id,
+                        review.space_id,
+                        review.subject_id,
+                        review.kind.value,
+                        review.status.value,
+                        review.visibility.value,
+                        review.uri_path,
+                        review.target_key,
+                        review.expected_version,
+                        json.dumps(review.payload, ensure_ascii=False),
+                        json.dumps(review.snapshot, ensure_ascii=False),
+                        review.submitted_by,
+                        review.submitted_agent_id,
+                        review.decided_by,
+                        review.decision_reason,
+                        _iso(review.created_at),
+                        _iso(review.decided_at),
+                        _iso(review.retracted_at),
+                    ),
+                )
+                stored = conn.execute(
+                    "SELECT * FROM review_queue WHERE id = ? AND tenant_id = ? LIMIT 1",
+                    (review.id, ctx.tenant_id),
+                ).fetchone()
+                assert stored is not None
+                return self._row_to_review(stored)
+
+    def _review_read_acl_sql(self, ctx: RequestContext) -> tuple[str, list[Any]]:
+        is_admin = 1 if "admin" in ctx.roles else 0
+        uri_match_sql = _sqlite_uri_prefix_match_sql("r.uri_path")
+        sql = f"""(
+            (r.visibility = 'private' AND r.subject_id = ?)
+            OR (
+                r.visibility != 'private' AND (
+                    r.submitted_by = ?
+                    OR ? = 1
+                    OR EXISTS (
+                        SELECT 1 FROM spaces sp
+                        WHERE sp.tenant_id = r.tenant_id AND sp.id = r.space_id
+                          AND sp.owner_id = ?
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM memory_acl a
+                        WHERE a.tenant_id = r.tenant_id AND a.space_id = r.space_id
+                          AND a.principal_id = ? AND a.permission = 'admin'
+                          AND (
+                              a.resource_uri_prefix = 'mem://'
+                              OR (r.uri_path != '' AND {uri_match_sql})
+                          )
+                    )
+                )
+            )
+        )"""
+        return sql, [ctx.user_id, ctx.user_id, is_admin, ctx.user_id, ctx.user_id]
+
+    async def get_review(
+        self, ctx: RequestContext, space_id: str, review_id: str
+    ) -> ReviewItem | None:
+        acl_sql, acl_params = self._review_read_acl_sql(ctx)
+        with self._read_conn() as conn:
+            row = conn.execute(
+                f"""
+                SELECT r.*
+                FROM review_queue r
+                WHERE r.tenant_id = ? AND r.space_id = ? AND r.id = ?
+                  AND {acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, space_id, review_id, *acl_params],
+            ).fetchone()
+            return self._row_to_review(row) if row is not None else None
+
+    async def list_reviews(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        status: ReviewStatus | None = None,
+        kind: ReviewKind | None = None,
+        subject_id: str | None = None,
+        limit: int = 50,
+    ) -> list[ReviewItem]:
+        acl_sql, acl_params = self._review_read_acl_sql(ctx)
+        clauses = ["r.tenant_id = ?", "r.space_id = ?", acl_sql]
+        params: list[Any] = [ctx.tenant_id, space_id, *acl_params]
+        if status is not None:
+            clauses.append("r.status = ?")
+            params.append(status.value)
+        if kind is not None:
+            clauses.append("r.kind = ?")
+            params.append(kind.value)
+        if subject_id is not None:
+            clauses.append("r.subject_id = ?")
+            params.append(subject_id)
+        params.append(max(1, min(int(limit), 500)))
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT r.*
+                FROM review_queue r
+                WHERE {" AND ".join(clauses)}
+                ORDER BY r.created_at DESC, r.id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [self._row_to_review(row) for row in rows]
+
+    async def decide_review(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        review_id: str,
+        *,
+        action: Literal["approve", "reject", "cancel", "retract"],
+        reason: str = "",
+        materialized_item: MemoryItem | None = None,
+        materialized_embedding: list[float] | None = None,
+        materialized_slot: MemorySlot | None = None,
+        schema_validator: Callable[[MemorySlot, SlotSchemaSpec | None], None] | None = None,
+    ) -> ReviewItem | None:
+        if action == "approve" and materialized_embedding is not None:
+            self._assert_embedding_dim(materialized_embedding)
+
+        now_dt = utc_now()
+        now_iso = _iso(now_dt)
+
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                row = conn.execute(
+                    """
+                    SELECT * FROM review_queue
+                    WHERE id = ? AND tenant_id = ? AND space_id = ?
+                    LIMIT 1
+                    """,
+                    (review_id, ctx.tenant_id, space_id),
+                ).fetchone()
+                if row is None:
+                    return None
+                rev = self._row_to_review(row)
+
+                if action == "cancel":
+                    if rev.visibility == Visibility.PRIVATE and rev.subject_id != ctx.user_id:
+                        raise PermissionError("Cannot cancel another user's private review item")
+                    if rev.submitted_by != ctx.user_id:
+                        raise PermissionError("Only the submitter may cancel a pending review")
+                else:
+                    approver_row = self._fetch_space_approver_row(
+                        conn,
+                        ctx,
+                        space_id,
+                        uri_path=(
+                            rev.uri_path
+                            if rev.visibility == Visibility.RESTRICTED and rev.uri_path
+                            else None
+                        ),
+                    )
+                    space_is_approver = eval_review_approver_access(ctx, space_id, approver_row)
+                    if not can_approve_review_item(
+                        ctx, rev.visibility, rev.subject_id, space_is_approver
+                    ):
+                        raise PermissionError(
+                            f"Caller lacks review authority for {review_id!r} in {space_id!r}"
+                        )
+
+                if action in ("approve", "reject", "cancel"):
+                    if rev.status != ReviewStatus.PENDING:
+                        raise ConflictError(
+                            f"Review {review_id!r} is already {rev.status.value!r}"
+                        )
+                elif action == "retract":
+                    if rev.status != ReviewStatus.APPROVED:
+                        raise ConflictError(
+                            f"Review {review_id!r} cannot be retracted from {rev.status.value!r}"
+                        )
+                else:
+                    raise InvalidInputError(f"Unsupported review action: {action!r}")
+
+                if action == "reject":
+                    conn.execute(
+                        """
+                        UPDATE review_queue
+                        SET status = 'rejected', decided_by = ?, decision_reason = ?,
+                            decided_at = ?
+                        WHERE id = ? AND tenant_id = ?
+                        """,
+                        (ctx.user_id, reason, now_iso, review_id, ctx.tenant_id),
+                    )
+                elif action == "cancel":
+                    conn.execute(
+                        """
+                        UPDATE review_queue
+                        SET status = 'cancelled', decided_by = ?, decision_reason = ?,
+                            decided_at = ?
+                        WHERE id = ? AND tenant_id = ?
+                        """,
+                        (ctx.user_id, reason, now_iso, review_id, ctx.tenant_id),
+                    )
+                elif action == "approve":
+                    snapshot: dict[str, Any]
+                    if rev.kind == ReviewKind.MEMORY_ITEM:
+                        if materialized_item is None or materialized_embedding is None:
+                            raise InvalidInputError(
+                                "materialized_item and materialized_embedding are required"
+                            )
+                        if materialized_item.tenant_id != ctx.tenant_id:
+                            raise PermissionError("Cross-tenant review materialization denied")
+                        fts_tokens = materialized_item.fts_tokens or tokenize_for_fts(
+                            materialized_item.text
+                        )
+                        serialized_vec = sqlite_vec.serialize_float32(materialized_embedding)
+                        conn.execute(
+                            """
+                            INSERT INTO memory_items (
+                                id, tenant_id, space_id, user_id, agent_id, visibility, uri_path,
+                                layer, fact_type, text, summary_l0, content_hash, fts_tokens,
+                                attrs_json, valid_from, valid_to, recorded_at, expired_at,
+                                mentioned_at, confidence, proof_count, status, extractor_model,
+                                prompt_version, version
+                            ) VALUES (
+                                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                            )
+                            """,
+                            (
+                                materialized_item.id,
+                                ctx.tenant_id,
+                                materialized_item.space_id,
+                                materialized_item.user_id,
+                                materialized_item.agent_id,
+                                materialized_item.visibility.value,
+                                materialized_item.uri_path,
+                                materialized_item.layer.value,
+                                materialized_item.fact_type.value,
+                                materialized_item.text,
+                                materialized_item.summary_l0,
+                                materialized_item.content_hash,
+                                fts_tokens,
+                                json.dumps(materialized_item.attrs, ensure_ascii=False),
+                                _iso(materialized_item.valid_from),
+                                _iso(materialized_item.valid_to),
+                                _iso(materialized_item.recorded_at),
+                                _iso(materialized_item.expired_at),
+                                _iso(materialized_item.mentioned_at),
+                                float(materialized_item.confidence),
+                                int(materialized_item.proof_count),
+                                materialized_item.status.value,
+                                materialized_item.extractor_model,
+                                materialized_item.prompt_version,
+                                int(materialized_item.version),
+                            ),
+                        )
+                        conn.execute(
+                            "DELETE FROM memory_vec WHERE memory_id = ?",
+                            (materialized_item.id,),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO memory_vec (memory_id, tenant_id, space_id, embedding)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            (
+                                materialized_item.id,
+                                ctx.tenant_id,
+                                materialized_item.space_id,
+                                serialized_vec,
+                            ),
+                        )
+                        conn.execute(
+                            "DELETE FROM memory_fts WHERE memory_id = ?",
+                            (materialized_item.id,),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO memory_fts (memory_id, tenant_id, space_id, fts_tokens)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            (
+                                materialized_item.id,
+                                ctx.tenant_id,
+                                materialized_item.space_id,
+                                fts_tokens,
+                            ),
+                        )
+                        for sid in materialized_item.source_ids:
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO memory_provenance (
+                                    tenant_id, memory_id, source_id, parent_memory_id, created_at
+                                ) VALUES (?, ?, ?, NULL, ?)
+                                """,
+                                (ctx.tenant_id, materialized_item.id, sid, now_iso),
+                            )
+                        conn.execute(
+                            """
+                            INSERT INTO memory_revisions (
+                                id, tenant_id, memory_id, action, reason, actor_id,
+                                before_json, after_json, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                            """,
+                            (
+                                f"rev_{uuid.uuid4().hex[:12]}",
+                                ctx.tenant_id,
+                                materialized_item.id,
+                                "review_approved",
+                                reason or f"review:{review_id}",
+                                ctx.user_id,
+                                json.dumps(
+                                    {
+                                        "review_id": review_id,
+                                        "text": materialized_item.text,
+                                        "status": materialized_item.status.value,
+                                        "version": int(materialized_item.version),
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                                now_iso,
+                            ),
+                        )
+                        snapshot = {
+                            "applied_target_id": materialized_item.id,
+                            "applied_version": int(materialized_item.version),
+                        }
+                    else:
+                        if materialized_slot is None:
+                            raise InvalidInputError("materialized_slot is required for slot_update")
+                        if materialized_slot.tenant_id != ctx.tenant_id:
+                            raise PermissionError("Cross-tenant slot approval denied")
+                        existing = conn.execute(
+                            """
+                            SELECT s.*
+                            FROM memory_slots s
+                            WHERE s.tenant_id = ? AND s.space_id = ?
+                              AND s.subject_id = ? AND s.slot_key = ?
+                              AND s.status = 'active' AND s.valid_to IS NULL
+                            LIMIT 1
+                            """,
+                            (
+                                ctx.tenant_id,
+                                materialized_slot.space_id,
+                                materialized_slot.subject_id,
+                                materialized_slot.slot_key,
+                            ),
+                        ).fetchone()
+                        if (
+                            existing is not None
+                            and existing["visibility"] == Visibility.PRIVATE.value
+                            and existing["subject_id"] != ctx.user_id
+                        ):
+                            raise PermissionError("Cannot approve another user's private slot")
+                        current_version = int(existing["version"]) if existing is not None else 0
+                        if (
+                            rev.expected_version is not None
+                            and rev.expected_version != current_version
+                        ):
+                            raise ConflictError(
+                                f"Slot {materialized_slot.slot_key!r} version conflict: "
+                                f"expected {rev.expected_version}, actual {current_version}",
+                                expected_version=rev.expected_version,
+                                actual_version=current_version,
+                            )
+                        existing_schema: SlotSchemaSpec | None = None
+                        if existing is not None and existing["schema_spec_json"] is not None:
+                            existing_schema = SlotSchemaSpec.model_validate(
+                                json.loads(existing["schema_spec_json"])
+                            )
+                        effective_schema = (
+                            materialized_slot.schema_spec
+                            if materialized_slot.schema_spec is not None
+                            else existing_schema
+                        )
+                        if schema_validator is not None:
+                            schema_validator(materialized_slot, effective_schema)
+
+                        new_valid_from_dt = _parse_dt(_iso(materialized_slot.valid_from)) or now_dt
+                        new_valid_from_iso = _iso(new_valid_from_dt)
+                        before_json: str | None = None
+                        if existing is not None:
+                            prev_vf = _parse_dt(existing["valid_from"]) or new_valid_from_dt
+                            old_valid_to_iso = _iso(max(prev_vf, new_valid_from_dt))
+                            conn.execute(
+                                """
+                                UPDATE memory_slots
+                                SET status = 'invalidated', valid_to = ?, expired_at = ?
+                                WHERE id = ? AND tenant_id = ?
+                                """,
+                                (old_valid_to_iso, now_iso, existing["id"], ctx.tenant_id),
+                            )
+                            before_json = json.dumps(
+                                {
+                                    "slot_id": existing["id"],
+                                    "slot_key": existing["slot_key"],
+                                    "value": json.loads(existing["value_json"]),
+                                    "version": current_version,
+                                    "status": existing["status"],
+                                },
+                                ensure_ascii=False,
+                            )
+                        next_version = current_version + 1
+                        new_slot_id = materialized_slot.id or f"slot_{uuid.uuid4().hex[:12]}"
+                        id_taken = conn.execute(
+                            "SELECT 1 FROM memory_slots WHERE id = ? LIMIT 1",
+                            (new_slot_id,),
+                        ).fetchone()
+                        if id_taken is not None:
+                            new_slot_id = f"slot_{uuid.uuid4().hex[:12]}"
+                        schema_spec_json = (
+                            json.dumps(
+                                effective_schema.model_dump(mode="json"), ensure_ascii=False
+                            )
+                            if effective_schema is not None
+                            else None
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO memory_slots (
+                                id, tenant_id, space_id, subject_id, agent_id, slot_key,
+                                value_json, value_type, schema_spec_json, visibility, uri_path,
+                                source_id, valid_from, valid_to, recorded_at, expired_at,
+                                status, version, updated_by
+                            ) VALUES (
+                                ?, ?, ?, ?, ?, ?,
+                                ?, ?, ?, ?, ?,
+                                ?, ?, NULL, ?, NULL,
+                                'active', ?, ?
+                            )
+                            """,
+                            (
+                                new_slot_id,
+                                ctx.tenant_id,
+                                materialized_slot.space_id,
+                                materialized_slot.subject_id,
+                                materialized_slot.agent_id,
+                                materialized_slot.slot_key,
+                                json.dumps(materialized_slot.value, ensure_ascii=False),
+                                materialized_slot.value_type.value,
+                                schema_spec_json,
+                                materialized_slot.visibility.value,
+                                materialized_slot.uri_path,
+                                materialized_slot.source_id,
+                                new_valid_from_iso,
+                                now_iso,
+                                next_version,
+                                ctx.user_id,
+                            ),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO memory_revisions (
+                                id, tenant_id, memory_id, action, reason, actor_id,
+                                before_json, after_json, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                f"rev_{uuid.uuid4().hex[:12]}",
+                                ctx.tenant_id,
+                                new_slot_id,
+                                "review_approved",
+                                reason or f"review:{review_id}",
+                                ctx.user_id,
+                                before_json,
+                                json.dumps(
+                                    {
+                                        "review_id": review_id,
+                                        "slot_id": new_slot_id,
+                                        "slot_key": materialized_slot.slot_key,
+                                        "value": materialized_slot.value,
+                                        "version": next_version,
+                                        "status": MemoryStatus.ACTIVE.value,
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                                now_iso,
+                            ),
+                        )
+                        snapshot = {
+                            "applied_target_id": new_slot_id,
+                            "slot_key": materialized_slot.slot_key,
+                            "previous_exists": existing is not None,
+                            "previous_value": (
+                                json.loads(existing["value_json"])
+                                if existing is not None
+                                else None
+                            ),
+                            "previous_value_type": (
+                                existing["value_type"] if existing is not None else None
+                            ),
+                            "previous_schema_spec": (
+                                json.loads(existing["schema_spec_json"])
+                                if existing is not None and existing["schema_spec_json"] is not None
+                                else None
+                            ),
+                            "previous_visibility": (
+                                existing["visibility"] if existing is not None else None
+                            ),
+                            "previous_uri_path": (
+                                existing["uri_path"] if existing is not None else None
+                            ),
+                            "previous_agent_id": (
+                                existing["agent_id"] if existing is not None else None
+                            ),
+                            "previous_version": current_version,
+                            "applied_version": next_version,
+                        }
+                    conn.execute(
+                        """
+                        UPDATE review_queue
+                        SET status = 'approved', snapshot_json = ?, decided_by = ?,
+                            decision_reason = ?, decided_at = ?
+                        WHERE id = ? AND tenant_id = ?
+                        """,
+                        (
+                            json.dumps(snapshot, ensure_ascii=False),
+                            ctx.user_id,
+                            reason,
+                            now_iso,
+                            review_id,
+                            ctx.tenant_id,
+                        ),
+                    )
+                elif action == "retract":
+                    if rev.kind == ReviewKind.MEMORY_ITEM:
+                        target_id = str(rev.snapshot.get("applied_target_id") or "")
+                        if target_id:
+                            m_row = conn.execute(
+                                """
+                                SELECT * FROM memory_items
+                                WHERE id = ? AND tenant_id = ? AND status = 'active'
+                                LIMIT 1
+                                """,
+                                (target_id, ctx.tenant_id),
+                            ).fetchone()
+                            if m_row is not None:
+                                new_ver = int(m_row["version"]) + 1
+                                conn.execute(
+                                    """
+                                    UPDATE memory_items
+                                    SET valid_to = ?, expired_at = ?, status = 'invalidated',
+                                        version = ?
+                                    WHERE id = ? AND tenant_id = ?
+                                    """,
+                                    (now_iso, now_iso, new_ver, target_id, ctx.tenant_id),
+                                )
+                                conn.execute(
+                                    """
+                                    INSERT INTO memory_revisions (
+                                        id, tenant_id, memory_id, action, reason, actor_id,
+                                        before_json, after_json, created_at
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    (
+                                        f"rev_{uuid.uuid4().hex[:12]}",
+                                        ctx.tenant_id,
+                                        target_id,
+                                        "review_retracted",
+                                        reason or f"retract:{review_id}",
+                                        ctx.user_id,
+                                        json.dumps(
+                                            {
+                                                "status": m_row["status"],
+                                                "version": int(m_row["version"]),
+                                            },
+                                            ensure_ascii=False,
+                                        ),
+                                        json.dumps(
+                                            {
+                                                "review_id": review_id,
+                                                "status": MemoryStatus.INVALIDATED.value,
+                                                "valid_to": now_iso,
+                                                "version": new_ver,
+                                            },
+                                            ensure_ascii=False,
+                                        ),
+                                        now_iso,
+                                    ),
+                                )
+                    else:
+                        slot_key = str(rev.snapshot.get("slot_key") or rev.target_key)
+                        applied_version = int(rev.snapshot.get("applied_version") or 0)
+                        current = conn.execute(
+                            """
+                            SELECT s.*
+                            FROM memory_slots s
+                            WHERE s.tenant_id = ? AND s.space_id = ?
+                              AND s.subject_id = ? AND s.slot_key = ?
+                              AND s.status = 'active' AND s.valid_to IS NULL
+                            LIMIT 1
+                            """,
+                            (ctx.tenant_id, rev.space_id, rev.subject_id, slot_key),
+                        ).fetchone()
+                        current_version = int(current["version"]) if current is not None else 0
+                        if current is None or current_version != applied_version:
+                            raise ConflictError(
+                                f"Slot {slot_key!r} drifted since approval: "
+                                f"expected {applied_version}, actual {current_version}",
+                                expected_version=applied_version,
+                                actual_version=current_version,
+                            )
+                        prev_vf = _parse_dt(current["valid_from"]) or now_dt
+                        close_valid_to_iso = _iso(max(prev_vf, now_dt))
+                        conn.execute(
+                            """
+                            UPDATE memory_slots
+                            SET status = 'invalidated', valid_to = ?, expired_at = ?
+                            WHERE id = ? AND tenant_id = ?
+                            """,
+                            (close_valid_to_iso, now_iso, current["id"], ctx.tenant_id),
+                        )
+                        before_json = json.dumps(
+                            {
+                                "slot_id": current["id"],
+                                "slot_key": slot_key,
+                                "value": json.loads(current["value_json"]),
+                                "version": current_version,
+                                "status": current["status"],
+                            },
+                            ensure_ascii=False,
+                        )
+                        if bool(rev.snapshot.get("previous_exists")):
+                            restored_id = f"slot_{uuid.uuid4().hex[:12]}"
+                            restored_version = applied_version + 1
+                            prev_schema_raw = rev.snapshot.get("previous_schema_spec")
+                            prev_schema_json = (
+                                json.dumps(prev_schema_raw, ensure_ascii=False)
+                                if prev_schema_raw is not None
+                                else None
+                            )
+                            prev_agent = str(
+                                rev.snapshot.get("previous_agent_id") or rev.submitted_agent_id
+                            )
+                            prev_val_json = json.dumps(
+                                rev.snapshot.get("previous_value"), ensure_ascii=False
+                            )
+                            prev_vis = str(
+                                rev.snapshot.get("previous_visibility") or rev.visibility.value
+                            )
+                            conn.execute(
+                                """
+                                INSERT INTO memory_slots (
+                                    id, tenant_id, space_id, subject_id, agent_id, slot_key,
+                                    value_json, value_type, schema_spec_json, visibility,
+                                    uri_path, source_id, valid_from, valid_to, recorded_at,
+                                    expired_at, status, version, updated_by
+                                ) VALUES (
+                                    ?, ?, ?, ?, ?, ?,
+                                    ?, ?, ?, ?,
+                                    ?, NULL, ?, NULL, ?,
+                                    NULL, 'active', ?, ?
+                                )
+                                """,
+                                (
+                                    restored_id,
+                                    ctx.tenant_id,
+                                    rev.space_id,
+                                    rev.subject_id,
+                                    prev_agent,
+                                    slot_key,
+                                    prev_val_json,
+                                    str(rev.snapshot.get("previous_value_type") or "string"),
+                                    prev_schema_json,
+                                    prev_vis,
+                                    str(rev.snapshot.get("previous_uri_path") or rev.uri_path),
+                                    close_valid_to_iso,
+                                    now_iso,
+                                    restored_version,
+                                    ctx.user_id,
+                                ),
+                            )
+                            conn.execute(
+                                """
+                                INSERT INTO memory_revisions (
+                                    id, tenant_id, memory_id, action, reason, actor_id,
+                                    before_json, after_json, created_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    f"rev_{uuid.uuid4().hex[:12]}",
+                                    ctx.tenant_id,
+                                    restored_id,
+                                    "review_retracted",
+                                    reason or f"retract:{review_id}",
+                                    ctx.user_id,
+                                    before_json,
+                                    json.dumps(
+                                        {
+                                            "review_id": review_id,
+                                            "slot_id": restored_id,
+                                            "slot_key": slot_key,
+                                            "value": rev.snapshot.get("previous_value"),
+                                            "version": restored_version,
+                                            "status": MemoryStatus.ACTIVE.value,
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                    now_iso,
+                                ),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                INSERT INTO memory_revisions (
+                                    id, tenant_id, memory_id, action, reason, actor_id,
+                                    before_json, after_json, created_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    f"rev_{uuid.uuid4().hex[:12]}",
+                                    ctx.tenant_id,
+                                    current["id"],
+                                    "review_retracted",
+                                    reason or f"retract:{review_id}",
+                                    ctx.user_id,
+                                    before_json,
+                                    json.dumps(
+                                        {
+                                            "review_id": review_id,
+                                            "slot_id": current["id"],
+                                            "slot_key": slot_key,
+                                            "status": MemoryStatus.INVALIDATED.value,
+                                            "valid_to": close_valid_to_iso,
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                    now_iso,
+                                ),
+                            )
+                    conn.execute(
+                        """
+                        UPDATE review_queue
+                        SET status = 'retracted', decided_by = ?, decision_reason = ?,
+                            retracted_at = ?
+                        WHERE id = ? AND tenant_id = ?
+                        """,
+                        (ctx.user_id, reason, now_iso, review_id, ctx.tenant_id),
+                    )
+
+                final_row = conn.execute(
+                    "SELECT * FROM review_queue WHERE id = ? AND tenant_id = ? LIMIT 1",
+                    (review_id, ctx.tenant_id),
+                ).fetchone()
+                assert final_row is not None
+                return self._row_to_review(final_row)

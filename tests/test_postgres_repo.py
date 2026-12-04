@@ -21,9 +21,12 @@ from memohub.exceptions import ConflictError, EmbeddingDimensionError
 from memohub.models import (
     AclEntry,
     AclPermission,
+    EntityRecord,
     ExtractStatus,
     FactType,
+    LinkType,
     MemoryItem,
+    MemoryLink,
     MemorySlot,
     MemorySource,
     RecallFilters,
@@ -53,6 +56,8 @@ _TENANT_TABLES = (
     "memory_acl",
     "memory_slots",
     "review_queue",
+    "entities",
+    "memory_links",
 )
 
 
@@ -195,6 +200,46 @@ def _fake_slot_row(slot: MemorySlot) -> dict[str, Any]:
     }
 
 
+def _fake_entity_row(entity: EntityRecord) -> dict[str, Any]:
+    return {
+        "id": entity.id,
+        "tenant_id": entity.tenant_id,
+        "space_id": entity.space_id,
+        "visibility": entity.visibility.value,
+        "owner_scope": entity.owner_scope,
+        "user_id": entity.user_id,
+        "agent_id": entity.agent_id,
+        "uri_path": entity.uri_path,
+        "name": entity.name,
+        "canonical_name": entity.canonical_name,
+        "entity_type": entity.entity_type,
+        "mention_count": entity.mention_count,
+        "created_at": entity.created_at,
+        "updated_at": entity.updated_at,
+    }
+
+
+def _fake_link_row(link: MemoryLink) -> dict[str, Any]:
+    return {
+        "id": link.id,
+        "tenant_id": link.tenant_id,
+        "space_id": link.space_id,
+        "from_memory_id": link.from_memory_id,
+        "to_memory_id": link.to_memory_id,
+        "link_type": link.link_type.value,
+        "entity_id": link.entity_id,
+        "weight": link.weight,
+        "created_at": link.created_at,
+    }
+
+
+def _assert_sql_placeholders_balanced(pool: _FakePool) -> None:
+    for sql, params in pool.executed:
+        expected = sql.count("%s")
+        actual = 0 if params is None else len(params)
+        assert expected == actual, f"Placeholder mismatch ({expected} != {actual}) in SQL:\n{sql}"
+
+
 def test_postgres_migration_sql_has_parity_tables_rls_and_indexes() -> None:
     ddl = render_postgres_migration_sql(1024)
 
@@ -242,13 +287,13 @@ def test_docker_compose_uses_named_volume_and_no_host_bind_mount() -> None:
 
 
 async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -> None:
-    # All 35 abstract methods of StorageRepository must be concrete on PostgresRepository
+    # All 40 abstract methods of StorageRepository must be concrete on PostgresRepository
     abstract_methods = {
         name
         for name, val in inspect.getmembers(StorageRepository)
         if getattr(val, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 35
+    assert len(abstract_methods) == 40
     for method_name in abstract_methods:
         impl = getattr(PostgresRepository, method_name)
         assert impl is not getattr(StorageRepository, method_name)
@@ -323,9 +368,11 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     pool.next_rowcount = 1
     await repo.cascade_erase_subject(boss_admin, None, "alice")
     delete_sqls = [sql for sql, _ in pool.executed if "DELETE FROM" in sql]
-    assert len(delete_sqls) == 7
+    assert len(delete_sqls) == 9
     assert any("DELETE FROM memory_slots" in sql for sql in delete_sqls)
     assert any("DELETE FROM review_queue" in sql for sql in delete_sqls)
+    assert any("DELETE FROM memory_links" in sql for sql in delete_sqls)
+    assert any("DELETE FROM entities" in sql for sql in delete_sqls)
     assert any(
         "DELETE FROM memory_revisions" in sql and "FROM memory_slots" in sql
         for sql in delete_sqls
@@ -333,6 +380,7 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     for dsql in delete_sqls:
         assert "LEFT(" in dsql and "!= 'personal:'" in dsql
         assert "sp.kind = 'personal'" in dsql
+    _assert_sql_placeholders_balanced(pool)
 
     # (d) mark_sources_status preserves RLS using tracked source tenant, rejects unknown without tid
     pool.executed.clear()
@@ -492,8 +540,11 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
         "revisions": 2,
         "slots": 2,
         "reviews": 2,
+        "memory_links": 2,
+        "entities": 2,
     }
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_rls",))
+    _assert_sql_placeholders_balanced(pool)
 
     pool.executed.clear()
     await repo.init_schema()
@@ -1528,6 +1579,655 @@ async def test_postgres_decide_review_for_update_advisory_lock_and_rollback_on_d
     assert any("FROM review_queue" in s and "FOR UPDATE" in s for s in sqls)
     assert any("pg_advisory_xact_lock" in s for s in sqls)
     assert any("FROM memory_slots" in s and "FOR UPDATE" in s for s in sqls)
+
+
+async def test_postgres_upsert_entity_acl_bucket_and_atomic_conflict() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    alice = RequestContext(
+        tenant_id="t_graph", user_id="alice", agent_id="agent_a", roles=["member"]
+    )
+    t0 = datetime(2026, 8, 1, 10, 0, tzinfo=UTC)
+
+    # 1. Pre-SQL guards: cross-tenant, private user mismatch, agent mismatch, empty canonical_name
+    with pytest.raises(PermissionError):
+        await repo.upsert_entity(
+            alice,
+            EntityRecord(
+                id="ent_xt",
+                tenant_id="other_tenant",
+                space_id="team:eng",
+                visibility=Visibility.TEAM,
+                user_id="alice",
+                name="MemoHub",
+                canonical_name="memohub",
+            ),
+        )
+    with pytest.raises(PermissionError):
+        await repo.upsert_entity(
+            alice,
+            EntityRecord(
+                id="ent_priv_other",
+                tenant_id="t_graph",
+                space_id="team:eng",
+                visibility=Visibility.PRIVATE,
+                user_id="bob",
+                name="Secret",
+                canonical_name="secret",
+            ),
+        )
+    with pytest.raises(PermissionError):
+        await repo.upsert_entity(
+            alice,
+            EntityRecord(
+                id="ent_agent_other",
+                tenant_id="t_graph",
+                space_id="team:eng",
+                visibility=Visibility.AGENT,
+                user_id="alice",
+                agent_id="agent_b",
+                name="ToolState",
+                canonical_name="toolstate",
+            ),
+        )
+    with pytest.raises(ValueError):
+        await repo.upsert_entity(
+            alice,
+            EntityRecord(
+                id="ent_empty",
+                tenant_id="t_graph",
+                space_id="team:eng",
+                visibility=Visibility.PRIVATE,
+                user_id="alice",
+                name="!!!",
+                canonical_name="",
+            ),
+        )
+    assert pool.executed == []
+
+    # 2. Unauthorized TEAM entity write in space without write ACL is rejected before INSERT
+    pool.fetchone_queue.append({"kind": "team", "owner_id": "boss", "has_write_acl": False})
+    with pytest.raises(PermissionError):
+        await repo.upsert_entity(
+            alice,
+            EntityRecord(
+                id="ent_team_denied",
+                tenant_id="t_graph",
+                space_id="team:eng",
+                visibility=Visibility.TEAM,
+                user_id="alice",
+                name="MemoHub",
+                canonical_name="memohub",
+            ),
+        )
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_graph",))
+    assert not any("INSERT INTO entities" in sql for sql, _ in pool.executed)
+    _assert_sql_placeholders_balanced(pool)
+
+    # 3. Unauthorized RESTRICTED entity write checks boundary-safe URI prefix ACL
+    pool.executed.clear()
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "boss", "has_write_acl": True},
+            None,  # restricted URI write ACL denied
+        ]
+    )
+    with pytest.raises(PermissionError):
+        await repo.upsert_entity(
+            alice,
+            EntityRecord(
+                id="ent_rest_denied",
+                tenant_id="t_graph",
+                space_id="team:eng",
+                visibility=Visibility.RESTRICTED,
+                user_id="alice",
+                uri_path="mem://team/eng/finance/q1.md",
+                name="Budget",
+                canonical_name="budget",
+            ),
+        )
+    rest_sql = pool.executed[2][0]
+    assert "RIGHT(a.resource_uri_prefix, 1)" in rest_sql
+    assert "|| '/' = a.resource_uri_prefix" in rest_sql
+    assert not any("INSERT INTO entities" in sql for sql, _ in pool.executed)
+    _assert_sql_placeholders_balanced(pool)
+
+    # 4. Private entity in team space succeeds without team write ACL, normalizes name & scope,
+    #    and uses atomic ON CONFLICT mention_count + 1 RETURNING *
+    pool.executed.clear()
+    priv_ent = EntityRecord(
+        id="ent_priv_1",
+        tenant_id="t_graph",
+        space_id="team:eng",
+        visibility=Visibility.PRIVATE,
+        owner_scope="",
+        user_id="alice",
+        agent_id="agent_a",
+        uri_path="mem://team/eng/private/note.md",
+        name="  ProjectAuroraSecret  ",
+        canonical_name="",
+        entity_type="project",
+        mention_count=1,
+        created_at=t0,
+        updated_at=t0,
+    )
+    stored_priv = priv_ent.model_copy(
+        update={
+            "owner_scope": "user:alice",
+            "canonical_name": "projectaurorasecret",
+            "mention_count": 2,
+        }
+    )
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "boss", "has_write_acl": False},
+            _fake_entity_row(stored_priv),
+        ]
+    )
+    saved = await repo.upsert_entity(alice, priv_ent)
+    assert saved.id == "ent_priv_1"
+    assert saved.owner_scope == "user:alice"
+    assert saved.canonical_name == "projectaurorasecret"
+    assert saved.mention_count == 2
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_graph",))
+    insert_sql, insert_params = pool.executed[2]
+    assert "INSERT INTO entities" in insert_sql
+    assert (
+        "ON CONFLICT (tenant_id, space_id, visibility, owner_scope, canonical_name)" in insert_sql
+    )
+    assert "mention_count = entities.mention_count + 1" in insert_sql
+    assert "RETURNING *" in insert_sql
+    assert "user:alice" in insert_params
+    assert "projectaurorasecret" in insert_params
+    _assert_sql_placeholders_balanced(pool)
+
+    # 5. Restricted entity normalizes leaf uri_path into directory bucket & owner_scope
+    pool.executed.clear()
+    rest_ent = EntityRecord(
+        id="ent_rest_1",
+        tenant_id="t_graph",
+        space_id="team:eng",
+        visibility=Visibility.RESTRICTED,
+        user_id="alice",
+        uri_path="mem://team/eng/finance/q1.md",
+        name="Q1 Forecast",
+        canonical_name="Q1 Forecast",
+        created_at=t0,
+        updated_at=t0,
+    )
+    stored_rest = rest_ent.model_copy(
+        update={
+            "uri_path": "mem://team/eng/finance",
+            "owner_scope": "uri:mem://team/eng/finance",
+            "canonical_name": "q1 forecast",
+        }
+    )
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "alice", "has_write_acl": True},
+            _fake_entity_row(stored_rest),
+        ]
+    )
+    saved_rest = await repo.upsert_entity(alice, rest_ent)
+    assert saved_rest.uri_path == "mem://team/eng/finance"
+    assert saved_rest.owner_scope == "uri:mem://team/eng/finance"
+    rest_insert_params = pool.executed[2][1]
+    assert "mem://team/eng/finance" in rest_insert_params
+    assert "uri:mem://team/eng/finance" in rest_insert_params
+    _assert_sql_placeholders_balanced(pool)
+
+
+async def test_postgres_upsert_memory_link_guards_and_greatest_upsert() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    alice = RequestContext(
+        tenant_id="t_link", user_id="alice", agent_id="agent_a", roles=["member"]
+    )
+    t0 = datetime(2026, 8, 2, 10, 0, tzinfo=UTC)
+
+    # Cross-tenant and self-loop rejected before SQL
+    with pytest.raises(PermissionError):
+        await repo.upsert_memory_link(
+            alice,
+            MemoryLink(
+                id="lnk_xt",
+                tenant_id="other",
+                space_id="team:eng",
+                from_memory_id="m1",
+                to_memory_id="m2",
+                link_type=LinkType.CAUSAL,
+            ),
+        )
+    with pytest.raises(ValueError):
+        await repo.upsert_memory_link(
+            alice,
+            MemoryLink(
+                id="lnk_self",
+                tenant_id="t_link",
+                space_id="team:eng",
+                from_memory_id="m1",
+                to_memory_id="m1",
+                link_type=LinkType.RELATED,
+            ),
+        )
+    with pytest.raises(ValueError):
+        await repo.upsert_memory_link(
+            alice,
+            MemoryLink(
+                id="lnk_empty",
+                tenant_id="t_link",
+                space_id="team:eng",
+                from_memory_id="",
+                to_memory_id="m2",
+                link_type=LinkType.RELATED,
+            ),
+        )
+    assert pool.executed == []
+
+    link = MemoryLink(
+        id="lnk_1",
+        tenant_id="t_link",
+        space_id="team:eng",
+        from_memory_id="m1",
+        to_memory_id="m2",
+        link_type=LinkType.CAUSAL,
+        entity_id="",
+        weight=0.85,
+        created_at=t0,
+    )
+    pool.fetchone_queue.append(_fake_link_row(link))
+    stored = await repo.upsert_memory_link(alice, link)
+    assert stored.id == "lnk_1"
+    assert stored.entity_id == ""
+    assert stored.weight == pytest.approx(0.85)
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_link",))
+    insert_sql, insert_params = pool.executed[1]
+    normalized_insert_sql = " ".join(insert_sql.split())
+    assert "INSERT INTO memory_links" in normalized_insert_sql
+    assert (
+        "ON CONFLICT ( tenant_id, space_id, from_memory_id, to_memory_id, link_type, entity_id )"
+        in normalized_insert_sql
+    )
+    assert "GREATEST(memory_links.weight, EXCLUDED.weight)" in normalized_insert_sql
+    assert "RETURNING *" in normalized_insert_sql
+    assert "" in insert_params
+    _assert_sql_placeholders_balanced(pool)
+
+    # RLS InsufficientPrivilege translates to PermissionError
+    def _raise_rls_link(sql: str, _params: Any) -> None:
+        if "INSERT INTO memory_links" in sql:
+            raise psycopg.errors.InsufficientPrivilege("rls violation")
+
+    pool.on_execute = _raise_rls_link
+    try:
+        with pytest.raises(PermissionError):
+            await repo.upsert_memory_link(alice, link)
+    finally:
+        pool.on_execute = None
+
+
+async def test_postgres_find_recent_memories_for_entity_acl_bucket_and_jsonb() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    admin = RequestContext(
+        tenant_id="t_find", user_id="boss", agent_id="agent_admin", roles=["admin"]
+    )
+    t0 = datetime(2026, 8, 3, 10, 0, tzinfo=UTC)
+
+    # Short-circuit on empty entity_id or non-positive limit
+    assert await repo.find_recent_memories_for_entity(admin, "team:eng", "", limit=5) == []
+    assert await repo.find_recent_memories_for_entity(admin, "team:eng", "ent_1", limit=0) == []
+    assert pool.executed == []
+
+    # Invisible entity (e.g., private entity blocked from admin via SQL ACL) returns []
+    pool.fetchone_queue.append(None)
+    assert await repo.find_recent_memories_for_entity(admin, "team:eng", "ent_priv") == []
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_find",))
+    ent_sql, ent_params = pool.executed[1]
+    assert "FROM entities e" in ent_sql
+    assert "(e.visibility = 'private' AND e.user_id = %s)" in ent_sql
+    assert "|| '/' = a.resource_uri_prefix" in ent_sql
+    assert "boss" in ent_params
+    _assert_sql_placeholders_balanced(pool)
+
+    # Visible restricted entity filters memory_items by bucket, SQL ACL, links + jsonb entity_ids
+    pool.executed.clear()
+    rest_ent = EntityRecord(
+        id="ent_fin",
+        tenant_id="t_find",
+        space_id="team:eng",
+        visibility=Visibility.RESTRICTED,
+        owner_scope="uri:mem://team/eng/finance",
+        user_id="boss",
+        uri_path="mem://team/eng/finance",
+        name="Finance",
+        canonical_name="finance",
+        created_at=t0,
+        updated_at=t0,
+    )
+    pool.fetchone_queue.append(_fake_entity_row(rest_ent))
+    pool.fetchall_queue.append(
+        [
+            {"id": "m_sub_bucket", "uri_path": "mem://team/eng/finance/sub/nested.md"},
+            {"id": "m_same_1", "uri_path": "mem://team/eng/finance/q1.md"},
+            {"id": "m_same_2", "uri_path": "mem://team/eng/finance/q2.md"},
+        ]
+    )
+    ids = await repo.find_recent_memories_for_entity(
+        admin,
+        "team:eng",
+        "ent_fin",
+        exclude_memory_id="m_self",
+        limit=2,
+    )
+    assert ids == ["m_same_1", "m_same_2"]
+    mem_sql, mem_params = pool.executed[2]
+    assert "m.status = 'active' AND m.valid_to IS NULL" in mem_sql
+    assert "m.visibility = %s" in mem_sql
+    assert "m.id != %s" in mem_sql
+    assert "FROM memory_links l" in mem_sql
+    assert "jsonb_typeof(m.attrs_json -> 'entity_ids') = 'array'" in mem_sql
+    assert "jsonb_array_elements_text(" in mem_sql
+    assert "ORDER BY m.recorded_at DESC, m.id DESC" in mem_sql
+    assert "restricted" in mem_params
+    assert "m_self" in mem_params
+    assert "ent_fin" in mem_params
+    _assert_sql_placeholders_balanced(pool)
+
+
+async def test_postgres_expand_graph_neighbors_per_hop_sql_pushdown_and_weights() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    bob = RequestContext(
+        tenant_id="t_exp", user_id="bob", agent_id="agent_b", roles=["member"]
+    )
+    t1 = datetime(2026, 8, 4, 10, 0, tzinfo=UTC)
+    t2 = datetime(2026, 8, 4, 11, 0, tzinfo=UTC)
+    as_of_dt = datetime(2026, 8, 4, 10, 30, tzinfo=UTC)
+
+    # 1. Input validation & zero-SQL short-circuits
+    for bad_hops in (-1, 3, True):
+        with pytest.raises(ValueError):
+            await repo.expand_graph_neighbors(bob, "team:eng", ["m1"], hops=bad_hops)
+    assert await repo.expand_graph_neighbors(bob, "team:eng", ["m1"], hops=0) == []
+    assert await repo.expand_graph_neighbors(bob, "team:eng", [], hops=1) == []
+    assert await repo.expand_graph_neighbors(bob, "team:eng", ["m1"], hops=1, limit=0) == []
+    assert (
+        await repo.expand_graph_neighbors(
+            bob, "team:eng", ["m1"], hops=1, filters=RecallFilters(fact_types=[])
+        )
+        == []
+    )
+    assert pool.executed == []
+
+    # 2. Unauthorized/expired seeds short-circuit before touching memory_links
+    pool.fetchall_queue.append([])  # authorized seed query returns empty
+    assert await repo.expand_graph_neighbors(bob, "team:eng", ["m_priv_alice"], hops=2) == []
+    assert len(pool.executed) == 2  # set_config + seed verification only
+    assert "FROM memory_items m" in pool.executed[1][0]
+    assert "(m.visibility = 'private' AND m.user_id = %s)" in pool.executed[1][0]
+    _assert_sql_placeholders_balanced(pool)
+
+    # 3. Empty hop-1 (e.g. blocked bridge node) MUST NOT execute hop-2 query
+    pool.executed.clear()
+    pool.fetchall_queue.extend(
+        [
+            [{"id": "m_seed"}],  # seed authorized
+            [],  # hop-1 returns nothing (bridge blocked by SQL ACL / as_of)
+        ]
+    )
+    assert await repo.expand_graph_neighbors(bob, "team:eng", ["m_seed"], hops=2) == []
+    assert len(pool.executed) == 3  # set_config + seed + hop1 ONLY (no hop2!)
+    _assert_sql_placeholders_balanced(pool)
+
+    # 4. Full 2-hop expansion with SQL ACL, as_of, boundary-safe uri_prefix, RecallFilters,
+    #    parallel-edge max weight, hop-2 min(parent_weight, edge_weight), and sorting
+    pool.executed.clear()
+    m_h1_low = MemoryItem(
+        id="m_h1_low",
+        tenant_id="t_exp",
+        space_id="team:eng",
+        user_id="bob",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/eng/sec_1/a.md",
+        fact_type=FactType.WORLD,
+        text="Hop1 lower weight",
+        recorded_at=t2,
+    )
+    m_h1_high = MemoryItem(
+        id="m_h1_high",
+        tenant_id="t_exp",
+        space_id="team:eng",
+        user_id="bob",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/eng/sec_1/b.md",
+        fact_type=FactType.WORLD,
+        text="Hop1 higher weight",
+        recorded_at=t1,
+    )
+    m_h2 = MemoryItem(
+        id="m_h2",
+        tenant_id="t_exp",
+        space_id="team:eng",
+        user_id="bob",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/eng/sec_1/c.md",
+        fact_type=FactType.WORLD,
+        text="Hop2 reachable via both hop1 nodes",
+        recorded_at=t2,
+    )
+    pool.fetchall_queue.extend(
+        [
+            [{"id": "m_seed"}],  # seed verification
+            [
+                {**_fake_item_row(m_h1_low), "_edge_weight": 0.4},
+                {**_fake_item_row(m_h1_high), "_edge_weight": 0.5},
+                {**_fake_item_row(m_h1_high), "_edge_weight": 0.8},  # parallel edge wins max
+            ],  # hop-1 rows
+            [
+                {**_fake_item_row(m_h2), "_edge_weight": 0.9, "_parent_id": "m_h1_low"},
+                {**_fake_item_row(m_h2), "_edge_weight": 0.7, "_parent_id": "m_h1_high"},
+            ],  # hop-2 rows: max(min(0.4, 0.9), min(0.8, 0.7)) == 0.7
+            [],  # provenance hydration
+        ]
+    )
+    filters = RecallFilters(fact_types=[FactType.WORLD], min_confidence=0.5)
+    neighbors = await repo.expand_graph_neighbors(
+        bob,
+        "team:eng",
+        ["m_seed"],
+        hops=2,
+        as_of=as_of_dt,
+        uri_prefix="mem://team/eng/sec_1",
+        filters=filters,
+        limit=10,
+    )
+    assert [(it.id, hop, round(w, 4)) for it, hop, w in neighbors] == [
+        ("m_h1_high", 1, 0.8),
+        ("m_h1_low", 1, 0.4),
+        ("m_h2", 2, 0.7),
+    ]
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_exp",))
+    hop1_sql, hop1_params = pool.executed[2]
+    hop2_sql, hop2_params = pool.executed[3]
+    for hop_sql, hop_params in ((hop1_sql, hop1_params), (hop2_sql, hop2_params)):
+        assert "FROM memory_links l" in hop_sql
+        assert "JOIN memory_items m" in hop_sql
+        assert "(m.visibility = 'private' AND m.user_id = %s)" in hop_sql
+        assert "m.status != 'deleted' AND m.valid_from <= %s" in hop_sql
+        assert "m.fact_type = ANY(%s)" in hop_sql
+        assert "m.confidence >= %s" in hop_sql
+        assert "mem://team/eng/sec_1/" in hop_params  # boundary-safe trailing slash
+    # Hop-2 expands ONLY from authorized hop-1 IDs and excludes seed + hop-1 IDs
+    assert set(hop2_params[0]) == {"m_h1_low", "m_h1_high"}
+    assert set(hop2_params[4]) == {"m_seed", "m_h1_low", "m_h1_high"}
+    _assert_sql_placeholders_balanced(pool)
+
+
+async def test_postgres_query_graph_entity_acl_bitemporal_and_subgraph() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    admin = RequestContext(
+        tenant_id="t_qg", user_id="boss", agent_id="agent_admin", roles=["admin"]
+    )
+    t1 = datetime(2026, 8, 5, 10, 0, tzinfo=UTC)
+    as_of_dt = datetime(2026, 8, 5, 12, 0, tzinfo=UTC)
+
+    # 1. Invalid hops/limit raise ValueError; empty normalized entity_name returns empty without SQL
+    for bad_hops in (-1, 3, True):
+        with pytest.raises(ValueError):
+            await repo.query_graph(admin, "team:eng", hops=bad_hops)
+    with pytest.raises(ValueError):
+        await repo.query_graph(admin, "team:eng", limit=0)
+    assert await repo.query_graph(admin, "team:eng", entity_name="!!!") == ([], [], [])
+    assert pool.executed == []
+
+    # 2. Admin querying a private entity name hits SQL ACL on entities blocking admin -> empty
+    pool.fetchall_queue.append([])
+    assert await repo.query_graph(admin, "team:eng", entity_name="ProjectAuroraSecret") == (
+        [],
+        [],
+        [],
+    )
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_qg",))
+    ent_sql, ent_params = pool.executed[1]
+    assert "FROM entities e" in ent_sql
+    assert "(e.visibility = 'private' AND e.user_id = %s)" in ent_sql
+    assert "projectaurorasecret" in ent_params
+    assert "boss" in ent_params
+    _assert_sql_placeholders_balanced(pool)
+
+    # 3. Query by memory_id with hops=1 and as_of returns authorized nodes, links, and entities
+    pool.executed.clear()
+    m1 = MemoryItem(
+        id="m_qg_1",
+        tenant_id="t_qg",
+        space_id="team:eng",
+        user_id="boss",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/eng/a.md",
+        text="Seed node",
+        attrs={"entity_ids": ["ent_shared"]},
+        recorded_at=t1,
+    )
+    m2 = MemoryItem(
+        id="m_qg_2",
+        tenant_id="t_qg",
+        space_id="team:eng",
+        user_id="boss",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/eng/b.md",
+        text="Neighbor node",
+        attrs={},
+        recorded_at=t1,
+    )
+    link_12 = MemoryLink(
+        id="lnk_qg_1",
+        tenant_id="t_qg",
+        space_id="team:eng",
+        from_memory_id="m_qg_1",
+        to_memory_id="m_qg_2",
+        link_type=LinkType.ENTITY_COOCCURRENCE,
+        entity_id="ent_shared",
+        weight=1.0,
+        created_at=t1,
+    )
+    ent_shared = EntityRecord(
+        id="ent_shared",
+        tenant_id="t_qg",
+        space_id="team:eng",
+        visibility=Visibility.TEAM,
+        owner_scope="team",
+        user_id="boss",
+        name="MemoHub",
+        canonical_name="memohub",
+        created_at=t1,
+        updated_at=t1,
+    )
+    pool.fetchone_queue.append(_fake_item_row(m1))  # seed memory lookup
+    pool.fetchall_queue.extend(
+        [
+            [{**_fake_item_row(m2), "_edge_weight": 1.0}],  # hop-1 neighbor
+            [_fake_link_row(link_12)],  # links between authorized nodes
+            [_fake_entity_row(ent_shared)],  # referenced authorized entities
+            [],  # provenance hydration
+        ]
+    )
+    entities, links, nodes = await repo.query_graph(
+        admin, "team:eng", memory_id="m_qg_1", hops=1, as_of=as_of_dt, limit=20
+    )
+    assert [e.id for e in entities] == ["ent_shared"]
+    assert [lnk.id for lnk in links] == ["lnk_qg_1"]
+    assert [n.id for n in nodes] == ["m_qg_1", "m_qg_2"]
+    links_sql = pool.executed[3][0]
+    assert "l.from_memory_id = ANY(%s)" in links_sql
+    assert "l.to_memory_id = ANY(%s)" in links_sql
+    assert "FROM entities e" in links_sql
+    _assert_sql_placeholders_balanced(pool)
+
+    # 4. Space-wide query (entity_name=None, memory_id=None, hops=0) fetches recent nodes + entities
+    pool.executed.clear()
+    pool.fetchall_queue.extend(
+        [
+            [_fake_item_row(m1)],  # recent authorized memories
+            [_fake_entity_row(ent_shared)],  # space authorized entities
+            [],  # links between node_ids
+            [],  # provenance hydration
+        ]
+    )
+    all_ents, all_links, all_nodes = await repo.query_graph(admin, "team:eng", hops=0, limit=10)
+    assert [e.id for e in all_ents] == ["ent_shared"]
+    assert all_links == []
+    assert [n.id for n in all_nodes] == ["m_qg_1"]
+    _assert_sql_placeholders_balanced(pool)
+
+
+async def test_postgres_cascade_erase_subject_11_table_links_and_orphan_entities() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    admin = RequestContext(
+        tenant_id="t_erase11", user_id="boss", agent_id="agent_admin", roles=["admin"]
+    )
+    pool.fetchone_queue.append({"kind": "team", "owner_id": "boss"})
+    pool.next_rowcount = 3
+    counts = await repo.cascade_erase_subject(admin, "team:eng", "alice")
+    assert counts["memory_links"] == 3
+    assert counts["entities"] == 3
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_erase11",))
+
+    delete_sqls = [sql for sql, _ in pool.executed if "DELETE FROM" in sql]
+    links_idx = next(i for i, s in enumerate(delete_sqls) if "DELETE FROM memory_links" in s)
+    items_idx = next(i for i, s in enumerate(delete_sqls) if "DELETE FROM memory_items" in s)
+    entities_idx = next(i for i, s in enumerate(delete_sqls) if "DELETE FROM entities" in s)
+    assert links_idx < items_idx < entities_idx
+    assert "visibility = 'private' AND user_id = %s" in delete_sqls[entities_idx]
+    assert "FROM memory_links l" in delete_sqls[entities_idx]
+    assert "jsonb_array_elements_text(" in delete_sqls[entities_idx]
+    _assert_sql_placeholders_balanced(pool)
 
 
 @pytest.mark.postgres

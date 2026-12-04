@@ -896,3 +896,22 @@ async def test_eval_runner_judge_gate_threshold_and_acl_overlay(tmp_path: Path) 
     assert summary_leak.acl_leakage_count > 0
     assert summary_leak.judge_mean_score == 0.96
     assert summary_leak.gates_passed is False
+
+
+async def test_run_benchmark_judge_without_live_or_explicit_client_raises_configuration_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Programmatic run_benchmark(live=False, judge=True) MUST fail fast even if env is set."""
+    from memohub.eval_runner import run_benchmark
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MEMOHUB_JUDGE_API_KEY", "sk-judge-test-key")
+    monkeypatch.setenv("MEMOHUB_JUDGE_BASE_URL", "https://judge.example/v1")
+    monkeypatch.setenv("MEMOHUB_JUDGE_MODEL", "judge-fixed-v1")
+
+    mini_dataset = tmp_path / "mini.json"
+    mini_dataset.write_text('{"version": "2.0.0", "cases": []}', encoding="utf-8")
+
+    with pytest.raises(ConfigurationError, match="live=True"):
+        await run_benchmark(mini_dataset, live=False, judge=True, work_dir=tmp_path / "work")

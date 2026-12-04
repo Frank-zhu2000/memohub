@@ -2387,6 +2387,10 @@ async def run_benchmark(
 
     active_judge = judge_client
     if judge and active_judge is None:
+        if not live:
+            raise ConfigurationError(
+                "judge=True without an explicit judge_client requires live=True."
+            )
         from memohub.eval_judge import FixedJudgeClient
 
         active_judge = FixedJudgeClient(base_cfg)
@@ -2445,9 +2449,10 @@ async def run_benchmark(
     judge_pass_rate: float | None = None
 
     if judge_enabled and active_judge is not None:
+        from memohub.eval_judge import JudgeCaseScore, summarize_judge_scores
+
         judge_model = str(getattr(active_judge, "model_name", "") or "fixed-judge")
-        scored_scores: list[float] = []
-        scored_passes = 0
+        scored_records: list[JudgeCaseScore] = []
         for res in results:
             score_obj = await active_judge.score_case(
                 case_id=res.case_id,
@@ -2456,19 +2461,21 @@ async def run_benchmark(
                 criteria=res.judge_criteria,
                 observed_output=res.observed_output,
             )
-            res.judge_score = round(float(score_obj.score), 4)
-            res.judge_verdict = score_obj.verdict
-            res.judge_reason = str(score_obj.reason)
-            scored_scores.append(res.judge_score)
-            if res.judge_verdict == "pass":
-                scored_passes += 1
+            normalized = JudgeCaseScore(
+                case_id=res.case_id,
+                score=round(float(score_obj.score), 4),
+                verdict=score_obj.verdict,
+                reason=str(score_obj.reason),
+            )
+            res.judge_score = normalized.score
+            res.judge_verdict = normalized.verdict
+            res.judge_reason = normalized.reason
+            scored_records.append(normalized)
 
-        if scored_scores:
-            judge_mean_score = round(sum(scored_scores) / len(scored_scores), 4)
-            judge_pass_rate = round(scored_passes / len(scored_scores), 4)
-        else:
-            judge_mean_score = 0.0
-            judge_pass_rate = 0.0
+        scorecard = summarize_judge_scores(scored_records, judge_model=judge_model)
+        judge_model = str(scorecard["judge_model"])
+        judge_mean_score = float(scorecard["judge_mean_score"])
+        judge_pass_rate = float(scorecard["judge_pass_rate"])
 
     total_cases = len(results)
     passed_cases = sum(1 for r in results if r.passed)

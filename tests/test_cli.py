@@ -948,6 +948,22 @@ def test_cli_eval_live_judge_invokes_run_benchmark_with_fixed_judge_client(
     assert args_plain == (dataset,)
     assert kwargs_plain == {"live": False}
 
+    # 3b. --live without --judge succeeds when primary keys are set and MEMOHUB_JUDGE_* is unset
+    captured_calls.clear()
+    with monkeypatch.context() as mp:
+        mp.setenv("MEMOHUB_LLM_API_KEY", "primary-llm-key-ok")
+        mp.setenv("MEMOHUB_EMBEDDING_API_KEY", "primary-emb-key-ok")
+        mp.delenv("MEMOHUB_JUDGE_API_KEY", raising=False)
+        mp.delenv("MEMOHUB_JUDGE_BASE_URL", raising=False)
+        mp.delenv("MEMOHUB_JUDGE_MODEL", raising=False)
+        rc_live_no_judge = cli.main(["eval", "--dataset", str(dataset), "--live", "--json"])
+    assert rc_live_no_judge == 0
+    _ = capsys.readouterr()
+    assert len(captured_calls) == 1
+    args_live, kwargs_live = captured_calls[0]
+    assert args_live == (dataset,)
+    assert kwargs_live == {"live": True}
+
     # 4. Runtime failure during judge scoring exits 2 with sanitized stderr
     async def failing_run_benchmark(*_args: Any, **_kwargs: Any) -> Any:
         raise RuntimeError(f"Judge backend failed with {judge_secret}")

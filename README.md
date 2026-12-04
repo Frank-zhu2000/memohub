@@ -8,7 +8,7 @@
 
 - **核心底座（v0.1）**：SQLite（`sqlite-vec` + `jieba` FTS5 + 本地 `.md` 投影）与 PostgreSQL（`pgvector` + `to_tsvector('simple', fts_tokens)` + `FORCE ROW LEVEL SECURITY`）双模同构；`WriteGuard` 密钥/中文 PII 脱敏与 Prompt Injection 拦截；DB-backed 批抽队列与双时间轴 `as_of` 回放；四档 ACL SQL 下推（`private` / `agent` / `team` / `restricted`）；`/compat/mem0/*` 兼容路由与 Subject 级联擦除。
 - **M1 结构化槽位与签名业务事件（`memory_slot` + `/events`）**：支持带点号键名（如 `account.tier`）的双时间轴槽位 CRUD、CAS 乐观锁版本控制（过期版本返回 `409`）、四档槽位 ACL（`admin` 亦不可读他人 `private` 槽位）、预算受限时最高优先级槽位召回；提供 `HMAC-SHA256` 签名验签与 `external_ref` 幂等的业务事件适配器（`order` / `ticket` / `github_ci` / `generic`）。
-- **M2 团队审批流与一键撤回（`review_queue`）**：支持空间级 `review_policy`（`off` / `slots_only` / `team_shared` / `all`）与管理员鉴权；待审提案严格隔离（召回与 `mem://` 零污染）、`private` 记忆豁免审批且私有槽位提案对 `admin` 不可见；对话批抽通过 `S1..SK` 编号映射生成槽位冲突提案不直接覆写；支持审批物化、拒绝、撤单与 CAS 守卫的一键撤回（`retract` 恢复槽位前值）。
+- **M2 团队审批流与一键撤回（`review_queue`）**：支持空间级 `review_policy`（`none` / `restricted_only` / `team_and_restricted` / `all`）与管理员鉴权；待审提案严格隔离（召回与 `mem://` 零污染）、`private` 记忆豁免审批且私有槽位提案对 `admin` 不可见；对话批抽通过 `S1..SK` 编号映射生成槽位冲突提案不直接覆写；支持审批物化、拒绝、撤单与 CAS 守卫的一键撤回（`retract` 恢复槽位前值）。
 - **M3 零代码 LLM Proxy 与多端原生薄壳（`memohub proxy`）**：提供 OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages` 透明代理（默认 `:8767`），支持 SSE 实时分块透传、前置召回注入与后置异步 `retain`、超时/离线 100% Fail-Open、SSRF 上游主机白名单、凭据双向隔离以及多模态/`tools` 原块无损透传；补齐 Claude Code / Cursor / Codex / OpenCode / AgentScope / Agent Plugins 1.0 多端薄壳。
 - **M4 64 题 Q1–Q8 评测集与独立 Fixed Judge（`memohub eval --live --judge`）**：默认 64 题中英双语 Q1–Q8 基准集（`evals/q1_q8_benchmark.json`，保留 40 题 `evals/q1_q5_benchmark.json` 向后兼容）；擦除残留校验覆盖全部 9 张表与 Personal `.md` 投影；新增独立第二供应商 Fixed Judge（`MEMOHUB_JUDGE_API_KEY` / `MEMOHUB_JUDGE_BASE_URL` / `MEMOHUB_JUDGE_MODEL`，`temperature=0`，缺配快速失败退出码 `2` 且绝不回退 `MEMOHUB_LLM_*`）。
 

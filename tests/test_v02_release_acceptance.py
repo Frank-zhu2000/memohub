@@ -153,7 +153,8 @@ def test_v02_deliverables_utf8_hygiene_zero_secrets_zero_public_ips_zero_drive_p
         assert not drive_hits, f"Hardcoded Windows drive path found in {path}: {drive_hits}"
 
         for secret in local_secrets:
-            assert secret not in content, f"Local .env secret leaked into {path}"
+            has_secret = secret in content
+            assert not has_secret, f"Local .env secret leaked into {path}"
 
     for path in V02_NON_FIXTURE_DELIVERABLES:
         content = path.read_text(encoding="utf-8")
@@ -172,6 +173,9 @@ def test_v02_readme_documents_m1_through_m4_and_preserves_week4_contracts() -> N
         "0.2.0",
         "memory_slot",
         "review_queue",
+        "none",
+        "restricted_only",
+        "team_and_restricted",
         "memohub proxy",
         "evals/q1_q8_benchmark.json",
         "evals/q1_q5_benchmark.json",
@@ -190,6 +194,10 @@ def test_v02_readme_documents_m1_through_m4_and_preserves_week4_contracts() -> N
         "uv run pytest -v -W error",
     ):
         assert required in readme, f"README.md missing required v0.2 reference: {required!r}"
+    for invalid_policy in ("slots_only", "team_shared"):
+        assert invalid_policy not in readme, (
+            f"README.md contains invalid ReviewPolicy enum value: {invalid_policy!r}"
+        )
 
 
 def test_v02_eval_and_release_report_has_complete_verified_evidence_and_runbook() -> None:
@@ -224,7 +232,7 @@ def test_v02_eval_and_release_report_has_complete_verified_evidence_and_runbook(
         "Q8_proxy_and_fail_open",
         "acl_leakage_count",
         "erasure_residue_count",
-        # All 9 tables
+        # All 9 PG tables + SQLite virtual index tables + real ReviewPolicy enum values
         "spaces",
         "memory_sources",
         "memory_items",
@@ -234,6 +242,10 @@ def test_v02_eval_and_release_report_has_complete_verified_evidence_and_runbook(
         "memory_acl",
         "memory_slots",
         "review_queue",
+        "memory_vec",
+        "memory_fts",
+        "restricted_only",
+        "team_and_restricted",
         # Independent Fixed Judge verification
         "MEMOHUB_JUDGE_API_KEY",
         "MEMOHUB_JUDGE_BASE_URL",
@@ -260,3 +272,7 @@ def test_v02_eval_and_release_report_has_complete_verified_evidence_and_runbook(
     )
     for item in required_items:
         assert item in report, f"v0.2.0 report missing required verified evidence: {item!r}"
+    for invalid_policy in ("slots_only", "team_shared"):
+        assert invalid_policy not in report, (
+            f"v0.2.0 report contains invalid ReviewPolicy enum value: {invalid_policy!r}"
+        )

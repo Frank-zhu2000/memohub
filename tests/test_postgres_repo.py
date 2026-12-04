@@ -23,6 +23,8 @@ from memohub.models import (
     AclPermission,
     ColdArchiveBlob,
     EntityRecord,
+    ErasureRequestRecord,
+    ErasureStatus,
     ExtractStatus,
     FactType,
     LinkType,
@@ -31,6 +33,7 @@ from memohub.models import (
     MemoryLink,
     MemorySlot,
     MemorySource,
+    PostScanVerificationResult,
     RecallFilters,
     RequestContext,
     SlotSchemaSpec,
@@ -64,6 +67,7 @@ _TENANT_TABLES = (
     "memory_links",
     "subject_keys",
     "cold_archive_blobs",
+    "erasure_requests",
 )
 
 
@@ -261,7 +265,7 @@ def test_postgres_migration_sql_has_parity_tables_rls_and_indexes() -> None:
     assert "WHERE external_ref IS NULL AND deleted_at IS NULL" in ddl
     assert "WHERE deleted_at IS NULL" in ddl
 
-    assert len(_TENANT_TABLES) == 13
+    assert len(_TENANT_TABLES) == 14
     assert PostgresRepository._TENANT_TABLES == _TENANT_TABLES
     for table in _TENANT_TABLES:
         assert re.search(rf"CREATE TABLE IF NOT EXISTS {table}\b", ddl), table
@@ -283,6 +287,35 @@ def test_postgres_migration_sql_has_parity_tables_rls_and_indexes() -> None:
     assert "idx_subject_keys_lookup" in ddl
     assert "idx_cold_archive_tenant_space_subj" in ddl
     assert "idx_cold_archive_tenant_subj" in ddl
+
+    # erasure_requests MUST NEVER persist plaintext subject_id column (both PG and SQLite)
+    ereq_match = re.search(
+        r"CREATE TABLE IF NOT EXISTS erasure_requests\s*\((.*?)\);",
+        ddl,
+        flags=re.DOTALL,
+    )
+    assert ereq_match is not None
+    ereq_body = ereq_match.group(1)
+    assert "subject_id_hash TEXT NOT NULL" in ereq_body
+    assert not re.search(r"(?m)^\s*subject_id\s+TEXT\b", ereq_body)
+    assert "idx_erasure_requests_tenant_created" in ddl
+    assert "idx_erasure_requests_tenant_subj_hash" in ddl
+    sqlite_006 = (
+        _REPO_ROOT
+        / "src"
+        / "memohub"
+        / "storage"
+        / "migrations"
+        / "sqlite"
+        / "006_v10_erasure_requests.sql"
+    )
+    assert sqlite_006.is_file()
+    sqlite_006_ddl = sqlite_006.read_text(encoding="utf-8")
+    assert "CREATE TABLE IF NOT EXISTS erasure_requests" in sqlite_006_ddl
+    assert "subject_id_hash TEXT NOT NULL" in sqlite_006_ddl
+    assert not re.search(r"(?m)^\s*subject_id\s+TEXT\b", sqlite_006_ddl)
+    assert "idx_erasure_requests_tenant_created" in sqlite_006_ddl
+    assert "idx_erasure_requests_tenant_subj_hash" in sqlite_006_ddl
 
     with pytest.raises(ValueError):
         render_postgres_migration_sql(0)
@@ -309,13 +342,13 @@ def test_docker_compose_uses_named_volume_and_no_host_bind_mount() -> None:
 
 
 async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -> None:
-    # All 52 abstract methods of StorageRepository must be concrete on PostgresRepository
+    # All 58 abstract methods of StorageRepository must be concrete on PostgresRepository
     abstract_methods = {
         name
         for name, val in inspect.getmembers(StorageRepository)
         if getattr(val, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 52
+    assert len(abstract_methods) == 58
     for method_name in abstract_methods:
         impl = getattr(PostgresRepository, method_name)
         assert impl is not getattr(StorageRepository, method_name)
@@ -3432,6 +3465,241 @@ async def test_postgres_v10_subject_keys_cold_archive_and_13_table_erasure() -> 
     assert partial_counts["archive_blobs"] == 1
     assert partial_counts["destroyed_keys"] == 0
     assert not any("UPDATE subject_keys" in sql for sql, _ in pool.executed)
+    assert not any("DELETE FROM erasure_requests" in sql for sql, _ in pool.executed)
+    _assert_sql_placeholders_balanced(pool)
+
+
+async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> None:
+    """Verify PG RLS tenant binding, SQL pushdown, read-only preview/verify & erasure_requests."""
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    now = datetime(2026, 12, 4, 16, 0, tzinfo=UTC)
+    alice = RequestContext(
+        tenant_id="t_m2", user_id="alice", agent_id="agent_a", roles=["member"]
+    )
+    bob = RequestContext(tenant_id="t_m2", user_id="bob", agent_id="agent_b", roles=["member"])
+    admin = RequestContext(
+        tenant_id="t_m2", user_id="boss", agent_id="agent_admin", roles=["admin"]
+    )
+    other_tenant = RequestContext(
+        tenant_id="t_other", user_id="boss", agent_id="agent_admin", roles=["admin"]
+    )
+    alice_hash = compute_subject_key_hash("t_m2", "alice")
+
+    # 1. Unauthorized preview_subject_erasure & verify_subject_erasure_residue raise PermissionError
+    pool.fetchone_queue.append({"kind": "team", "owner_id": "owner_u"})
+    with pytest.raises(PermissionError):
+        await repo.preview_subject_erasure(bob, "team:eng", "alice")
+    pool.fetchone_queue.append({"kind": "personal", "owner_id": "alice"})
+    with pytest.raises(PermissionError):
+        await repo.verify_subject_erasure_residue(admin, "personal:alice", "alice")
+
+    # 2. preview_subject_erasure is strictly READ-ONLY, computes derived_observations & active_keys
+    pool.executed.clear()
+    pool.fetchall_queue.extend(
+        [
+            [{"id": "m_own_1"}],  # own_mem_rows
+            [{"id": "obs_derived_1"}],  # source_derived_rows
+            [],  # frontier expansion
+        ]
+    )
+    pool.fetchone_queue.extend(
+        [
+            {"cnt": 3},  # provenance
+            {"cnt": 4},  # revisions
+            {"cnt": 2},  # memory_links
+            {"cnt": 1},  # entities
+            {"cnt": 1},  # archive_blobs (in scope)
+            {"cnt": 2},  # sources
+            {"cnt": 1},  # profiles
+            {"cnt": 2},  # slots
+            {"cnt": 1},  # reviews
+            {"cnt": 1},  # total_subject_blobs in tenant -> remaining == 0!
+            {"cnt": 1},  # active subject_keys
+        ]
+    )
+    preview = await repo.preview_subject_erasure(admin, None, "alice")
+    assert preview == {
+        "items": 2,
+        "derived_observations": 1,
+        "sources": 2,
+        "profiles": 1,
+        "provenance": 3,
+        "revisions": 4,
+        "slots": 2,
+        "reviews": 1,
+        "memory_links": 2,
+        "entities": 1,
+        "archive_blobs": 1,
+        "active_keys": 1,
+    }
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_m2",))
+    for sql, _ in pool.executed[1:]:
+        upper = sql.upper()
+        assert "DELETE " not in upper and "UPDATE " not in upper and "INSERT " not in upper
+    _assert_sql_placeholders_balanced(pool)
+
+    # 2b. preview_subject_erasure returns active_keys=0 without querying subject_keys
+    #     when out-of-scope archived blobs remain in another space
+    pool.executed.clear()
+    pool.fetchall_queue.extend([[], []])
+    pool.fetchone_queue.extend(
+        [
+            {"cnt": 0},  # provenance
+            {"cnt": 0},  # revisions
+            {"cnt": 0},  # memory_links
+            {"cnt": 0},  # entities
+            {"cnt": 1},  # archive_blobs in scope
+            {"cnt": 1},  # sources
+            {"cnt": 0},  # profiles
+            {"cnt": 0},  # slots
+            {"cnt": 0},  # reviews
+            {"cnt": 2},  # total_subject_blobs > 1 -> remaining == 1!
+        ]
+    )
+    partial_preview = await repo.preview_subject_erasure(admin, None, "alice")
+    assert partial_preview["archive_blobs"] == 1
+    assert partial_preview["active_keys"] == 0
+    assert not any("FROM subject_keys" in sql for sql, _ in pool.executed)
+    _assert_sql_placeholders_balanced(pool)
+
+    # 3. verify_subject_erasure_residue returns all 14 keys with memory_vec=0, memory_fts=0 on PG
+    pool.executed.clear()
+    pool.fetchall_queue.extend([[], []])  # own_mem_rows, source_derived_rows
+    pool.fetchone_queue.extend(
+        [
+            {"cnt": 0},  # provenance
+            {"cnt": 0},  # revisions
+            {"cnt": 0},  # memory_links
+            {"cnt": 0},  # entities
+            {"cnt": 0},  # archive_blobs
+            {"cnt": 0},  # sources
+            {"cnt": 0},  # profiles
+            {"cnt": 0},  # slots
+            {"cnt": 0},  # reviews
+            {"cnt": 0},  # total_subject_blobs
+            {"cnt": 0},  # active_subject_keys
+        ]
+    )
+    residue = await repo.verify_subject_erasure_residue(admin, None, "alice")
+    assert len(residue) == 14
+    assert residue["memory_vec"] == 0
+    assert residue["memory_fts"] == 0
+    assert sum(residue.values()) == 0
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_m2",))
+    _assert_sql_placeholders_balanced(pool)
+
+    # 4. list_active_subject_key_ids filters by tenant_id, subject_id_hash, status='active'
+    pool.executed.clear()
+    pool.fetchall_queue.append([{"id": "skey_1"}, {"id": "skey_2"}])
+    key_ids = await repo.list_active_subject_key_ids(alice, "alice")
+    assert key_ids == ["skey_1", "skey_2"]
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_m2",))
+    assert "status = 'active'" in pool.executed[1][0]
+    assert alice_hash in pool.executed[1][1]
+    _assert_sql_placeholders_balanced(pool)
+
+    # 5. save_erasure_request, get_erasure_request, list_erasure_requests
+    scan = PostScanVerificationResult(
+        db_residue=residue,
+        total_residue=0,
+        verified_zero=True,
+        scanned_at=now,
+    )
+    rec = ErasureRequestRecord(
+        id="erase_pg_1",
+        tenant_id="t_m2",
+        space_id="team:eng",
+        subject_id_hash=alice_hash,
+        requested_by="boss",
+        reason="audit",
+        status=ErasureStatus.COMPLETED,
+        erased_counts={"items": 2},
+        post_scan=scan,
+        destroyed_key_ids=["skey_1"],
+        certificate={"request_id": "erase_pg_1", "subject_id_hash": alice_hash},
+        certificate_sha256="a" * 64,
+        signature_algorithm="hmac-sha256",
+        signing_key_id="erasure-hmac-v1",
+        signature="b" * 64,
+        created_at=now,
+        completed_at=now,
+    )
+    with pytest.raises(PermissionError):
+        await repo.save_erasure_request(other_tenant, rec)
+
+    rec_row = {
+        "id": rec.id,
+        "tenant_id": rec.tenant_id,
+        "space_id": rec.space_id,
+        "subject_id_hash": rec.subject_id_hash,
+        "requested_by": rec.requested_by,
+        "reason": rec.reason,
+        "status": rec.status.value,
+        "erased_counts_json": rec.erased_counts,
+        "post_scan_json": scan.model_dump(mode="json"),
+        "destroyed_key_ids_json": rec.destroyed_key_ids,
+        "certificate_json": rec.certificate,
+        "certificate_sha256": rec.certificate_sha256,
+        "signature_algorithm": rec.signature_algorithm,
+        "signing_key_id": rec.signing_key_id,
+        "signature": rec.signature,
+        "created_at": now,
+        "completed_at": now,
+    }
+    pool.executed.clear()
+    pool.fetchone_queue.append(rec_row)
+    stored = await repo.save_erasure_request(admin, rec)
+    assert stored.id == "erase_pg_1"
+    ins_sql, ins_params = pool.executed[1]
+    assert "INSERT INTO erasure_requests" in ins_sql
+    assert isinstance(ins_params[7], Jsonb)
+    assert isinstance(ins_params[8], Jsonb)
+    assert isinstance(ins_params[9], Jsonb)
+    assert isinstance(ins_params[10], Jsonb)
+    _assert_sql_placeholders_balanced(pool)
+
+    # RLS InsufficientPrivilege -> PermissionError, UniqueViolation -> ConflictError
+    for exc_cls, expected_cls in (
+        (psycopg.errors.InsufficientPrivilege, PermissionError),
+        (psycopg.errors.UniqueViolation, ConflictError),
+    ):
+        def _raise_err(sql: str, _params: Any, _cls: Any = exc_cls) -> None:
+            if "INSERT INTO erasure_requests" in sql:
+                raise _cls("pg error")
+
+        pool.on_execute = _raise_err
+        try:
+            with pytest.raises(expected_cls):
+                await repo.save_erasure_request(admin, rec)
+        finally:
+            pool.on_execute = None
+
+    # get_erasure_request pushes tenant + caller visibility predicate into SQL
+    pool.executed.clear()
+    pool.fetchone_queue.append(rec_row)
+    got = await repo.get_erasure_request(alice, "erase_pg_1")
+    assert got is not None and got.id == "erase_pg_1"
+    get_sql, get_params = pool.executed[1]
+    assert "FROM erasure_requests" in get_sql
+    assert "requested_by = %s" in get_sql and "subject_id_hash = %s" in get_sql
+    assert get_params == ("t_m2", "erase_pg_1", 0, "alice", alice_hash)
+    _assert_sql_placeholders_balanced(pool)
+
+    # list_erasure_requests pushes space_id filter and DESC ordering into SQL
+    pool.executed.clear()
+    pool.fetchall_queue.append([rec_row])
+    listed = await repo.list_erasure_requests(admin, space_id="team:eng", limit=10)
+    assert [r.id for r in listed] == ["erase_pg_1"]
+    list_sql, list_params = pool.executed[1]
+    assert "space_id = %s" in list_sql
+    assert "ORDER BY created_at DESC, id DESC" in list_sql
+    assert "LIMIT %s" in list_sql
+    assert list_params[-2:] == ["team:eng", 10]
     _assert_sql_placeholders_balanced(pool)
 
 

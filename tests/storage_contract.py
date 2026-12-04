@@ -13,6 +13,8 @@ from memohub.models import (
     AclPermission,
     ColdArchiveBlob,
     EntityRecord,
+    ErasureRequestRecord,
+    ErasureStatus,
     ExtractStatus,
     FactType,
     LinkType,
@@ -22,6 +24,7 @@ from memohub.models import (
     MemorySlot,
     MemorySource,
     MemoryStatus,
+    PostScanVerificationResult,
     RecallFilters,
     RequestContext,
     ReviewItem,
@@ -5855,6 +5858,700 @@ async def assert_v10_subject_keys_and_cold_archive_contract(
     assert bob_cleanup["destroyed_keys"] == 1
 
 
+async def assert_v10_m2_erasure_preview_verify_and_audit_contract(
+    repo: StorageRepository, dim: int
+) -> None:
+    """Dual-DB contract for M2 preview, independent post-scan residue, key listing & audit table."""
+    tenant = "tenant_v10_m2_erasure"
+    t1 = datetime(2026, 12, 4, 10, 0, tzinfo=UTC)
+    t2 = datetime(2026, 12, 4, 11, 0, tzinfo=UTC)
+    t3 = datetime(2026, 12, 4, 12, 0, tzinfo=UTC)
+
+    alice = RequestContext(tenant_id=tenant, user_id="alice", agent_id="claude", roles=["member"])
+    bob = RequestContext(tenant_id=tenant, user_id="bob", agent_id="claude", roles=["member"])
+    owner_u = RequestContext(
+        tenant_id=tenant, user_id="owner_u", agent_id="claude", roles=["owner"]
+    )
+    admin = RequestContext(tenant_id=tenant, user_id="boss", agent_id="codex", roles=["admin"])
+    other_tenant_admin = RequestContext(
+        tenant_id="tenant_v10_m2_other", user_id="boss", agent_id="codex", roles=["admin"]
+    )
+
+    await repo.ensure_space(
+        alice,
+        SpaceRecord(
+            id="personal:alice",
+            tenant_id=tenant,
+            kind=SpaceKind.PERSONAL,
+            owner_id="alice",
+            default_visibility=Visibility.PRIVATE,
+        ),
+    )
+    await repo.ensure_space(
+        owner_u,
+        SpaceRecord(
+            id="team:m2_eng",
+            tenant_id=tenant,
+            kind=SpaceKind.TEAM,
+            owner_id="owner_u",
+            default_visibility=Visibility.TEAM,
+        ),
+    )
+    for principal in ("alice", "bob"):
+        await repo.grant_acl(
+            owner_u,
+            AclEntry(
+                id=f"acl_m2_{principal}_w",
+                tenant_id=tenant,
+                space_id="team:m2_eng",
+                resource_uri_prefix="mem://",
+                principal_id=principal,
+                permission=AclPermission.WRITE,
+            ),
+        )
+
+    alice_hash = compute_subject_key_hash(tenant, "alice")
+    bob_hash = compute_subject_key_hash(tenant, "bob")
+
+    # Seed keys: 1 destroyed + 1 active for Alice, 1 active for Bob
+    await repo.create_subject_key(
+        alice,
+        SubjectKeyRecord(
+            id="skey_m2_alice_v1_old",
+            tenant_id=tenant,
+            subject_id_hash=alice_hash,
+            key_version=1,
+            kms_provider="local",
+            kek_id="master-v1",
+            wrapped_dek="b2xk",
+            dek_nonce="b2xkX25vbmNl",
+            created_at=t1,
+        ),
+    )
+    assert await repo.destroy_subject_keys(alice, "alice") == 1
+    await repo.create_subject_key(
+        alice,
+        SubjectKeyRecord(
+            id="skey_m2_alice_v2_active",
+            tenant_id=tenant,
+            subject_id_hash=alice_hash,
+            key_version=1,
+            kms_provider="local",
+            kek_id="master-v1",
+            wrapped_dek="YWN0aXZlX2FsaWNl",
+            dek_nonce="YWN0aXZlX25vbmNl",
+            created_at=t2,
+        ),
+    )
+    await repo.create_subject_key(
+        bob,
+        SubjectKeyRecord(
+            id="skey_m2_bob_v1_active",
+            tenant_id=tenant,
+            subject_id_hash=bob_hash,
+            key_version=1,
+            kms_provider="local",
+            kek_id="master-v1",
+            wrapped_dek="YWN0aXZlX2JvYg==",
+            dek_nonce="Ym9iX25vbmNl",
+            created_at=t2,
+        ),
+    )
+
+    # 1. list_active_subject_key_ids returns ONLY active key IDs under tenant isolation
+    assert await repo.list_active_subject_key_ids(alice, "alice") == ["skey_m2_alice_v2_active"]
+    assert await repo.list_active_subject_key_ids(admin, "alice") == ["skey_m2_alice_v2_active"]
+    assert await repo.list_active_subject_key_ids(bob, "bob") == ["skey_m2_bob_v1_active"]
+    assert await repo.list_active_subject_key_ids(other_tenant_admin, "alice") == []
+
+    # Seed sources in team:m2_eng and personal:alice
+    src_alice_team = MemorySource(
+        id="src_m2_alice_team",
+        tenant_id=tenant,
+        space_id="team:m2_eng",
+        subject_id="alice",
+        content="Alice team sprint notes for M2 erasure",
+        content_hash=hashlib.md5(b"Alice team sprint notes for M2 erasure").hexdigest(),
+        visibility=Visibility.TEAM,
+        extract_status=ExtractStatus.DONE,
+        created_at=t1,
+        occurred_at=t1,
+    )
+    src_alice_personal = MemorySource(
+        id="src_m2_alice_personal",
+        tenant_id=tenant,
+        space_id="personal:alice",
+        subject_id="alice",
+        content="Alice personal diary for M2 erasure",
+        content_hash=hashlib.md5(b"Alice personal diary for M2 erasure").hexdigest(),
+        visibility=Visibility.PRIVATE,
+        extract_status=ExtractStatus.DONE,
+        created_at=t1,
+        occurred_at=t1,
+    )
+    src_bob_team = MemorySource(
+        id="src_m2_bob_team",
+        tenant_id=tenant,
+        space_id="team:m2_eng",
+        subject_id="bob",
+        content="Bob control-group notes",
+        content_hash=hashlib.md5(b"Bob control-group notes").hexdigest(),
+        visibility=Visibility.TEAM,
+        extract_status=ExtractStatus.DONE,
+        created_at=t1,
+        occurred_at=t1,
+    )
+    await repo.save_source(alice, src_alice_team)
+    await repo.save_source(alice, src_alice_personal)
+    await repo.save_source(bob, src_bob_team)
+
+    # Archive Alice's team source, Alice's personal source, and Bob's team source
+    for actor, src, key_id in (
+        (owner_u, src_alice_team, "skey_m2_alice_v2_active"),
+        (alice, src_alice_personal, "skey_m2_alice_v2_active"),
+        (owner_u, src_bob_team, "skey_m2_bob_v1_active"),
+    ):
+        subj_hash = compute_subject_key_hash(tenant, src.subject_id)
+        assert (
+            await repo.mark_source_archived(
+                actor,
+                ColdArchiveBlob(
+                    source_id=src.id,
+                    tenant_id=tenant,
+                    space_id=src.space_id,
+                    subject_id=src.subject_id,
+                    object_key=f"memohub/{tenant}/{src.space_id}/{subj_hash}/{src.id}.mha1",
+                    archive_uri=f"s3://b/memohub/{tenant}/{src.space_id}/{subj_hash}/{src.id}.mha1",
+                    key_id=key_id,
+                    ciphertext_sha256="a" * 64,
+                    plaintext_sha256="b" * 64,
+                    plaintext_bytes=len(src.content.encode("utf-8")),
+                    ciphertext_bytes=len(src.content.encode("utf-8")) + 32,
+                    archived_at=t2,
+                ),
+                placeholder=f"[ARCHIVED:{src.id}]",
+            )
+            is True
+        )
+
+    # Seed entities: Alice private, Alice team-only (will orphan), Alice team shared with Bob
+    ent_alice_priv = await repo.upsert_entity(
+        alice,
+        EntityRecord(
+            id="ent_m2_alice_priv",
+            tenant_id=tenant,
+            space_id="team:m2_eng",
+            visibility=Visibility.PRIVATE,
+            owner_scope="user:alice",
+            user_id="alice",
+            name="AliceSecretProject",
+            canonical_name="alicesecretproject",
+            entity_type="project",
+        ),
+    )
+    ent_alice_orphan = await repo.upsert_entity(
+        alice,
+        EntityRecord(
+            id="ent_m2_alice_orphan",
+            tenant_id=tenant,
+            space_id="team:m2_eng",
+            visibility=Visibility.TEAM,
+            owner_scope="team",
+            user_id="alice",
+            name="AliceOnlyTool",
+            canonical_name="aliceonlytool",
+            entity_type="tool",
+        ),
+    )
+    ent_shared = await repo.upsert_entity(
+        alice,
+        EntityRecord(
+            id="ent_m2_shared",
+            tenant_id=tenant,
+            space_id="team:m2_eng",
+            visibility=Visibility.TEAM,
+            owner_scope="team",
+            user_id="alice",
+            name="SharedPlatform",
+            canonical_name="sharedplatform",
+            entity_type="project",
+        ),
+    )
+
+    # Seed memories: Alice team, Alice personal, Bob team, + 2 transitive derived L2 observations
+    mem_alice_team = MemoryItem(
+        id="mem_m2_alice_team",
+        tenant_id=tenant,
+        space_id="team:m2_eng",
+        user_id="alice",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/m2_eng/memories/alice.md",
+        fact_type=FactType.WORLD,
+        text="Alice manages AliceOnlyTool on SharedPlatform",
+        content_hash=hashlib.md5(b"Alice manages AliceOnlyTool on SharedPlatform").hexdigest(),
+        source_ids=[src_alice_team.id],
+        attrs={"entity_ids": [ent_alice_priv.id, ent_alice_orphan.id, ent_shared.id]},
+        valid_from=t1,
+    )
+    mem_alice_personal = MemoryItem(
+        id="mem_m2_alice_personal",
+        tenant_id=tenant,
+        space_id="personal:alice",
+        user_id="alice",
+        visibility=Visibility.PRIVATE,
+        uri_path="mem://personal/alice/memories/diary.md",
+        fact_type=FactType.PREFERENCE,
+        text="Alice prefers green tea",
+        content_hash=hashlib.md5(b"Alice prefers green tea").hexdigest(),
+        source_ids=[src_alice_personal.id],
+        valid_from=t1,
+    )
+    mem_bob_team = MemoryItem(
+        id="mem_m2_bob_team",
+        tenant_id=tenant,
+        space_id="team:m2_eng",
+        user_id="bob",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/m2_eng/memories/bob.md",
+        fact_type=FactType.WORLD,
+        text="Bob maintains SharedPlatform CI",
+        content_hash=hashlib.md5(b"Bob maintains SharedPlatform CI").hexdigest(),
+        source_ids=[src_bob_team.id],
+        attrs={"entity_ids": [ent_shared.id]},
+        valid_from=t1,
+    )
+    for actor, mem in (
+        (alice, mem_alice_team),
+        (alice, mem_alice_personal),
+        (bob, mem_bob_team),
+    ):
+        await repo.upsert_memory(actor, mem, deterministic_embed(mem.text, dim))
+
+    # Derived L2_observation #1 authored by owner_u (user_id != 'alice') citing Alice's fact
+    obs_hop1 = MemoryItem(
+        id="obs_m2_hop1",
+        tenant_id=tenant,
+        space_id="team:m2_eng",
+        user_id="owner_u",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/m2_eng/observations/obs_m2_hop1.md",
+        layer=MemoryLayer.L2_OBSERVATION,
+        fact_type=FactType.WORLD,
+        text="Team summary derived from Alice and Bob",
+        content_hash=hashlib.md5(b"Team summary derived from Alice and Bob").hexdigest(),
+        source_ids=[src_alice_team.id],
+        attrs={
+            "parent_memory_ids": [mem_alice_team.id],
+            "derived_from_subjects": ["alice"],
+        },
+        valid_from=t2,
+    )
+    await repo.commit_dream_observation(
+        owner_u,
+        obs_hop1,
+        deterministic_embed(obs_hop1.text, dim),
+        bucket_scope="team",
+        expected_parent_versions={mem_alice_team.id: 1},
+        parent_source_pairs=[(mem_alice_team.id, src_alice_team.id)],
+        supersede_existing_in_bucket=False,
+    )
+    # Transitive derived L2_observation #2 authored by owner_u citing obs_hop1
+    obs_hop2 = MemoryItem(
+        id="obs_m2_hop2",
+        tenant_id=tenant,
+        space_id="team:m2_eng",
+        user_id="owner_u",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/m2_eng/observations/obs_m2_hop2.md",
+        layer=MemoryLayer.L2_OBSERVATION,
+        fact_type=FactType.WORLD,
+        text="Meta summary derived from hop1 observation",
+        content_hash=hashlib.md5(b"Meta summary derived from hop1 observation").hexdigest(),
+        attrs={"parent_memory_ids": [obs_hop1.id]},
+        valid_from=t3,
+    )
+    await repo.upsert_memory(owner_u, obs_hop2, deterministic_embed(obs_hop2.text, dim))
+
+    # Memory links: Alice-to-Bob link (erased), Bob-to-Bob/obs? Keep Bob-to-Shared link separate
+    await repo.upsert_memory_link(
+        alice,
+        MemoryLink(
+            id="lnk_m2_alice_bob",
+            tenant_id=tenant,
+            space_id="team:m2_eng",
+            from_memory_id=mem_alice_team.id,
+            to_memory_id=mem_bob_team.id,
+            link_type=LinkType.ENTITY_COOCCURRENCE,
+            entity_id=ent_shared.id,
+            weight=0.8,
+        ),
+    )
+
+    # Profiles, slots, reviews
+    await repo.save_profile(
+        alice,
+        UserProfile(
+            id="prof_m2_alice_team",
+            tenant_id=tenant,
+            space_id="team:m2_eng",
+            subject_id="alice",
+            static_facts=["Team engineer"],
+            dynamic_context=["Sprint 12"],
+        ),
+    )
+    await repo.save_profile(
+        alice,
+        UserProfile(
+            id="prof_m2_alice_personal",
+            tenant_id=tenant,
+            space_id="personal:alice",
+            subject_id="alice",
+            static_facts=["Tea drinker"],
+        ),
+    )
+    await repo.save_profile(
+        bob,
+        UserProfile(
+            id="prof_m2_bob_team",
+            tenant_id=tenant,
+            space_id="team:m2_eng",
+            subject_id="bob",
+            static_facts=["CI owner"],
+        ),
+    )
+    await repo.upsert_slot(
+        alice,
+        MemorySlot(
+            id="slot_m2_alice_team",
+            tenant_id=tenant,
+            space_id="team:m2_eng",
+            subject_id="alice",
+            slot_key="role.title",
+            value="staff",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/m2_eng/slots/role.title.md",
+            valid_from=t1,
+            updated_by="alice",
+        ),
+        expected_version=0,
+    )
+    await repo.upsert_slot(
+        alice,
+        MemorySlot(
+            id="slot_m2_alice_personal",
+            tenant_id=tenant,
+            space_id="personal:alice",
+            subject_id="alice",
+            slot_key="drink.pref",
+            value="green_tea",
+            value_type=SlotValueType.STRING,
+            visibility=Visibility.PRIVATE,
+            uri_path="mem://personal/alice/slots/drink.pref.md",
+            valid_from=t1,
+            updated_by="alice",
+        ),
+        expected_version=0,
+    )
+    await repo.create_review(
+        alice,
+        ReviewItem(
+            id="rev_m2_alice_team",
+            tenant_id=tenant,
+            space_id="team:m2_eng",
+            subject_id="alice",
+            kind=ReviewKind.MEMORY_ITEM,
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/m2_eng/memories/pending.md",
+            proposed_payload={"text": "pending fact"},
+            submitted_by="alice",
+        ),
+    )
+
+    # 2. Unauthorized callers get PermissionError on BOTH preview and verify (never empty dict!)
+    for bad_actor, target_space in (
+        (bob, "team:m2_eng"),
+        (bob, None),
+        (admin, "personal:alice"),
+        (owner_u, "team:m2_eng"),
+    ):
+        with pytest.raises(PermissionError):
+            await repo.preview_subject_erasure(bad_actor, target_space, "alice")
+        with pytest.raises(PermissionError):
+            await repo.verify_subject_erasure_residue(bad_actor, target_space, "alice")
+
+    # 3. Admin global preview (space_id=None excludes personal:alice!) has ZERO side effects
+    admin_preview = await repo.preview_subject_erasure(admin, None, "alice")
+    assert set(admin_preview.keys()) == {
+        "items",
+        "derived_observations",
+        "sources",
+        "profiles",
+        "provenance",
+        "revisions",
+        "slots",
+        "reviews",
+        "memory_links",
+        "entities",
+        "archive_blobs",
+        "active_keys",
+    }
+    assert admin_preview["items"] == 3  # mem_alice_team + obs_hop1 + obs_hop2
+    assert admin_preview["derived_observations"] == 2
+    assert admin_preview["sources"] == 1
+    assert admin_preview["profiles"] == 1
+    assert admin_preview["provenance"] >= 2
+    assert admin_preview["revisions"] >= 4
+    assert admin_preview["slots"] == 1
+    assert admin_preview["reviews"] == 1
+    assert admin_preview["memory_links"] == 2  # lnk_m2_alice_bob + DERIVED_FROM obs_hop1 link
+    assert admin_preview["entities"] == 2  # ent_alice_priv + ent_alice_orphan (NOT ent_shared!)
+    assert admin_preview["archive_blobs"] == 1
+    assert admin_preview["active_keys"] == 0  # personal:alice blob still needs DEK!
+
+    # Zero side effects: repeated preview identical & records intact
+    assert await repo.preview_subject_erasure(admin, None, "alice") == admin_preview
+    assert await repo.get_memory(alice, mem_alice_team.id) is not None
+    assert await repo.get_active_subject_key(alice, "alice") is not None
+
+    # Pre-erasure verify reports non-zero residue across subject tables (and 0 active_subject_keys
+    # because personal:alice still retains an archived blob outside admin's scope)
+    pre_admin_residue = await repo.verify_subject_erasure_residue(admin, None, "alice")
+    assert pre_admin_residue["items"] == 3
+    assert pre_admin_residue["derived_observations"] == 2
+    assert pre_admin_residue["sources"] == 1
+    assert pre_admin_residue["profiles"] == 1
+    assert pre_admin_residue["slots"] == 1
+    assert pre_admin_residue["reviews"] == 1
+    assert pre_admin_residue["memory_links"] == 2
+    assert pre_admin_residue["entities"] == 2
+    assert pre_admin_residue["archive_blobs"] == 1
+    assert pre_admin_residue["active_subject_keys"] == 0
+
+    # Actual admin global erase matches preview counts 1-for-1
+    admin_erased = await repo.cascade_erase_subject(admin, None, "alice")
+    for key in (
+        "items",
+        "sources",
+        "profiles",
+        "provenance",
+        "revisions",
+        "slots",
+        "reviews",
+        "memory_links",
+        "entities",
+        "archive_blobs",
+    ):
+        assert admin_preview[key] == admin_erased[key], f"Mismatch on {key}"
+    assert admin_preview["active_keys"] == admin_erased["destroyed_keys"] == 0
+
+    # Independent post-scan confirms strictly ZERO residue across all 14 keys
+    post_admin_residue = await repo.verify_subject_erasure_residue(admin, None, "alice")
+    expected_verify_keys = {
+        "items",
+        "derived_observations",
+        "sources",
+        "profiles",
+        "provenance",
+        "revisions",
+        "slots",
+        "reviews",
+        "memory_links",
+        "entities",
+        "archive_blobs",
+        "active_subject_keys",
+        "memory_vec",
+        "memory_fts",
+    }
+    assert set(post_admin_residue.keys()) == expected_verify_keys
+    assert sum(post_admin_residue.values()) == 0, post_admin_residue
+
+    # Personal space + shared entity + Bob control group remain 100% intact
+    assert await repo.get_memory(alice, mem_alice_personal.id) is not None
+    assert await repo.get_memory(bob, mem_bob_team.id) is not None
+    assert await repo.list_active_subject_key_ids(alice, "alice") == ["skey_m2_alice_v2_active"]
+    ent_nodes, _, _ = await repo.query_graph(bob, "team:m2_eng", entity_name="SharedPlatform")
+    assert [e.id for e in ent_nodes] == [ent_shared.id]
+
+    # 4. Personal-space final erasure: preview active_keys==1, erase shreds DEK, post-scan==0
+    personal_preview = await repo.preview_subject_erasure(alice, "personal:alice", "alice")
+    assert personal_preview["items"] == 1
+    assert personal_preview["derived_observations"] == 0
+    assert personal_preview["sources"] == 1
+    assert personal_preview["profiles"] == 1
+    assert personal_preview["slots"] == 1
+    assert personal_preview["archive_blobs"] == 1
+    assert personal_preview["active_keys"] == 1
+
+    pre_personal_residue = await repo.verify_subject_erasure_residue(
+        alice, "personal:alice", "alice"
+    )
+    assert pre_personal_residue["items"] == 1
+    assert pre_personal_residue["archive_blobs"] == 1
+    assert pre_personal_residue["active_subject_keys"] == 1
+
+    personal_erased = await repo.cascade_erase_subject(alice, "personal:alice", "alice")
+    for key in (
+        "items",
+        "sources",
+        "profiles",
+        "provenance",
+        "revisions",
+        "slots",
+        "reviews",
+        "memory_links",
+        "entities",
+        "archive_blobs",
+    ):
+        assert personal_preview[key] == personal_erased[key], f"Mismatch on {key}"
+    assert personal_preview["active_keys"] == personal_erased["destroyed_keys"] == 1
+
+    post_personal_residue = await repo.verify_subject_erasure_residue(
+        alice, "personal:alice", "alice"
+    )
+    assert sum(post_personal_residue.values()) == 0, post_personal_residue
+    assert await repo.list_active_subject_key_ids(alice, "alice") == []
+    assert await repo.list_active_subject_key_ids(bob, "bob") == ["skey_m2_bob_v1_active"]
+
+    # 5. erasure_requests persistence, tenant & caller visibility isolation, & immutability
+    zero_scan = PostScanVerificationResult(
+        db_residue=post_personal_residue,
+        active_subject_keys_residue=0,
+        redis_cache_keys_residue=0,
+        s3_archive_objects_residue=0,
+        md_files_residue=0,
+        total_residue=0,
+        verified_zero=True,
+        scanned_at=t2,
+    )
+    rec_alice_team = ErasureRequestRecord(
+        id="erase_m2_001",
+        tenant_id=tenant,
+        space_id="team:m2_eng",
+        subject_id_hash=alice_hash,
+        requested_by="boss",
+        reason="team offboarding",
+        status=ErasureStatus.COMPLETED,
+        erased_counts=admin_erased,
+        post_scan=zero_scan,
+        destroyed_key_ids=[],
+        certificate={"request_id": "erase_m2_001", "subject_id_hash": alice_hash},
+        certificate_sha256="1" * 64,
+        signature_algorithm="hmac-sha256",
+        signing_key_id="erasure-hmac-v1",
+        signature="a" * 64,
+        created_at=t1,
+        completed_at=t1,
+    )
+    rec_alice_global = ErasureRequestRecord(
+        id="erase_m2_002",
+        tenant_id=tenant,
+        space_id="",
+        subject_id_hash=alice_hash,
+        requested_by="alice",
+        reason="gdpr rtbf",
+        status=ErasureStatus.COMPLETED,
+        erased_counts=personal_erased,
+        post_scan=zero_scan,
+        destroyed_key_ids=["skey_m2_alice_v2_active"],
+        certificate={"request_id": "erase_m2_002", "subject_id_hash": alice_hash},
+        certificate_sha256="2" * 64,
+        signature_algorithm="hmac-sha256",
+        signing_key_id="erasure-hmac-v1",
+        signature="b" * 64,
+        created_at=t2,
+        completed_at=t2,
+    )
+    rec_bob_team = ErasureRequestRecord(
+        id="erase_m2_003",
+        tenant_id=tenant,
+        space_id="team:m2_eng",
+        subject_id_hash=bob_hash,
+        requested_by="bob",
+        reason="bob self cleanup",
+        status=ErasureStatus.COMPLETED,
+        erased_counts={"items": 1},
+        post_scan=zero_scan,
+        destroyed_key_ids=["skey_m2_bob_v1_active"],
+        certificate={"request_id": "erase_m2_003", "subject_id_hash": bob_hash},
+        certificate_sha256="3" * 64,
+        signature_algorithm="hmac-sha256",
+        signing_key_id="erasure-hmac-v1",
+        signature="c" * 64,
+        created_at=t3,
+        completed_at=t3,
+    )
+
+    with pytest.raises(PermissionError):
+        await repo.save_erasure_request(other_tenant_admin, rec_alice_team)
+
+    saved_1 = await repo.save_erasure_request(admin, rec_alice_team)
+    assert saved_1.id == "erase_m2_001"
+    assert saved_1.subject_id_hash == alice_hash
+    assert saved_1.post_scan.verified_zero is True
+
+    with pytest.raises(ConflictError):
+        await repo.save_erasure_request(admin, rec_alice_team)
+
+    await repo.save_erasure_request(alice, rec_alice_global)
+    await repo.save_erasure_request(bob, rec_bob_team)
+
+    # get_erasure_request: cross-tenant, unrelated member, requester, subject_id_hash, admin
+    assert await repo.get_erasure_request(other_tenant_admin, "erase_m2_001") is None
+    assert await repo.get_erasure_request(owner_u, "erase_m2_001") is None
+    assert await repo.get_erasure_request(bob, "erase_m2_001") is None
+    assert await repo.get_erasure_request(bob, "erase_m2_002") is None
+    assert await repo.get_erasure_request(alice, "erase_m2_003") is None
+
+    # Alice sees BOTH her own request AND the admin-initiated request for her subject_id_hash
+    got_a1 = await repo.get_erasure_request(alice, "erase_m2_001")
+    assert got_a1 is not None and got_a1.id == "erase_m2_001"
+    got_a2 = await repo.get_erasure_request(alice, "erase_m2_002")
+    assert got_a2 is not None and got_a2.destroyed_key_ids == ["skey_m2_alice_v2_active"]
+    # Admin sees all 3; Bob sees his own
+    assert await repo.get_erasure_request(admin, "erase_m2_003") is not None
+    assert await repo.get_erasure_request(bob, "erase_m2_003") is not None
+
+    # list_erasure_requests: ordering (created_at DESC, id DESC), space_id filter, limit, isolation
+    assert [r.id for r in await repo.list_erasure_requests(admin)] == [
+        "erase_m2_003",
+        "erase_m2_002",
+        "erase_m2_001",
+    ]
+    assert [r.id for r in await repo.list_erasure_requests(admin, limit=2)] == [
+        "erase_m2_003",
+        "erase_m2_002",
+    ]
+    assert [r.id for r in await repo.list_erasure_requests(admin, space_id="team:m2_eng")] == [
+        "erase_m2_003",
+        "erase_m2_001",
+    ]
+    assert [r.id for r in await repo.list_erasure_requests(admin, space_id="")] == [
+        "erase_m2_002"
+    ]
+    assert [r.id for r in await repo.list_erasure_requests(alice)] == [
+        "erase_m2_002",
+        "erase_m2_001",
+    ]
+    assert [r.id for r in await repo.list_erasure_requests(bob)] == ["erase_m2_003"]
+    assert await repo.list_erasure_requests(owner_u) == []
+    assert await repo.list_erasure_requests(other_tenant_admin) == []
+
+    with pytest.raises(ValueError):
+        await repo.list_erasure_requests(admin, limit=0)
+    with pytest.raises(ValueError):
+        await repo.list_erasure_requests(admin, limit=True)
+
+    # Immutability: subsequent cascade_erase_subject MUST NOT delete erasure_requests audit rows!
+    await repo.cascade_erase_subject(alice, None, "alice")
+    await repo.cascade_erase_subject(bob, None, "bob")
+    assert [r.id for r in await repo.list_erasure_requests(admin)] == [
+        "erase_m2_003",
+        "erase_m2_002",
+        "erase_m2_001",
+    ]
+
+
 async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_bitemporal_and_hybrid_search(repo, dim)
     await assert_zero_acl_and_cross_tenant_leakage(repo, dim)
@@ -5869,3 +6566,4 @@ async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_dream_consolidation_and_erasure_contract(repo, dim)
     await assert_reflect_provenance_acl_and_erasure_contract(repo, dim)
     await assert_v10_subject_keys_and_cold_archive_contract(repo, dim)
+    await assert_v10_m2_erasure_preview_verify_and_audit_contract(repo, dim)

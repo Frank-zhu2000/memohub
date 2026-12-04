@@ -27,6 +27,8 @@ from memohub.models import (
     AclPermission,
     ColdArchiveBlob,
     EntityRecord,
+    ErasureRequestRecord,
+    ErasureStatus,
     ExtractStatus,
     FactType,
     LinkType,
@@ -37,6 +39,7 @@ from memohub.models import (
     MemorySlot,
     MemorySource,
     MemoryStatus,
+    PostScanVerificationResult,
     RecallFilters,
     RequestContext,
     ReviewItem,
@@ -822,6 +825,38 @@ def _row_to_cold_archive_blob(row: dict[str, Any]) -> ColdArchiveBlob:
     )
 
 
+def _row_to_erasure_request(row: dict[str, Any]) -> ErasureRequestRecord:
+    erased_counts_raw = _parse_json(row["erased_counts_json"], {})
+    post_scan_raw = _parse_json(row["post_scan_json"], {})
+    destroyed_raw = _parse_json(row["destroyed_key_ids_json"], [])
+    cert_raw = _parse_json(row["certificate_json"], {})
+    return ErasureRequestRecord(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        space_id=row["space_id"] or "",
+        subject_id_hash=row["subject_id_hash"],
+        requested_by=row["requested_by"],
+        reason=row["reason"] or "",
+        status=ErasureStatus(row["status"]),
+        erased_counts=(
+            {str(k): int(v) for k, v in erased_counts_raw.items()}
+            if isinstance(erased_counts_raw, dict)
+            else {}
+        ),
+        post_scan=PostScanVerificationResult.model_validate(post_scan_raw),
+        destroyed_key_ids=(
+            [str(k) for k in destroyed_raw] if isinstance(destroyed_raw, list) else []
+        ),
+        certificate=dict(cert_raw) if isinstance(cert_raw, dict) else {},
+        certificate_sha256=row["certificate_sha256"],
+        signature_algorithm=row["signature_algorithm"],
+        signing_key_id=row["signing_key_id"],
+        signature=row["signature"],
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
+        completed_at=_parse_dt(row["completed_at"]) or utc_now(),
+    )
+
+
 class PostgresRepository(StorageRepository):
     """Single-stack PostgreSQL repository enforcing tenant RLS & 4-tier memory ACL."""
 
@@ -839,6 +874,7 @@ class PostgresRepository(StorageRepository):
         "memory_links",
         "subject_keys",
         "cold_archive_blobs",
+        "erasure_requests",
     )
 
     def __init__(
@@ -2041,6 +2077,139 @@ class PostgresRepository(StorageRepository):
             rows = await cur.fetchall()
             return await self._hydrate_items(cur, ctx.tenant_id, rows)
 
+    async def _collect_subject_erasure_memory_ids(
+        self,
+        cur: Any,
+        tenant_id: str,
+        space_id: str | None,
+        subject_id: str,
+        *,
+        exclude_personal: bool,
+    ) -> tuple[list[str], set[str]]:
+        """Collect owned subject memories + transitive derived L2_observation closure."""
+        items_filter = build_erase_space_filter(
+            "memory_items", space_id, exclude_personal=exclude_personal, pg=True
+        )
+        subject_params: list[Any] = (
+            [tenant_id, subject_id, space_id] if space_id is not None else [tenant_id, subject_id]
+        )
+        await cur.execute(
+            f"""
+            SELECT memory_items.id
+            FROM memory_items
+            WHERE memory_items.tenant_id = %s
+              AND memory_items.user_id = %s{items_filter}
+            """,
+            subject_params,
+        )
+        erased_memory_ids: list[str] = [str(r["id"]) for r in await cur.fetchall()]
+        own_memory_set: set[str] = set(erased_memory_ids)
+        seen_erased: set[str] = set(erased_memory_ids)
+        derived_filter = build_erase_space_filter(
+            "m", space_id, exclude_personal=exclude_personal, pg=True
+        )
+        source_erasure_filter = build_erase_space_filter(
+            "s", space_id, exclude_personal=exclude_personal, pg=True
+        )
+
+        # Seed derived L2_observation rows citing any erased subject memory_sources
+        # (handles dedup-merged shared sources and cases where own_mem_rows is empty).
+        source_derived_params: list[Any] = [tenant_id]
+        if space_id is not None:
+            source_derived_params.append(space_id)
+        source_derived_params.append(subject_id)
+        if space_id is not None:
+            source_derived_params.append(space_id)
+        source_derived_params.append(subject_id)
+        await cur.execute(
+            f"""
+            SELECT m.id
+            FROM memory_items m
+            WHERE m.tenant_id = %s
+              AND m.layer = 'L2_observation'{derived_filter}
+              AND (
+                  EXISTS (
+                      SELECT 1
+                      FROM memory_provenance p
+                      JOIN memory_sources s
+                        ON s.tenant_id = p.tenant_id AND s.id = p.source_id
+                      WHERE p.tenant_id = m.tenant_id
+                        AND p.memory_id = m.id
+                        AND s.subject_id = %s{source_erasure_filter}
+                  )
+                  OR (
+                      jsonb_typeof(m.attrs_json -> 'derived_from_subjects') = 'array'
+                      AND EXISTS (
+                          SELECT 1 FROM jsonb_array_elements_text(
+                              CASE
+                                  WHEN jsonb_typeof(
+                                      m.attrs_json -> 'derived_from_subjects'
+                                  ) = 'array'
+                                  THEN m.attrs_json -> 'derived_from_subjects'
+                                  ELSE '[]'::jsonb
+                              END
+                          ) AS je(val)
+                          WHERE je.val = %s
+                      )
+                  )
+              )
+            """,
+            source_derived_params,
+        )
+        for drow in await cur.fetchall():
+            did = str(drow["id"])
+            if did not in seen_erased:
+                seen_erased.add(did)
+                erased_memory_ids.append(did)
+
+        frontier = list(erased_memory_ids)
+        while frontier:
+            derived_params: list[Any] = [tenant_id]
+            if space_id is not None:
+                derived_params.append(space_id)
+            derived_params.extend([list(frontier), list(frontier)])
+            await cur.execute(
+                f"""
+                SELECT m.id
+                FROM memory_items m
+                WHERE m.tenant_id = %s
+                  AND m.layer = 'L2_observation'{derived_filter}
+                  AND (
+                      EXISTS (
+                          SELECT 1 FROM memory_provenance p
+                          WHERE p.tenant_id = m.tenant_id
+                            AND p.memory_id = m.id
+                            AND p.parent_memory_id = ANY(%s)
+                      )
+                      OR (
+                          jsonb_typeof(m.attrs_json -> 'parent_memory_ids') = 'array'
+                          AND EXISTS (
+                              SELECT 1 FROM jsonb_array_elements_text(
+                                  CASE
+                                      WHEN jsonb_typeof(
+                                          m.attrs_json -> 'parent_memory_ids'
+                                      ) = 'array'
+                                      THEN m.attrs_json -> 'parent_memory_ids'
+                                      ELSE '[]'::jsonb
+                                  END
+                              ) AS je(val)
+                              WHERE je.val = ANY(%s)
+                          )
+                      )
+                  )
+                """,
+                derived_params,
+            )
+            next_frontier: list[str] = []
+            for drow in await cur.fetchall():
+                did = str(drow["id"])
+                if did not in seen_erased:
+                    seen_erased.add(did)
+                    erased_memory_ids.append(did)
+                    next_frontier.append(did)
+            frontier = next_frontier
+        return erased_memory_ids, own_memory_set
+
     async def cascade_erase_subject(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
@@ -2093,120 +2262,13 @@ class PostgresRepository(StorageRepository):
                 [ctx.tenant_id, space_id] if space_id is not None else [ctx.tenant_id]
             )
 
-            await cur.execute(
-                f"""
-                SELECT memory_items.id
-                FROM memory_items
-                WHERE memory_items.tenant_id = %s
-                  AND memory_items.user_id = %s{items_filter}
-                """,
-                subject_params,
+            erased_memory_ids, _ = await self._collect_subject_erasure_memory_ids(
+                cur,
+                ctx.tenant_id,
+                space_id,
+                subject_id,
+                exclude_personal=exclude_personal,
             )
-            erased_memory_ids: list[str] = [str(r["id"]) for r in await cur.fetchall()]
-            seen_erased: set[str] = set(erased_memory_ids)
-            derived_filter = build_erase_space_filter(
-                "m", space_id, exclude_personal=exclude_personal, pg=True
-            )
-            source_erasure_filter = build_erase_space_filter(
-                "s", space_id, exclude_personal=exclude_personal, pg=True
-            )
-
-            # Seed derived L2_observation rows citing any erased subject memory_sources
-            # (handles dedup-merged shared sources and cases where own_mem_rows is empty).
-            source_derived_params: list[Any] = [ctx.tenant_id]
-            if space_id is not None:
-                source_derived_params.append(space_id)
-            source_derived_params.append(subject_id)
-            if space_id is not None:
-                source_derived_params.append(space_id)
-            source_derived_params.append(subject_id)
-            await cur.execute(
-                f"""
-                SELECT m.id
-                FROM memory_items m
-                WHERE m.tenant_id = %s
-                  AND m.layer = 'L2_observation'{derived_filter}
-                  AND (
-                      EXISTS (
-                          SELECT 1
-                          FROM memory_provenance p
-                          JOIN memory_sources s
-                            ON s.tenant_id = p.tenant_id AND s.id = p.source_id
-                          WHERE p.tenant_id = m.tenant_id
-                            AND p.memory_id = m.id
-                            AND s.subject_id = %s{source_erasure_filter}
-                      )
-                      OR (
-                          jsonb_typeof(m.attrs_json -> 'derived_from_subjects') = 'array'
-                          AND EXISTS (
-                              SELECT 1 FROM jsonb_array_elements_text(
-                                  CASE
-                                      WHEN jsonb_typeof(
-                                          m.attrs_json -> 'derived_from_subjects'
-                                      ) = 'array'
-                                      THEN m.attrs_json -> 'derived_from_subjects'
-                                      ELSE '[]'::jsonb
-                                  END
-                              ) AS je(val)
-                              WHERE je.val = %s
-                          )
-                      )
-                  )
-                """,
-                source_derived_params,
-            )
-            for drow in await cur.fetchall():
-                did = str(drow["id"])
-                if did not in seen_erased:
-                    seen_erased.add(did)
-                    erased_memory_ids.append(did)
-
-            frontier = list(erased_memory_ids)
-            while frontier:
-                derived_params: list[Any] = [ctx.tenant_id]
-                if space_id is not None:
-                    derived_params.append(space_id)
-                derived_params.extend([list(frontier), list(frontier)])
-                await cur.execute(
-                    f"""
-                    SELECT m.id
-                    FROM memory_items m
-                    WHERE m.tenant_id = %s
-                      AND m.layer = 'L2_observation'{derived_filter}
-                      AND (
-                          EXISTS (
-                              SELECT 1 FROM memory_provenance p
-                              WHERE p.tenant_id = m.tenant_id
-                                AND p.memory_id = m.id
-                                AND p.parent_memory_id = ANY(%s)
-                          )
-                          OR (
-                              jsonb_typeof(m.attrs_json -> 'parent_memory_ids') = 'array'
-                              AND EXISTS (
-                                  SELECT 1 FROM jsonb_array_elements_text(
-                                      CASE
-                                          WHEN jsonb_typeof(
-                                              m.attrs_json -> 'parent_memory_ids'
-                                          ) = 'array'
-                                          THEN m.attrs_json -> 'parent_memory_ids'
-                                          ELSE '[]'::jsonb
-                                      END
-                                  ) AS je(val)
-                                  WHERE je.val = ANY(%s)
-                              )
-                          )
-                      )
-                    """,
-                    derived_params,
-                )
-                next_frontier: list[str] = []
-                for drow in await cur.fetchall():
-                    did = str(drow["id"])
-                    if did not in seen_erased:
-                        seen_erased.add(did)
-                        erased_memory_ids.append(did)
-                        next_frontier.append(did)
-                frontier = next_frontier
 
             await cur.execute(
                 f"""
@@ -5541,3 +5603,482 @@ class PostgresRepository(StorageRepository):
             )
             rows = await cur.fetchall()
             return [_row_to_cold_archive_blob(r) for r in rows]
+
+    async def _scan_subject_erasure_counts(
+        self,
+        cur: Any,
+        ctx: RequestContext,
+        space_id: str | None,
+        subject_id: str,
+        *,
+        include_orphans: bool,
+    ) -> dict[str, int]:
+        space_row: dict[str, Any] | None = None
+        if space_id is not None:
+            await cur.execute(
+                "SELECT kind, owner_id FROM spaces "
+                "WHERE tenant_id = %s AND id = %s LIMIT 1",
+                (ctx.tenant_id, space_id),
+            )
+            space_row = await cur.fetchone()
+        if not eval_subject_erase_access(ctx, space_id, subject_id, space_row):
+            raise PermissionError(
+                "Only the subject owner or an authorized tenant admin "
+                "may inspect subject erasure scope"
+            )
+        exclude_personal = space_id is None and ctx.user_id != subject_id
+        items_filter = build_erase_space_filter(
+            "memory_items", space_id, exclude_personal=exclude_personal, pg=True
+        )
+        sources_filter = build_erase_space_filter(
+            "memory_sources", space_id, exclude_personal=exclude_personal, pg=True
+        )
+        profiles_filter = build_erase_space_filter(
+            "user_profiles", space_id, exclude_personal=exclude_personal, pg=True
+        )
+        slots_filter = build_erase_space_filter(
+            "memory_slots", space_id, exclude_personal=exclude_personal, pg=True
+        )
+        reviews_filter = build_erase_space_filter(
+            "review_queue", space_id, exclude_personal=exclude_personal, pg=True
+        )
+        links_filter = build_erase_space_filter(
+            "memory_links", space_id, exclude_personal=exclude_personal, pg=True
+        )
+        entities_filter = build_erase_space_filter(
+            "entities", space_id, exclude_personal=exclude_personal, pg=True
+        )
+        blobs_filter = build_erase_space_filter(
+            "cold_archive_blobs", space_id, exclude_personal=exclude_personal, pg=True
+        )
+        subject_params: list[Any] = (
+            [ctx.tenant_id, subject_id, space_id]
+            if space_id is not None
+            else [ctx.tenant_id, subject_id]
+        )
+        scoped_prefix_params: list[Any] = (
+            [ctx.tenant_id, space_id] if space_id is not None else [ctx.tenant_id]
+        )
+
+        erased_memory_ids, own_memory_set = await self._collect_subject_erasure_memory_ids(
+            cur,
+            ctx.tenant_id,
+            space_id,
+            subject_id,
+            exclude_personal=exclude_personal,
+        )
+        items_count = len(erased_memory_ids)
+        derived_obs_count = len(erased_memory_ids) - len(own_memory_set)
+
+        prov_orphan = (
+            """
+            OR NOT EXISTS (
+                SELECT 1 FROM memory_items mi
+                WHERE mi.tenant_id = memory_provenance.tenant_id
+                  AND mi.id = memory_provenance.memory_id
+            )
+            OR (
+                memory_provenance.parent_memory_id IS NOT NULL
+                AND memory_provenance.parent_memory_id != ''
+                AND NOT EXISTS (
+                    SELECT 1 FROM memory_items pm
+                    WHERE pm.tenant_id = memory_provenance.tenant_id
+                      AND pm.id = memory_provenance.parent_memory_id
+                )
+            )
+            """
+            if include_orphans
+            else ""
+        )
+        await cur.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM memory_provenance
+            WHERE tenant_id = %s
+              AND (
+                  memory_id = ANY(%s)
+                  OR parent_memory_id = ANY(%s)
+                  OR memory_id IN (
+                      SELECT id FROM memory_items
+                      WHERE tenant_id = %s AND user_id = %s{items_filter}
+                  )
+                  OR source_id IN (
+                      SELECT id FROM memory_sources
+                      WHERE tenant_id = %s AND subject_id = %s{sources_filter}
+                  ){prov_orphan}
+              )
+            """,
+            [
+                ctx.tenant_id,
+                erased_memory_ids,
+                erased_memory_ids,
+                *subject_params,
+                *subject_params,
+            ],
+        )
+        prov_row = await cur.fetchone()
+        prov_count = int(prov_row["cnt"]) if prov_row is not None else 0
+
+        rev_orphan = (
+            """
+            OR (
+                NOT EXISTS (
+                    SELECT 1 FROM memory_items mi
+                    WHERE mi.tenant_id = memory_revisions.tenant_id
+                      AND mi.id = memory_revisions.memory_id
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM memory_slots ms
+                    WHERE ms.tenant_id = memory_revisions.tenant_id
+                      AND ms.id = memory_revisions.memory_id
+                )
+            )
+            """
+            if include_orphans
+            else ""
+        )
+        await cur.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM memory_revisions
+            WHERE tenant_id = %s
+              AND (
+                  memory_id = ANY(%s)
+                  OR memory_id IN (
+                      SELECT id FROM memory_items
+                      WHERE tenant_id = %s AND user_id = %s{items_filter}
+                  )
+                  OR memory_id IN (
+                      SELECT id FROM memory_slots
+                      WHERE tenant_id = %s AND subject_id = %s{slots_filter}
+                  ){rev_orphan}
+              )
+            """,
+            [ctx.tenant_id, erased_memory_ids, *subject_params, *subject_params],
+        )
+        rev_row = await cur.fetchone()
+        rev_count = int(rev_row["cnt"]) if rev_row is not None else 0
+
+        link_orphan = (
+            """
+            OR NOT EXISTS (
+                SELECT 1 FROM memory_items mi
+                WHERE mi.tenant_id = memory_links.tenant_id
+                  AND mi.id = memory_links.from_memory_id
+            )
+            OR NOT EXISTS (
+                SELECT 1 FROM memory_items mi
+                WHERE mi.tenant_id = memory_links.tenant_id
+                  AND mi.id = memory_links.to_memory_id
+            )
+            OR (
+                memory_links.entity_id != ''
+                AND NOT EXISTS (
+                    SELECT 1 FROM entities e
+                    WHERE e.tenant_id = memory_links.tenant_id
+                      AND e.id = memory_links.entity_id
+                )
+            )
+            """
+            if include_orphans
+            else ""
+        )
+        await cur.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM memory_links
+            WHERE tenant_id = %s{links_filter}
+              AND (
+                  from_memory_id = ANY(%s)
+                  OR to_memory_id = ANY(%s)
+                  OR from_memory_id IN (
+                      SELECT id FROM memory_items
+                      WHERE tenant_id = %s AND user_id = %s{items_filter}
+                  )
+                  OR to_memory_id IN (
+                      SELECT id FROM memory_items
+                      WHERE tenant_id = %s AND user_id = %s{items_filter}
+                  )
+                  OR entity_id IN (
+                      SELECT id FROM entities
+                      WHERE tenant_id = %s AND visibility = 'private'
+                        AND user_id = %s{entities_filter}
+                  ){link_orphan}
+              )
+            """,
+            [
+                *scoped_prefix_params,
+                erased_memory_ids,
+                erased_memory_ids,
+                *subject_params,
+                *subject_params,
+                *subject_params,
+            ],
+        )
+        links_row = await cur.fetchone()
+        links_count = int(links_row["cnt"]) if links_row is not None else 0
+
+        attrs_ref_sql = _pg_attrs_has_entity_id_sql("m", "= entities.id")
+        await cur.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM entities
+            WHERE tenant_id = %s{entities_filter}
+              AND (
+                  (visibility = 'private' AND user_id = %s)
+                  OR (
+                      user_id = %s
+                      AND NOT EXISTS (
+                          SELECT 1 FROM memory_links l
+                          WHERE l.tenant_id = entities.tenant_id
+                            AND l.space_id = entities.space_id
+                            AND l.entity_id = entities.id
+                            AND NOT (
+                                l.from_memory_id = ANY(%s)
+                                OR l.to_memory_id = ANY(%s)
+                            )
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM memory_items m
+                          WHERE m.tenant_id = entities.tenant_id
+                            AND m.space_id = entities.space_id
+                            AND NOT (m.id = ANY(%s))
+                            AND {attrs_ref_sql}
+                      )
+                  )
+              )
+            """,
+            [
+                *scoped_prefix_params,
+                subject_id,
+                subject_id,
+                erased_memory_ids,
+                erased_memory_ids,
+                erased_memory_ids,
+            ],
+        )
+        entities_row = await cur.fetchone()
+        entities_count = int(entities_row["cnt"]) if entities_row is not None else 0
+
+        await cur.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM cold_archive_blobs
+            WHERE tenant_id = %s AND subject_id = %s{blobs_filter}
+            """,
+            subject_params,
+        )
+        blobs_row = await cur.fetchone()
+        archive_blobs_count = int(blobs_row["cnt"]) if blobs_row is not None else 0
+
+        await cur.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM memory_sources
+            WHERE tenant_id = %s AND subject_id = %s{sources_filter}
+            """,
+            subject_params,
+        )
+        sources_row = await cur.fetchone()
+        sources_count = int(sources_row["cnt"]) if sources_row is not None else 0
+
+        await cur.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM user_profiles
+            WHERE tenant_id = %s AND subject_id = %s{profiles_filter}
+            """,
+            subject_params,
+        )
+        profiles_row = await cur.fetchone()
+        profiles_count = int(profiles_row["cnt"]) if profiles_row is not None else 0
+
+        await cur.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM memory_slots
+            WHERE tenant_id = %s AND subject_id = %s{slots_filter}
+            """,
+            subject_params,
+        )
+        slots_row = await cur.fetchone()
+        slots_count = int(slots_row["cnt"]) if slots_row is not None else 0
+
+        await cur.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM review_queue
+            WHERE tenant_id = %s AND subject_id = %s{reviews_filter}
+            """,
+            subject_params,
+        )
+        reviews_row = await cur.fetchone()
+        reviews_count = int(reviews_row["cnt"]) if reviews_row is not None else 0
+
+        await cur.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM cold_archive_blobs
+            WHERE tenant_id = %s AND subject_id = %s
+            """,
+            (ctx.tenant_id, subject_id),
+        )
+        total_blobs_row = await cur.fetchone()
+        total_subject_blobs = int(total_blobs_row["cnt"]) if total_blobs_row is not None else 0
+        out_of_scope_blobs = max(0, total_subject_blobs - archive_blobs_count)
+        active_keys_count = 0
+        if out_of_scope_blobs == 0:
+            subject_hash = compute_subject_key_hash(ctx.tenant_id, subject_id)
+            await cur.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM subject_keys
+                WHERE tenant_id = %s AND subject_id_hash = %s
+                  AND (status = 'active' OR wrapped_dek != '' OR dek_nonce != '')
+                """,
+                (ctx.tenant_id, subject_hash),
+            )
+            keys_row = await cur.fetchone()
+            active_keys_count = int(keys_row["cnt"]) if keys_row is not None else 0
+
+        counts: dict[str, int] = {
+            "items": items_count,
+            "derived_observations": derived_obs_count,
+            "sources": sources_count,
+            "profiles": profiles_count,
+            "provenance": prov_count,
+            "revisions": rev_count,
+            "slots": slots_count,
+            "reviews": reviews_count,
+            "memory_links": links_count,
+            "entities": entities_count,
+            "archive_blobs": archive_blobs_count,
+        }
+        if include_orphans:
+            counts["active_subject_keys"] = active_keys_count
+            counts["memory_vec"] = 0
+            counts["memory_fts"] = 0
+        else:
+            counts["active_keys"] = active_keys_count
+        return counts
+
+    async def preview_subject_erasure(
+        self, ctx: RequestContext, space_id: str | None, subject_id: str
+    ) -> dict[str, int]:
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            return await self._scan_subject_erasure_counts(
+                cur, ctx, space_id, subject_id, include_orphans=False
+            )
+
+    async def verify_subject_erasure_residue(
+        self, ctx: RequestContext, space_id: str | None, subject_id: str
+    ) -> dict[str, int]:
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            return await self._scan_subject_erasure_counts(
+                cur, ctx, space_id, subject_id, include_orphans=True
+            )
+
+    async def list_active_subject_key_ids(
+        self, ctx: RequestContext, subject_id: str
+    ) -> list[str]:
+        subject_hash = compute_subject_key_hash(ctx.tenant_id, subject_id)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                """
+                SELECT id FROM subject_keys
+                WHERE tenant_id = %s AND subject_id_hash = %s AND status = 'active'
+                ORDER BY key_version ASC, created_at ASC, id ASC
+                """,
+                (ctx.tenant_id, subject_hash),
+            )
+            rows = await cur.fetchall()
+            return [str(r["id"]) for r in rows]
+
+    async def save_erasure_request(
+        self, ctx: RequestContext, record: ErasureRequestRecord
+    ) -> ErasureRequestRecord:
+        if record.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant erasure request write denied")
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            try:
+                await cur.execute(
+                    """
+                    INSERT INTO erasure_requests (
+                        id, tenant_id, space_id, subject_id_hash, requested_by, reason,
+                        status, erased_counts_json, post_scan_json, destroyed_key_ids_json,
+                        certificate_json, certificate_sha256, signature_algorithm,
+                        signing_key_id, signature, created_at, completed_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    )
+                    RETURNING *
+                    """,
+                    (
+                        record.id,
+                        ctx.tenant_id,
+                        record.space_id,
+                        record.subject_id_hash,
+                        record.requested_by,
+                        record.reason,
+                        record.status.value,
+                        Jsonb(record.erased_counts),
+                        Jsonb(record.post_scan.model_dump(mode="json")),
+                        Jsonb(record.destroyed_key_ids),
+                        Jsonb(record.certificate),
+                        record.certificate_sha256,
+                        record.signature_algorithm,
+                        record.signing_key_id,
+                        record.signature,
+                        _ensure_utc(record.created_at),
+                        _ensure_utc(record.completed_at),
+                    ),
+                )
+            except psycopg.errors.InsufficientPrivilege as exc:
+                raise PermissionError("Cross-tenant erasure request write denied") from exc
+            except psycopg.errors.UniqueViolation as exc:
+                raise ConflictError(f"Erasure request {record.id!r} already exists") from exc
+            stored = await cur.fetchone()
+            assert stored is not None
+            return _row_to_erasure_request(stored)
+
+    async def get_erasure_request(
+        self, ctx: RequestContext, request_id: str
+    ) -> ErasureRequestRecord | None:
+        is_admin = 1 if "admin" in ctx.roles else 0
+        caller_hash = compute_subject_key_hash(ctx.tenant_id, ctx.user_id)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                """
+                SELECT * FROM erasure_requests
+                WHERE tenant_id = %s
+                  AND id = %s
+                  AND (%s = 1 OR requested_by = %s OR subject_id_hash = %s)
+                LIMIT 1
+                """,
+                (ctx.tenant_id, request_id, is_admin, ctx.user_id, caller_hash),
+            )
+            row = await cur.fetchone()
+            return _row_to_erasure_request(row) if row is not None else None
+
+    async def list_erasure_requests(
+        self,
+        ctx: RequestContext,
+        *,
+        space_id: str | None = None,
+        limit: int = 50,
+    ) -> list[ErasureRequestRecord]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit!r}")
+        is_admin = 1 if "admin" in ctx.roles else 0
+        caller_hash = compute_subject_key_hash(ctx.tenant_id, ctx.user_id)
+        clauses = [
+            "tenant_id = %s",
+            "(%s = 1 OR requested_by = %s OR subject_id_hash = %s)",
+        ]
+        params: list[Any] = [ctx.tenant_id, is_admin, ctx.user_id, caller_hash]
+        if space_id is not None:
+            clauses.append("space_id = %s")
+            params.append(space_id)
+        params.append(limit)
+        where_sql = " AND ".join(clauses)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT * FROM erasure_requests
+                WHERE {where_sql}
+                ORDER BY created_at DESC, id DESC
+                LIMIT %s
+                """,
+                params,
+            )
+            rows = await cur.fetchall()
+            return [_row_to_erasure_request(r) for r in rows]

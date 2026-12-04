@@ -23,6 +23,8 @@ from memohub.models import (
     AclPermission,
     ColdArchiveBlob,
     EntityRecord,
+    ErasureRequestRecord,
+    ErasureStatus,
     ExtractStatus,
     FactType,
     LinkType,
@@ -33,6 +35,7 @@ from memohub.models import (
     MemorySlot,
     MemorySource,
     MemoryStatus,
+    PostScanVerificationResult,
     RecallFilters,
     RequestContext,
     ReviewItem,
@@ -764,6 +767,40 @@ def _row_to_cold_archive_blob(row: sqlite3.Row) -> ColdArchiveBlob:
     )
 
 
+def _row_to_erasure_request(row: sqlite3.Row) -> ErasureRequestRecord:
+    erased_counts_raw = json.loads(row["erased_counts_json"]) if row["erased_counts_json"] else {}
+    post_scan_raw = json.loads(row["post_scan_json"]) if row["post_scan_json"] else {}
+    destroyed_raw = (
+        json.loads(row["destroyed_key_ids_json"]) if row["destroyed_key_ids_json"] else []
+    )
+    cert_raw = json.loads(row["certificate_json"]) if row["certificate_json"] else {}
+    return ErasureRequestRecord(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        space_id=row["space_id"] or "",
+        subject_id_hash=row["subject_id_hash"],
+        requested_by=row["requested_by"],
+        reason=row["reason"] or "",
+        status=ErasureStatus(row["status"]),
+        erased_counts=(
+            {str(k): int(v) for k, v in erased_counts_raw.items()}
+            if isinstance(erased_counts_raw, dict)
+            else {}
+        ),
+        post_scan=PostScanVerificationResult.model_validate(post_scan_raw),
+        destroyed_key_ids=(
+            [str(k) for k in destroyed_raw] if isinstance(destroyed_raw, list) else []
+        ),
+        certificate=dict(cert_raw) if isinstance(cert_raw, dict) else {},
+        certificate_sha256=row["certificate_sha256"],
+        signature_algorithm=row["signature_algorithm"],
+        signing_key_id=row["signing_key_id"],
+        signature=row["signature"],
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
+        completed_at=_parse_dt(row["completed_at"]) or utc_now(),
+    )
+
+
 class SqliteRepository(StorageRepository):
     """Persistent WAL SQLite + sqlite-vec + jieba FTS5 repository for Personal mode."""
 
@@ -812,6 +849,18 @@ class SqliteRepository(StorageRepository):
         conn = self._require_conn()
         with self._thread_lock:
             yield conn
+
+    @contextmanager
+    def _read_tx(self) -> Iterator[sqlite3.Connection]:
+        """Fresh read-only snapshot transaction that always rolls back on exit."""
+        conn = self._require_conn()
+        with self._thread_lock:
+            conn.execute("BEGIN DEFERRED")
+            try:
+                yield conn
+            finally:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
 
     def _assert_embedding_dim(self, vec: list[float]) -> None:
         if len(vec) != self.embedding_dim:
@@ -1944,6 +1993,124 @@ class SqliteRepository(StorageRepository):
             ).fetchall()
             return self._hydrate_items(conn, ctx.tenant_id, rows)
 
+    def _collect_subject_erasure_memory_ids(
+        self,
+        conn: sqlite3.Connection,
+        tenant_id: str,
+        space_id: str | None,
+        subject_id: str,
+        *,
+        exclude_personal: bool,
+    ) -> tuple[list[str], set[str]]:
+        """Collect owned subject memories + transitive derived L2_observation closure."""
+        items_filter = build_erase_space_filter(
+            "memory_items", space_id, exclude_personal=exclude_personal, pg=False
+        )
+        subject_params: list[Any] = (
+            [tenant_id, subject_id, space_id] if space_id is not None else [tenant_id, subject_id]
+        )
+        space_scope_params: list[Any] = (
+            [tenant_id, space_id] if space_id is not None else [tenant_id]
+        )
+        own_mem_rows = conn.execute(
+            f"""
+            SELECT id FROM memory_items
+            WHERE tenant_id = ? AND user_id = ?{items_filter}
+            """,
+            subject_params,
+        ).fetchall()
+        erased_memory_ids: list[str] = [str(r["id"]) for r in own_mem_rows]
+        own_memory_set: set[str] = set(erased_memory_ids)
+        erased_memory_set: set[str] = set(erased_memory_ids)
+
+        # GDPR closure: wipe derived L2_observation rows referencing any erased subject
+        # source or erased memory via provenance/attrs_json (even when own_mem_rows empty).
+        derived_space_filter = build_erase_space_filter(
+            "m", space_id, exclude_personal=exclude_personal, pg=False
+        )
+        source_erasure_filter = build_erase_space_filter(
+            "s", space_id, exclude_personal=exclude_personal, pg=False
+        )
+        source_derived_rows = conn.execute(
+            f"""
+            SELECT m.id
+            FROM memory_items m
+            WHERE m.tenant_id = ?
+              AND m.layer = 'L2_observation'{derived_space_filter}
+              AND (
+                  EXISTS (
+                      SELECT 1
+                      FROM memory_provenance p
+                      JOIN memory_sources s
+                        ON s.tenant_id = p.tenant_id AND s.id = p.source_id
+                      WHERE p.tenant_id = m.tenant_id
+                        AND p.memory_id = m.id
+                        AND s.subject_id = ?{source_erasure_filter}
+                  )
+                  OR (
+                      json_valid(m.attrs_json)
+                      AND json_type(m.attrs_json, '$.derived_from_subjects') = 'array'
+                      AND EXISTS (
+                          SELECT 1
+                          FROM json_each(m.attrs_json, '$.derived_from_subjects') je
+                          WHERE je.value = ?
+                      )
+                  )
+              )
+            """,
+            [
+                *space_scope_params,
+                subject_id,
+                *([space_id] if space_id is not None else []),
+                subject_id,
+            ],
+        ).fetchall()
+        for dr in source_derived_rows:
+            did = str(dr["id"])
+            if did not in erased_memory_set:
+                erased_memory_set.add(did)
+                erased_memory_ids.append(did)
+
+        if erased_memory_ids:
+            frontier = list(erased_memory_ids)
+            while frontier:
+                ph = ",".join("?" for _ in frontier)
+                derived_rows = conn.execute(
+                    f"""
+                    SELECT m.id
+                    FROM memory_items m
+                    WHERE m.tenant_id = ?
+                      AND m.layer = 'L2_observation'{derived_space_filter}
+                      AND (
+                          EXISTS (
+                              SELECT 1 FROM memory_provenance p
+                              WHERE p.tenant_id = m.tenant_id
+                                AND p.memory_id = m.id
+                                AND p.parent_memory_id IN ({ph})
+                          )
+                          OR (
+                              json_valid(m.attrs_json)
+                              AND json_type(m.attrs_json, '$.parent_memory_ids') = 'array'
+                              AND EXISTS (
+                                  SELECT 1
+                                  FROM json_each(m.attrs_json, '$.parent_memory_ids') je
+                                  WHERE je.value IN ({ph})
+                              )
+                          )
+                      )
+                    """,
+                    [*space_scope_params, *frontier, *frontier],
+                ).fetchall()
+                next_frontier: list[str] = []
+                for dr in derived_rows:
+                    did = str(dr["id"])
+                    if did not in erased_memory_set:
+                        erased_memory_set.add(did)
+                        erased_memory_ids.append(did)
+                        next_frontier.append(did)
+                frontier = next_frontier
+        return erased_memory_ids, own_memory_set
+
     async def cascade_erase_subject(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
@@ -1970,9 +2137,6 @@ class SqliteRepository(StorageRepository):
                         "may erase subject data"
                     )
                 exclude_personal = space_id is None and ctx.user_id != subject_id
-                items_filter = build_erase_space_filter(
-                    "memory_items", space_id, exclude_personal=exclude_personal, pg=False
-                )
                 sources_filter = build_erase_space_filter(
                     "memory_sources", space_id, exclude_personal=exclude_personal, pg=False
                 )
@@ -1998,102 +2162,13 @@ class SqliteRepository(StorageRepository):
                     [ctx.tenant_id, space_id] if space_id is not None else [ctx.tenant_id]
                 )
 
-                own_mem_rows = conn.execute(
-                    f"""
-                    SELECT id FROM memory_items
-                    WHERE tenant_id = ? AND user_id = ?{items_filter}
-                    """,
-                    subject_params,
-                ).fetchall()
-                erased_memory_ids: list[str] = [str(r["id"]) for r in own_mem_rows]
-                erased_memory_set: set[str] = set(erased_memory_ids)
-
-                # GDPR closure: wipe derived L2_observation rows referencing any erased subject
-                # source or erased memory via provenance/attrs_json (even when own_mem_rows empty).
-                derived_space_filter = build_erase_space_filter(
-                    "m", space_id, exclude_personal=exclude_personal, pg=False
+                erased_memory_ids, _ = self._collect_subject_erasure_memory_ids(
+                    conn,
+                    ctx.tenant_id,
+                    space_id,
+                    subject_id,
+                    exclude_personal=exclude_personal,
                 )
-                source_erasure_filter = build_erase_space_filter(
-                    "s", space_id, exclude_personal=exclude_personal, pg=False
-                )
-                source_derived_rows = conn.execute(
-                    f"""
-                    SELECT m.id
-                    FROM memory_items m
-                    WHERE m.tenant_id = ?
-                      AND m.layer = 'L2_observation'{derived_space_filter}
-                      AND (
-                          EXISTS (
-                              SELECT 1
-                              FROM memory_provenance p
-                              JOIN memory_sources s
-                                ON s.tenant_id = p.tenant_id AND s.id = p.source_id
-                              WHERE p.tenant_id = m.tenant_id
-                                AND p.memory_id = m.id
-                                AND s.subject_id = ?{source_erasure_filter}
-                          )
-                          OR (
-                              json_valid(m.attrs_json)
-                              AND json_type(m.attrs_json, '$.derived_from_subjects') = 'array'
-                              AND EXISTS (
-                                  SELECT 1
-                                  FROM json_each(m.attrs_json, '$.derived_from_subjects') je
-                                  WHERE je.value = ?
-                              )
-                          )
-                      )
-                    """,
-                    [
-                        *space_scope_params,
-                        subject_id,
-                        *([space_id] if space_id is not None else []),
-                        subject_id,
-                    ],
-                ).fetchall()
-                for dr in source_derived_rows:
-                    did = str(dr["id"])
-                    if did not in erased_memory_set:
-                        erased_memory_set.add(did)
-                        erased_memory_ids.append(did)
-
-                if erased_memory_ids:
-                    frontier = list(erased_memory_ids)
-                    while frontier:
-                        ph = ",".join("?" for _ in frontier)
-                        derived_rows = conn.execute(
-                            f"""
-                            SELECT m.id
-                            FROM memory_items m
-                            WHERE m.tenant_id = ?
-                              AND m.layer = 'L2_observation'{derived_space_filter}
-                              AND (
-                                  EXISTS (
-                                      SELECT 1 FROM memory_provenance p
-                                      WHERE p.tenant_id = m.tenant_id
-                                        AND p.memory_id = m.id
-                                        AND p.parent_memory_id IN ({ph})
-                                  )
-                                  OR (
-                                      json_valid(m.attrs_json)
-                                      AND json_type(m.attrs_json, '$.parent_memory_ids') = 'array'
-                                      AND EXISTS (
-                                          SELECT 1
-                                          FROM json_each(m.attrs_json, '$.parent_memory_ids') je
-                                          WHERE je.value IN ({ph})
-                                      )
-                                  )
-                              )
-                            """,
-                            [*space_scope_params, *frontier, *frontier],
-                        ).fetchall()
-                        next_frontier: list[str] = []
-                        for dr in derived_rows:
-                            did = str(dr["id"])
-                            if did not in erased_memory_set:
-                                erased_memory_set.add(did)
-                                erased_memory_ids.append(did)
-                                next_frontier.append(did)
-                        frontier = next_frontier
 
                 if erased_memory_ids:
                     mem_ph = ",".join("?" for _ in erased_memory_ids)
@@ -5306,3 +5381,628 @@ class SqliteRepository(StorageRepository):
                 params,
             ).fetchall()
             return [_row_to_cold_archive_blob(r) for r in rows]
+
+    def _scan_subject_erasure_counts(
+        self,
+        conn: sqlite3.Connection,
+        ctx: RequestContext,
+        space_id: str | None,
+        subject_id: str,
+        *,
+        include_orphans: bool,
+    ) -> dict[str, int]:
+        space_row = (
+            conn.execute(
+                "SELECT kind, owner_id FROM spaces "
+                "WHERE tenant_id = ? AND id = ? LIMIT 1",
+                (ctx.tenant_id, space_id),
+            ).fetchone()
+            if space_id is not None
+            else None
+        )
+        if not eval_subject_erase_access(ctx, space_id, subject_id, space_row):
+            raise PermissionError(
+                "Only the subject owner or an authorized tenant admin "
+                "may inspect subject erasure scope"
+            )
+        exclude_personal = space_id is None and ctx.user_id != subject_id
+        sources_filter = build_erase_space_filter(
+            "memory_sources", space_id, exclude_personal=exclude_personal, pg=False
+        )
+        profiles_filter = build_erase_space_filter(
+            "user_profiles", space_id, exclude_personal=exclude_personal, pg=False
+        )
+        slots_filter = build_erase_space_filter(
+            "memory_slots", space_id, exclude_personal=exclude_personal, pg=False
+        )
+        reviews_filter = build_erase_space_filter(
+            "review_queue", space_id, exclude_personal=exclude_personal, pg=False
+        )
+        links_filter = build_erase_space_filter(
+            "memory_links", space_id, exclude_personal=exclude_personal, pg=False
+        )
+        entities_filter = build_erase_space_filter(
+            "entities", space_id, exclude_personal=exclude_personal, pg=False
+        )
+        blobs_filter = build_erase_space_filter(
+            "cold_archive_blobs", space_id, exclude_personal=exclude_personal, pg=False
+        )
+        subject_params: list[Any] = (
+            [ctx.tenant_id, subject_id, space_id]
+            if space_id is not None
+            else [ctx.tenant_id, subject_id]
+        )
+        space_scope_params: list[Any] = (
+            [ctx.tenant_id, space_id] if space_id is not None else [ctx.tenant_id]
+        )
+
+        erased_memory_ids, own_memory_set = self._collect_subject_erasure_memory_ids(
+            conn,
+            ctx.tenant_id,
+            space_id,
+            subject_id,
+            exclude_personal=exclude_personal,
+        )
+        items_count = len(erased_memory_ids)
+        derived_obs_count = len(erased_memory_ids) - len(own_memory_set)
+
+        if erased_memory_ids:
+            mem_ph = ",".join("?" for _ in erased_memory_ids)
+            prov_orphan = (
+                """
+                OR NOT EXISTS (
+                    SELECT 1 FROM memory_items mi
+                    WHERE mi.tenant_id = memory_provenance.tenant_id
+                      AND mi.id = memory_provenance.memory_id
+                )
+                OR (
+                    memory_provenance.parent_memory_id IS NOT NULL
+                    AND memory_provenance.parent_memory_id != ''
+                    AND NOT EXISTS (
+                        SELECT 1 FROM memory_items pm
+                        WHERE pm.tenant_id = memory_provenance.tenant_id
+                          AND pm.id = memory_provenance.parent_memory_id
+                    )
+                )
+                """
+                if include_orphans
+                else ""
+            )
+            prov_row = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt FROM memory_provenance
+                WHERE tenant_id = ?
+                  AND (
+                      memory_id IN ({mem_ph})
+                      OR parent_memory_id IN ({mem_ph})
+                      OR source_id IN (
+                          SELECT id FROM memory_sources
+                          WHERE tenant_id = ? AND subject_id = ?{sources_filter}
+                      ){prov_orphan}
+                  )
+                """,
+                [ctx.tenant_id, *erased_memory_ids, *erased_memory_ids, *subject_params],
+            ).fetchone()
+            rev_orphan = (
+                """
+                OR (
+                    NOT EXISTS (
+                        SELECT 1 FROM memory_items mi
+                        WHERE mi.tenant_id = memory_revisions.tenant_id
+                          AND mi.id = memory_revisions.memory_id
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM memory_slots ms
+                        WHERE ms.tenant_id = memory_revisions.tenant_id
+                          AND ms.id = memory_revisions.memory_id
+                    )
+                )
+                """
+                if include_orphans
+                else ""
+            )
+            rev_row = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt FROM memory_revisions
+                WHERE tenant_id = ?
+                  AND (
+                      memory_id IN ({mem_ph})
+                      OR memory_id IN (
+                          SELECT id FROM memory_slots
+                          WHERE tenant_id = ? AND subject_id = ?{slots_filter}
+                      ){rev_orphan}
+                  )
+                """,
+                [ctx.tenant_id, *erased_memory_ids, *subject_params],
+            ).fetchone()
+            link_orphan = (
+                """
+                OR NOT EXISTS (
+                    SELECT 1 FROM memory_items mi
+                    WHERE mi.tenant_id = memory_links.tenant_id
+                      AND mi.id = memory_links.from_memory_id
+                )
+                OR NOT EXISTS (
+                    SELECT 1 FROM memory_items mi
+                    WHERE mi.tenant_id = memory_links.tenant_id
+                      AND mi.id = memory_links.to_memory_id
+                )
+                OR (
+                    memory_links.entity_id != ''
+                    AND NOT EXISTS (
+                        SELECT 1 FROM entities e
+                        WHERE e.tenant_id = memory_links.tenant_id
+                          AND e.id = memory_links.entity_id
+                    )
+                )
+                """
+                if include_orphans
+                else ""
+            )
+            links_row = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt FROM memory_links
+                WHERE tenant_id = ?{links_filter}
+                  AND (
+                      from_memory_id IN ({mem_ph})
+                      OR to_memory_id IN ({mem_ph})
+                      OR entity_id IN (
+                          SELECT id FROM entities
+                          WHERE tenant_id = ? AND visibility = 'private'
+                            AND user_id = ?{entities_filter}
+                      ){link_orphan}
+                  )
+                """,
+                [*space_scope_params, *erased_memory_ids, *erased_memory_ids, *subject_params],
+            ).fetchone()
+            entities_row = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt FROM entities
+                WHERE tenant_id = ?{entities_filter}
+                  AND (
+                      (visibility = 'private' AND user_id = ?)
+                      OR (
+                          user_id = ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM memory_links l
+                              WHERE l.tenant_id = entities.tenant_id
+                                AND l.space_id = entities.space_id
+                                AND l.entity_id = entities.id
+                                AND l.from_memory_id NOT IN ({mem_ph})
+                                AND l.to_memory_id NOT IN ({mem_ph})
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM memory_items m
+                              WHERE m.tenant_id = entities.tenant_id
+                                AND m.space_id = entities.space_id
+                                AND m.id NOT IN ({mem_ph})
+                                AND json_valid(m.attrs_json)
+                                AND json_type(m.attrs_json, '$.entity_ids') = 'array'
+                                AND EXISTS (
+                                    SELECT 1
+                                    FROM json_each(m.attrs_json, '$.entity_ids') je
+                                    WHERE je.value = entities.id
+                                )
+                          )
+                      )
+                  )
+                """,
+                [
+                    *space_scope_params,
+                    subject_id,
+                    subject_id,
+                    *erased_memory_ids,
+                    *erased_memory_ids,
+                    *erased_memory_ids,
+                ],
+            ).fetchone()
+        else:
+            prov_orphan = (
+                """
+                OR NOT EXISTS (
+                    SELECT 1 FROM memory_items mi
+                    WHERE mi.tenant_id = memory_provenance.tenant_id
+                      AND mi.id = memory_provenance.memory_id
+                )
+                OR (
+                    memory_provenance.parent_memory_id IS NOT NULL
+                    AND memory_provenance.parent_memory_id != ''
+                    AND NOT EXISTS (
+                        SELECT 1 FROM memory_items pm
+                        WHERE pm.tenant_id = memory_provenance.tenant_id
+                          AND pm.id = memory_provenance.parent_memory_id
+                    )
+                )
+                """
+                if include_orphans
+                else ""
+            )
+            prov_row = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt FROM memory_provenance
+                WHERE tenant_id = ?
+                  AND (
+                      source_id IN (
+                          SELECT id FROM memory_sources
+                          WHERE tenant_id = ? AND subject_id = ?{sources_filter}
+                      ){prov_orphan}
+                  )
+                """,
+                [ctx.tenant_id, *subject_params],
+            ).fetchone()
+            rev_orphan = (
+                """
+                OR (
+                    NOT EXISTS (
+                        SELECT 1 FROM memory_items mi
+                        WHERE mi.tenant_id = memory_revisions.tenant_id
+                          AND mi.id = memory_revisions.memory_id
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM memory_slots ms
+                        WHERE ms.tenant_id = memory_revisions.tenant_id
+                          AND ms.id = memory_revisions.memory_id
+                    )
+                )
+                """
+                if include_orphans
+                else ""
+            )
+            rev_row = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt FROM memory_revisions
+                WHERE tenant_id = ?
+                  AND (
+                      memory_id IN (
+                          SELECT id FROM memory_slots
+                          WHERE tenant_id = ? AND subject_id = ?{slots_filter}
+                      ){rev_orphan}
+                  )
+                """,
+                [ctx.tenant_id, *subject_params],
+            ).fetchone()
+            link_orphan = (
+                """
+                OR NOT EXISTS (
+                    SELECT 1 FROM memory_items mi
+                    WHERE mi.tenant_id = memory_links.tenant_id
+                      AND mi.id = memory_links.from_memory_id
+                )
+                OR NOT EXISTS (
+                    SELECT 1 FROM memory_items mi
+                    WHERE mi.tenant_id = memory_links.tenant_id
+                      AND mi.id = memory_links.to_memory_id
+                )
+                OR (
+                    memory_links.entity_id != ''
+                    AND NOT EXISTS (
+                        SELECT 1 FROM entities e
+                        WHERE e.tenant_id = memory_links.tenant_id
+                          AND e.id = memory_links.entity_id
+                    )
+                )
+                """
+                if include_orphans
+                else ""
+            )
+            links_row = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt FROM memory_links
+                WHERE tenant_id = ?{links_filter}
+                  AND (
+                      entity_id IN (
+                          SELECT id FROM entities
+                          WHERE tenant_id = ? AND visibility = 'private'
+                            AND user_id = ?{entities_filter}
+                      ){link_orphan}
+                  )
+                """,
+                [*space_scope_params, *subject_params],
+            ).fetchone()
+            entities_row = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt FROM entities
+                WHERE tenant_id = ?{entities_filter}
+                  AND (
+                      (visibility = 'private' AND user_id = ?)
+                      OR (
+                          user_id = ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM memory_links l
+                              WHERE l.tenant_id = entities.tenant_id
+                                AND l.space_id = entities.space_id
+                                AND l.entity_id = entities.id
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM memory_items m
+                              WHERE m.tenant_id = entities.tenant_id
+                                AND m.space_id = entities.space_id
+                                AND json_valid(m.attrs_json)
+                                AND json_type(m.attrs_json, '$.entity_ids') = 'array'
+                                AND EXISTS (
+                                    SELECT 1
+                                    FROM json_each(m.attrs_json, '$.entity_ids') je
+                                    WHERE je.value = entities.id
+                                )
+                          )
+                      )
+                  )
+                """,
+                [*space_scope_params, subject_id, subject_id],
+            ).fetchone()
+
+        blobs_row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM cold_archive_blobs
+            WHERE tenant_id = ? AND subject_id = ?{blobs_filter}
+            """,
+            subject_params,
+        ).fetchone()
+        sources_row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM memory_sources
+            WHERE tenant_id = ? AND subject_id = ?{sources_filter}
+            """,
+            subject_params,
+        ).fetchone()
+        profiles_row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM user_profiles
+            WHERE tenant_id = ? AND subject_id = ?{profiles_filter}
+            """,
+            subject_params,
+        ).fetchone()
+        slots_row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM memory_slots
+            WHERE tenant_id = ? AND subject_id = ?{slots_filter}
+            """,
+            subject_params,
+        ).fetchone()
+        reviews_row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM review_queue
+            WHERE tenant_id = ? AND subject_id = ?{reviews_filter}
+            """,
+            subject_params,
+        ).fetchone()
+
+        archive_blobs_count = int(blobs_row["cnt"]) if blobs_row is not None else 0
+        total_blobs_row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM cold_archive_blobs
+            WHERE tenant_id = ? AND subject_id = ?
+            """,
+            (ctx.tenant_id, subject_id),
+        ).fetchone()
+        total_subject_blobs = int(total_blobs_row["cnt"]) if total_blobs_row is not None else 0
+        out_of_scope_blobs = max(0, total_subject_blobs - archive_blobs_count)
+        active_keys_count = 0
+        if out_of_scope_blobs == 0:
+            subject_hash = compute_subject_key_hash(ctx.tenant_id, subject_id)
+            keys_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM subject_keys
+                WHERE tenant_id = ? AND subject_id_hash = ?
+                  AND (status = 'active' OR wrapped_dek != '' OR dek_nonce != '')
+                """,
+                (ctx.tenant_id, subject_hash),
+            ).fetchone()
+            active_keys_count = int(keys_row["cnt"]) if keys_row is not None else 0
+
+        counts: dict[str, int] = {
+            "items": items_count,
+            "derived_observations": derived_obs_count,
+            "sources": int(sources_row["cnt"]) if sources_row is not None else 0,
+            "profiles": int(profiles_row["cnt"]) if profiles_row is not None else 0,
+            "provenance": int(prov_row["cnt"]) if prov_row is not None else 0,
+            "revisions": int(rev_row["cnt"]) if rev_row is not None else 0,
+            "slots": int(slots_row["cnt"]) if slots_row is not None else 0,
+            "reviews": int(reviews_row["cnt"]) if reviews_row is not None else 0,
+            "memory_links": int(links_row["cnt"]) if links_row is not None else 0,
+            "entities": int(entities_row["cnt"]) if entities_row is not None else 0,
+            "archive_blobs": archive_blobs_count,
+        }
+        if include_orphans:
+            vec_filter = build_erase_space_filter(
+                "memory_vec", space_id, exclude_personal=exclude_personal, pg=False
+            )
+            fts_filter = build_erase_space_filter(
+                "memory_fts", space_id, exclude_personal=exclude_personal, pg=False
+            )
+            if erased_memory_ids:
+                mem_ph = ",".join("?" for _ in erased_memory_ids)
+                vec_row = conn.execute(
+                    f"""
+                    SELECT COUNT(*) AS cnt FROM memory_vec
+                    WHERE tenant_id = ?{vec_filter}
+                      AND (
+                          memory_id IN ({mem_ph})
+                          OR NOT EXISTS (
+                              SELECT 1 FROM memory_items mi
+                              WHERE mi.tenant_id = memory_vec.tenant_id
+                                AND mi.id = memory_vec.memory_id
+                          )
+                      )
+                    """,
+                    [*space_scope_params, *erased_memory_ids],
+                ).fetchone()
+                fts_row = conn.execute(
+                    f"""
+                    SELECT COUNT(*) AS cnt FROM memory_fts
+                    WHERE tenant_id = ?{fts_filter}
+                      AND (
+                          memory_id IN ({mem_ph})
+                          OR NOT EXISTS (
+                              SELECT 1 FROM memory_items mi
+                              WHERE mi.tenant_id = memory_fts.tenant_id
+                                AND mi.id = memory_fts.memory_id
+                          )
+                      )
+                    """,
+                    [*space_scope_params, *erased_memory_ids],
+                ).fetchone()
+            else:
+                vec_row = conn.execute(
+                    f"""
+                    SELECT COUNT(*) AS cnt FROM memory_vec
+                    WHERE tenant_id = ?{vec_filter}
+                      AND NOT EXISTS (
+                          SELECT 1 FROM memory_items mi
+                          WHERE mi.tenant_id = memory_vec.tenant_id
+                            AND mi.id = memory_vec.memory_id
+                      )
+                    """,
+                    space_scope_params,
+                ).fetchone()
+                fts_row = conn.execute(
+                    f"""
+                    SELECT COUNT(*) AS cnt FROM memory_fts
+                    WHERE tenant_id = ?{fts_filter}
+                      AND NOT EXISTS (
+                          SELECT 1 FROM memory_items mi
+                          WHERE mi.tenant_id = memory_fts.tenant_id
+                            AND mi.id = memory_fts.memory_id
+                      )
+                    """,
+                    space_scope_params,
+                ).fetchone()
+            counts["active_subject_keys"] = active_keys_count
+            counts["memory_vec"] = int(vec_row["cnt"]) if vec_row is not None else 0
+            counts["memory_fts"] = int(fts_row["cnt"]) if fts_row is not None else 0
+        else:
+            counts["active_keys"] = active_keys_count
+        return counts
+
+    async def preview_subject_erasure(
+        self, ctx: RequestContext, space_id: str | None, subject_id: str
+    ) -> dict[str, int]:
+        with self._read_tx() as conn:
+            return self._scan_subject_erasure_counts(
+                conn, ctx, space_id, subject_id, include_orphans=False
+            )
+
+    async def verify_subject_erasure_residue(
+        self, ctx: RequestContext, space_id: str | None, subject_id: str
+    ) -> dict[str, int]:
+        with self._read_tx() as conn:
+            return self._scan_subject_erasure_counts(
+                conn, ctx, space_id, subject_id, include_orphans=True
+            )
+
+    async def list_active_subject_key_ids(
+        self, ctx: RequestContext, subject_id: str
+    ) -> list[str]:
+        subject_hash = compute_subject_key_hash(ctx.tenant_id, subject_id)
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id FROM subject_keys
+                WHERE tenant_id = ? AND subject_id_hash = ? AND status = 'active'
+                ORDER BY key_version ASC, created_at ASC, id ASC
+                """,
+                (ctx.tenant_id, subject_hash),
+            ).fetchall()
+            return [str(r["id"]) for r in rows]
+
+    async def save_erasure_request(
+        self, ctx: RequestContext, record: ErasureRequestRecord
+    ) -> ErasureRequestRecord:
+        if record.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant erasure request write denied")
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                existing = conn.execute(
+                    "SELECT tenant_id FROM erasure_requests WHERE id = ? LIMIT 1",
+                    (record.id,),
+                ).fetchone()
+                if existing is not None:
+                    if str(existing["tenant_id"]) != ctx.tenant_id:
+                        raise PermissionError("Cross-tenant erasure request overwrite denied")
+                    raise ConflictError(f"Erasure request {record.id!r} already exists")
+                conn.execute(
+                    """
+                    INSERT INTO erasure_requests (
+                        id, tenant_id, space_id, subject_id_hash, requested_by, reason,
+                        status, erased_counts_json, post_scan_json, destroyed_key_ids_json,
+                        certificate_json, certificate_sha256, signature_algorithm,
+                        signing_key_id, signature, created_at, completed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record.id,
+                        ctx.tenant_id,
+                        record.space_id,
+                        record.subject_id_hash,
+                        record.requested_by,
+                        record.reason,
+                        record.status.value,
+                        json.dumps(record.erased_counts, ensure_ascii=False),
+                        json.dumps(record.post_scan.model_dump(mode="json"), ensure_ascii=False),
+                        json.dumps(record.destroyed_key_ids, ensure_ascii=False),
+                        json.dumps(record.certificate, ensure_ascii=False),
+                        record.certificate_sha256,
+                        record.signature_algorithm,
+                        record.signing_key_id,
+                        record.signature,
+                        _iso(record.created_at),
+                        _iso(record.completed_at),
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM erasure_requests WHERE tenant_id = ? AND id = ? LIMIT 1",
+                    (ctx.tenant_id, record.id),
+                ).fetchone()
+                assert row is not None
+                return _row_to_erasure_request(row)
+
+    async def get_erasure_request(
+        self, ctx: RequestContext, request_id: str
+    ) -> ErasureRequestRecord | None:
+        is_admin = 1 if "admin" in ctx.roles else 0
+        caller_hash = compute_subject_key_hash(ctx.tenant_id, ctx.user_id)
+        with self._read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM erasure_requests
+                WHERE tenant_id = ?
+                  AND id = ?
+                  AND (? = 1 OR requested_by = ? OR subject_id_hash = ?)
+                LIMIT 1
+                """,
+                (ctx.tenant_id, request_id, is_admin, ctx.user_id, caller_hash),
+            ).fetchone()
+            return _row_to_erasure_request(row) if row is not None else None
+
+    async def list_erasure_requests(
+        self,
+        ctx: RequestContext,
+        *,
+        space_id: str | None = None,
+        limit: int = 50,
+    ) -> list[ErasureRequestRecord]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit!r}")
+        is_admin = 1 if "admin" in ctx.roles else 0
+        caller_hash = compute_subject_key_hash(ctx.tenant_id, ctx.user_id)
+        clauses = [
+            "tenant_id = ?",
+            "(? = 1 OR requested_by = ? OR subject_id_hash = ?)",
+        ]
+        params: list[Any] = [ctx.tenant_id, is_admin, ctx.user_id, caller_hash]
+        if space_id is not None:
+            clauses.append("space_id = ?")
+            params.append(space_id)
+        params.append(limit)
+        where_sql = " AND ".join(clauses)
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM erasure_requests
+                WHERE {where_sql}
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [_row_to_erasure_request(r) for r in rows]

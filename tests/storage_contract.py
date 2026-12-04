@@ -4016,6 +4016,7 @@ async def assert_dream_consolidation_and_erasure_contract(
         tenant_id="tenant_dream",
         space_id="team:dream",
         subject_id="alice",
+        visibility=Visibility.TEAM,
         content="团队工程规范：统一采用 uv 与 PostgreSQL RLS",
         content_hash="h_src_dream_shared",
         operation_id="op_dream_1",
@@ -5142,6 +5143,218 @@ async def assert_dream_consolidation_and_erasure_contract(
     await repo.cascade_erase_subject(de_bob, "team:de_shared", "bob")
 
 
+async def assert_reflect_provenance_acl_and_erasure_contract(
+    repo: StorageRepository, dim: int
+) -> None:
+    """v0.3-M3 contract: SQL-pushed get_provenance source ACL, restricted write ACL, & GDPR."""
+    alice = RequestContext(
+        tenant_id="tenant_m3_sec", user_id="alice", agent_id="agent_a", roles=["member"]
+    )
+    bob = RequestContext(
+        tenant_id="tenant_m3_sec", user_id="bob", agent_id="agent_b", roles=["member"]
+    )
+    carol = RequestContext(
+        tenant_id="tenant_m3_sec", user_id="carol", agent_id="agent_c", roles=["member"]
+    )
+    owner = RequestContext(
+        tenant_id="tenant_m3_sec", user_id="owner_u", agent_id="agent_o", roles=["owner"]
+    )
+    admin = RequestContext(
+        tenant_id="tenant_m3_sec", user_id="boss", agent_id="agent_admin", roles=["admin"]
+    )
+
+    await repo.ensure_space(
+        owner,
+        SpaceRecord(
+            id="team:m3_acl",
+            tenant_id="tenant_m3_sec",
+            kind=SpaceKind.TEAM,
+            owner_id="owner_u",
+            default_visibility=Visibility.TEAM,
+        ),
+    )
+    # Alice holds leaf-only READ on sec/a.md
+    await repo.grant_acl(
+        admin,
+        AclEntry(
+            id="acl_m3_alice_leaf",
+            tenant_id="tenant_m3_sec",
+            space_id="team:m3_acl",
+            resource_uri_prefix="mem://team/m3_acl/sec/a.md",
+            principal_id="alice",
+            permission=AclPermission.READ,
+        ),
+    )
+    # Bob holds leaf-only WRITE on sec/my_note.md (NOT directory sec/)
+    await repo.grant_acl(
+        admin,
+        AclEntry(
+            id="acl_m3_bob_leaf_w",
+            tenant_id="tenant_m3_sec",
+            space_id="team:m3_acl",
+            resource_uri_prefix="mem://team/m3_acl/sec/my_note.md",
+            principal_id="bob",
+            permission=AclPermission.WRITE,
+        ),
+    )
+    # Carol holds directory WRITE on mem://team/m3_acl/sec/
+    await repo.grant_acl(
+        admin,
+        AclEntry(
+            id="acl_m3_carol_dir_w",
+            tenant_id="tenant_m3_sec",
+            space_id="team:m3_acl",
+            resource_uri_prefix="mem://team/m3_acl/sec/",
+            principal_id="carol",
+            permission=AclPermission.WRITE,
+        ),
+    )
+    # Space owner holds READ-only on sec/ (must fail restricted write check)
+    await repo.grant_acl(
+        admin,
+        AclEntry(
+            id="acl_m3_owner_sec_r",
+            tenant_id="tenant_m3_sec",
+            space_id="team:m3_acl",
+            resource_uri_prefix="mem://team/m3_acl/sec/",
+            principal_id="owner_u",
+            permission=AclPermission.READ,
+        ),
+    )
+
+    # 1. SQL-pushed 4-tier source ACL in get_provenance
+    src_sec_a = MemorySource(
+        id="src_m3_sec_a",
+        tenant_id="tenant_m3_sec",
+        space_id="team:m3_acl",
+        subject_id="boss",
+        agent_id="agent_admin",
+        content="Authorized sec/a.md source",
+        content_hash="h_m3_sec_a",
+        visibility=Visibility.RESTRICTED,
+        uri_hint="mem://team/m3_acl/sec/a.md",
+    )
+    src_sec_b = MemorySource(
+        id="src_m3_sec_b",
+        tenant_id="tenant_m3_sec",
+        space_id="team:m3_acl",
+        subject_id="boss",
+        agent_id="agent_admin",
+        content="Sibling leaf sec/b.md secret source",
+        content_hash="h_m3_sec_b",
+        visibility=Visibility.RESTRICTED,
+        uri_hint="mem://team/m3_acl/sec/b.md",
+    )
+    src_legal = MemorySource(
+        id="src_m3_legal",
+        tenant_id="tenant_m3_sec",
+        space_id="team:m3_acl",
+        subject_id="boss",
+        agent_id="agent_admin",
+        content="Cross-bucket legal/contract.md secret source",
+        content_hash="h_m3_legal",
+        visibility=Visibility.RESTRICTED,
+        uri_hint="mem://team/m3_acl/legal/contract.md",
+    )
+    src_alice_priv = MemorySource(
+        id="src_m3_alice_priv",
+        tenant_id="tenant_m3_sec",
+        space_id="team:m3_acl",
+        subject_id="alice",
+        agent_id="agent_a",
+        content="Alice private raw source",
+        content_hash="h_m3_alice_priv",
+        visibility=Visibility.PRIVATE,
+    )
+    for src in (src_sec_a, src_sec_b, src_legal, src_alice_priv):
+        await repo.save_source(admin, src)
+
+    sec_item = MemoryItem(
+        id="mem_m3_sec_a",
+        tenant_id="tenant_m3_sec",
+        space_id="team:m3_acl",
+        user_id="boss",
+        agent_id="agent_admin",
+        visibility=Visibility.RESTRICTED,
+        uri_path="mem://team/m3_acl/sec/a.md",
+        text="Restricted sec/a fact",
+        content_hash="h_mem_m3_sec_a",
+        source_ids=[src_sec_a.id],
+    )
+    await repo.upsert_memory(admin, sec_item, deterministic_embed(sec_item.text, dim))
+    await repo.reinforce_memory(
+        admin, sec_item.id, [src_sec_b.id, src_legal.id, src_alice_priv.id]
+    )
+
+    # Alice (leaf READ on sec/a.md) sees sec/a.md + own private source, NEVER sec/b.md or legal/!
+    alice_prov_ids = {s.id for s in await repo.get_provenance(alice, sec_item.id)}
+    assert src_sec_a.id in alice_prov_ids
+    assert src_alice_priv.id in alice_prov_ids
+    assert src_sec_b.id not in alice_prov_ids
+    assert src_legal.id not in alice_prov_ids
+
+    # Carol (dir WRITE on sec/) sees sec/a.md & sec/b.md, NEVER legal/ or Alice's private source!
+    carol_prov_ids = {s.id for s in await repo.get_provenance(carol, sec_item.id)}
+    assert {src_sec_a.id, src_sec_b.id} == carol_prov_ids
+
+    # Admin sees all restricted sources, NEVER Alice's private source!
+    admin_prov_ids = {s.id for s in await repo.get_provenance(admin, sec_item.id)}
+    assert {src_sec_a.id, src_sec_b.id, src_legal.id} == admin_prov_ids
+
+    # 2. Exact SQL restricted observation write ACL helper (if present on concrete repo)
+    checker = getattr(repo, "assert_restricted_observation_writable", None)
+    assert checker is not None
+    obs_uri = "mem://team/m3_acl/sec/observations/obs_deadbeef0001.md"
+    bucket_scope = "uri:mem://team/m3_acl/sec"
+    # Bob with leaf-only WRITE on sec/my_note.md MUST be rejected
+    with pytest.raises(PermissionError):
+        await checker(bob, "team:m3_acl", obs_uri, bucket_scope)
+    # Space owner with READ-only on sec/ MUST be rejected
+    with pytest.raises(PermissionError):
+        await checker(owner, "team:m3_acl", obs_uri, bucket_scope)
+    # Carol with dir WRITE on sec/ succeeds (even if sec/ has 0 L1 facts in a clean bucket)
+    await checker(carol, "team:m3_acl", obs_uri, bucket_scope)
+    await checker(admin, "team:m3_acl", obs_uri, bucket_scope)
+
+    # 3. GDPR closure for attrs_json.derived_from_subjects (0 subject items & 0 subject sources)
+    bob_own_l1 = MemoryItem(
+        id="mem_m3_bob_l1",
+        tenant_id="tenant_m3_sec",
+        space_id="team:m3_acl",
+        user_id="bob",
+        agent_id="agent_b",
+        visibility=Visibility.PRIVATE,
+        uri_path="mem://private/bob/own_l1.md",
+        layer=MemoryLayer.L1_FACT,
+        text="Bob independent private L1 fact",
+        content_hash="h_m3_bob_l1",
+    )
+    bob_derived_obs = MemoryItem(
+        id="obs_m3_bob_from_alice",
+        tenant_id="tenant_m3_sec",
+        space_id="team:m3_acl",
+        user_id="bob",
+        agent_id="agent_b",
+        visibility=Visibility.PRIVATE,
+        uri_path="mem://private/bob/observations/obs_m3_bob_from_alice.md",
+        layer=MemoryLayer.L2_OBSERVATION,
+        text="Bob private observation derived from Alice sourceless slot",
+        content_hash="h_m3_bob_obs",
+        attrs={"bucket_scope": "user:bob", "derived_from_subjects": ["alice"]},
+    )
+    for it in (bob_own_l1, bob_derived_obs):
+        await repo.upsert_memory(bob, it, deterministic_embed(it.text, dim))
+
+    erased = await repo.cascade_erase_subject(admin, "team:m3_acl", "alice")
+    assert erased["items"] == 1
+    assert await repo.get_memory(bob, bob_derived_obs.id) is None
+    assert await repo.get_memory(bob, bob_own_l1.id) is not None
+
+    # Clean up remaining tenant_m3_sec rows
+    await repo.cascade_erase_subject(bob, "team:m3_acl", "bob")
+    await repo.cascade_erase_subject(admin, "team:m3_acl", "boss")
+
+
 async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_bitemporal_and_hybrid_search(repo, dim)
     await assert_zero_acl_and_cross_tenant_leakage(repo, dim)
@@ -5154,3 +5367,4 @@ async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_review_queue_and_config_contract(repo, dim)
     await assert_light_graph_and_erasure_contract(repo, dim)
     await assert_dream_consolidation_and_erasure_contract(repo, dim)
+    await assert_reflect_provenance_acl_and_erasure_contract(repo, dim)

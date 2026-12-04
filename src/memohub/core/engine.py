@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -39,7 +40,6 @@ from memohub.exceptions import ConfigurationError, InvalidInputError, WriteBlock
 from memohub.models import (
     AclEntry,
     AclGrantRequest,
-    AclPermission,
     BusinessEventKind,
     BusinessEventRequest,
     BusinessEventResponse,
@@ -98,6 +98,7 @@ from memohub.storage.base import (
 )
 
 logger = logging.getLogger(__name__)
+_OBS_ID_RE = re.compile(r"^obs_[0-9a-f]{12}\Z")
 
 
 def _infer_space_defaults(space_id: str) -> tuple[SpaceKind, Visibility]:
@@ -121,6 +122,7 @@ class _ReflectEvidence:
     prompt_text: str
     excerpt: str
     visibility: Visibility | None = None
+    subject_id: str | None = None
     memory_id: str | None = None
     slot_key: str | None = None
     source_id: str | None = None
@@ -1226,57 +1228,17 @@ class MemoHubEngine:
         self,
         ctx: RequestContext,
         space_id: str,
-        target_bucket_uri: str,
         obs_uri: str,
         owner_scope: str,
     ) -> None:
         if "admin" in ctx.roles:
             return
-        if not await self.repo.can_write_space(ctx, space_id):
+        checker = getattr(self.repo, "assert_restricted_observation_writable", None)
+        if checker is None:
             raise PermissionError(
-                f"Write ACL denied for restricted bucket {target_bucket_uri!r} "
-                f"in space {space_id!r}"
+                f"Write ACL check unavailable for restricted observation in space {space_id!r}"
             )
-        try:
-            acls = await self.repo.list_acl(ctx, space_id)
-        except PermissionError:
-            writable_l1 = await self.repo.list_active_l1_for_dream(
-                ctx, space_id, visibility=Visibility.RESTRICTED
-            )
-            has_bucket_write = any(
-                compute_entity_owner_scope(
-                    m.visibility,
-                    user_id=m.user_id,
-                    agent_id=m.agent_id,
-                    uri_path=m.uri_path,
-                )
-                == owner_scope
-                for m in writable_l1
-            )
-            if not has_bucket_write:
-                raise PermissionError(
-                    f"Write ACL denied for restricted bucket {target_bucket_uri!r} "
-                    f"in space {space_id!r}"
-                ) from None
-            return
-
-        norm_bucket = normalize_restricted_uri_bucket(target_bucket_uri)
-        for entry in acls:
-            if entry.principal_id != ctx.user_id:
-                continue
-            if entry.permission not in (AclPermission.WRITE, AclPermission.ADMIN):
-                continue
-            prefix = entry.resource_uri_prefix.strip()
-            if prefix == "mem://":
-                return
-            norm_prefix = prefix.rstrip("/")
-            if (obs_uri == prefix or obs_uri.startswith(f"{norm_prefix}/")) and (
-                norm_bucket == norm_prefix or norm_bucket.startswith(f"{norm_prefix}/")
-            ):
-                return
-        raise PermissionError(
-            f"Write ACL denied for restricted bucket {target_bucket_uri!r} in space {space_id!r}"
-        )
+        await checker(ctx, space_id, obs_uri, owner_scope)
 
     async def reflect(
         self,
@@ -1291,7 +1253,16 @@ class MemoHubEngine:
             raise InvalidInputError("Reflect query must be a non-empty string")
         if req.subject_id is not None:
             _validate_subject_id(req.subject_id)
+        if req.save_as_observation and req.as_of is not None:
+            raise InvalidInputError(
+                "save_as_observation cannot be combined with historical as_of"
+            )
         normalized_as_of = _normalize_utc(req.as_of) if req.as_of is not None else None
+        norm_uri_prefix = (
+            self.projector.normalize_uri(req.uri_prefix)
+            if req.uri_prefix is not None and req.uri_prefix.strip()
+            else None
+        )
 
         # Step 1: Bounded <=3-hop authorized evidence collection
         recall_hops = min(req.max_hops, 2)
@@ -1313,10 +1284,9 @@ class MemoHubEngine:
             ),
         )
         degraded = recall_resp.degraded
-        hops_executed = 0
-        if recall_resp.graph_expanded_count > 0:
-            hops_executed = min(req.max_hops, 2)
 
+        recall_item_count = len(recall_resp.items)
+        seed_item_count = max(0, recall_item_count - recall_resp.graph_expanded_count)
         collected_items: list[MemoryItem] = list(recall_resp.items)
         seen_item_ids: set[str] = {m.id for m in collected_items}
         allows_obs_layer = (
@@ -1370,7 +1340,7 @@ class MemoHubEngine:
         evidence_entries: list[_ReflectEvidence] = []
         used_tokens = 0
 
-        # 1a. Profile evidence (respecting historical as_of and visibility filters)
+        # 1a. Profile evidence (respecting historical as_of, uri_prefix scope & visibility filters)
         profile = recall_resp.profile
         if (
             profile is not None
@@ -1381,7 +1351,20 @@ class MemoHubEngine:
             )
         ):
             profile_vis = Visibility.PRIVATE if is_personal else Visibility.TEAM
-            if (
+            profile_uri = (
+                f"mem://personal/{profile.subject_id}/profile/persona.md"
+                if is_personal
+                else None
+            )
+            profile_in_uri_scope = (
+                norm_uri_prefix is None
+                or norm_uri_prefix == "mem://"
+                or (
+                    profile_uri is not None
+                    and UriProjector._match_scope(norm_uri_prefix, profile_uri)
+                )
+            )
+            if profile_in_uri_scope and (
                 req.filters is None
                 or req.filters.visibilities is None
                 or profile_vis in req.filters.visibilities
@@ -1395,11 +1378,6 @@ class MemoHubEngine:
                 prompt_text = f"[profile:{profile.subject_id}] {profile_text}"
                 tok = estimate_tokens(prompt_text) + 4
                 if used_tokens + tok <= req.budget_tokens:
-                    profile_uri = (
-                        f"mem://personal/{profile.subject_id}/profile/persona.md"
-                        if is_personal
-                        else None
-                    )
                     evidence_entries.append(
                         _ReflectEvidence(
                             index=len(evidence_entries) + 1,
@@ -1407,6 +1385,7 @@ class MemoHubEngine:
                             prompt_text=prompt_text,
                             excerpt=profile_text[:240],
                             visibility=profile_vis,
+                            subject_id=profile.subject_id,
                             uri_path=profile_uri,
                         )
                     )
@@ -1432,6 +1411,7 @@ class MemoHubEngine:
                     prompt_text=prompt_text,
                     excerpt=f"{slot.slot_key} = {val_json}"[:240],
                     visibility=slot.visibility,
+                    subject_id=slot.subject_id,
                     slot_key=slot.slot_key,
                     source_id=slot.source_id,
                     uri_path=slot.uri_path,
@@ -1447,8 +1427,9 @@ class MemoHubEngine:
 
         # 1c. Recalled L1 facts, light-graph neighbors, and L2 observations
         included_memory_items: list[MemoryItem] = []
+        included_recall_indices: list[int] = []
         included_any_observation = False
-        for item in collected_items:
+        for item_pos, item in enumerate(collected_items):
             kind: Literal["memory", "observation"] = (
                 "observation" if item.layer == MemoryLayer.L2_OBSERVATION else "memory"
             )
@@ -1467,6 +1448,7 @@ class MemoHubEngine:
                     prompt_text=prompt_text,
                     excerpt=item.text.strip()[:240],
                     visibility=item.visibility,
+                    subject_id=item.user_id,
                     memory_id=item.id,
                     uri_path=item.uri_path,
                     restricted_bucket=(
@@ -1480,13 +1462,22 @@ class MemoHubEngine:
             )
             used_tokens += tok
             included_memory_items.append(item)
+            if item_pos < recall_item_count:
+                included_recall_indices.append(item_pos)
             if kind == "observation":
                 included_any_observation = True
 
+        # Compute hops_executed strictly from evidence items that survived budget_tokens
+        hops_executed = 0
+        if recall_resp.graph_expanded_count > 0 and (
+            len(included_recall_indices) > seed_item_count
+            or any(idx >= seed_item_count for idx in included_recall_indices)
+        ):
+            hops_executed = min(req.max_hops, 2)
         if req.max_hops >= 2 and included_any_observation:
             hops_executed = max(hops_executed, 2)
 
-        # 1d. Hop-3 bounded L0 provenance drill-down (top 3 included memory items, <=1 source each)
+        # 1d. Hop-3 bounded L0 provenance drill-down (SQL-ACL-enforced get_provenance + uri_prefix)
         if req.max_hops == 3 and included_memory_items:
             seen_source_ids: set[str] = set()
             added_any_source = False
@@ -1502,22 +1493,27 @@ class MemoHubEngine:
                         continue
                     if src.trust_level == "untrusted":
                         continue
-                    if src.visibility == Visibility.PRIVATE and src.subject_id != ctx.user_id:
-                        continue
-                    if src.visibility == Visibility.AGENT and src.agent_id != ctx.agent_id:
-                        continue
-                    if (
-                        src.visibility == Visibility.RESTRICTED
-                        and item.visibility != Visibility.RESTRICTED
-                        and "admin" not in ctx.roles
-                    ):
-                        continue
                     if (
                         req.filters is not None
                         and req.filters.visibilities is not None
                         and src.visibility not in req.filters.visibilities
                     ):
                         continue
+                    raw_hint = (src.uri_hint or "").strip()
+                    if raw_hint:
+                        try:
+                            src_uri = self.projector.normalize_uri(raw_hint)
+                        except InvalidInputError:
+                            continue
+                    else:
+                        src_uri = item.uri_path
+                    if norm_uri_prefix is not None and norm_uri_prefix != "mem://":
+                        try:
+                            norm_src_uri = self.projector.normalize_uri(src_uri)
+                        except InvalidInputError:
+                            continue
+                        if not UriProjector._match_scope(norm_uri_prefix, norm_src_uri):
+                            continue
                     compact_src = " ".join(src.content.split())
                     if not compact_src:
                         continue
@@ -1536,8 +1532,8 @@ class MemoHubEngine:
                         continue
                     src_restricted_bucket: str | None = None
                     if src.visibility == Visibility.RESTRICTED:
-                        if src.uri_hint and src.uri_hint.strip():
-                            src_restricted_bucket = normalize_restricted_uri_bucket(src.uri_hint)
+                        if raw_hint:
+                            src_restricted_bucket = normalize_restricted_uri_bucket(src_uri)
                         else:
                             src_restricted_bucket = _item_restricted_bucket(item)
                     evidence_entries.append(
@@ -1547,9 +1543,10 @@ class MemoHubEngine:
                             prompt_text=prompt_text,
                             excerpt=src_excerpt,
                             visibility=src.visibility,
+                            subject_id=src.subject_id,
                             memory_id=item.id,
                             source_id=src.id,
-                            uri_path=src.uri_hint or item.uri_path,
+                            uri_path=src_uri,
                             restricted_bucket=src_restricted_bucket,
                             agent_id=src.agent_id if src.visibility == Visibility.AGENT else None,
                         )
@@ -1568,7 +1565,7 @@ class MemoHubEngine:
                 answer="No authorized memory evidence found for this query.",
                 citations=[],
                 evidence_count=0,
-                hops_executed=hops_executed,
+                hops_executed=0,
                 saved_observation_id=None,
                 review_id=None,
                 used_tokens_estimate=0,
@@ -1576,15 +1573,17 @@ class MemoHubEngine:
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             )
 
-        # Capture subject erasure epochs prior to LLM await when write-back is requested
+        # Capture subject erasure epochs across ALL evidence subjects prior to LLM await
+        derived_subjects_set: set[str] = {
+            ev.subject_id.strip()
+            for ev in evidence_entries
+            if isinstance(ev.subject_id, str) and ev.subject_id.strip()
+        }
         captured_epochs: dict[str, tuple[int, int]] = {}
         if req.save_as_observation:
-            involved_subjects = {ctx.user_id}
+            involved_subjects = {ctx.user_id} | derived_subjects_set
             if req.subject_id:
                 involved_subjects.add(req.subject_id)
-            for ev in evidence_entries:
-                if ev.memory_item is not None and ev.memory_item.user_id:
-                    involved_subjects.add(ev.memory_item.user_id)
             captured_epochs = self.worker.capture_subject_epochs(
                 ctx.tenant_id, space_id, involved_subjects
             )
@@ -1654,7 +1653,7 @@ class MemoHubEngine:
             next(iter(restricted_buckets))
             if (target_visibility == Visibility.RESTRICTED and len(restricted_buckets) == 1)
             else (
-                normalize_restricted_uri_bucket(req.uri_prefix or "mem://")
+                normalize_restricted_uri_bucket(norm_uri_prefix or "mem://")
                 if target_visibility == Visibility.RESTRICTED
                 else "mem://"
             )
@@ -1687,9 +1686,7 @@ class MemoHubEngine:
             if not await self.repo.can_write_space(ctx, space_id):
                 raise PermissionError(f"Write access denied for team space {space_id!r}")
         elif target_visibility == Visibility.RESTRICTED:
-            await self._assert_restricted_bucket_writable(
-                ctx, space_id, target_bucket_uri, obs_uri, owner_scope
-            )
+            await self._assert_restricted_bucket_writable(ctx, space_id, obs_uri, owner_scope)
 
         # 3.3 WriteGuard sanitization / prompt-injection block
         guarded = self.guard.inspect_and_redact(answer_text)
@@ -1708,35 +1705,83 @@ class MemoHubEngine:
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             )
 
-        same_bucket_parents: list[MemoryItem] = []
-        seen_parent_ids: set[str] = set()
+        # Complete lineage collection across ALL fed evidence for GDPR erasure closure
+        all_fed_memory_ids_set: set[str] = set()
+        all_source_ids: list[str] = []
+        seen_all_src_ids: set[str] = set()
+        same_bucket_l1_parents: list[MemoryItem] = []
+        seen_l1_parent_ids: set[str] = set()
+        has_cross_bucket_memory_item = False
+
         for ev in evidence_entries:
+            if ev.source_id and ev.source_id not in seen_all_src_ids:
+                seen_all_src_ids.add(ev.source_id)
+                all_source_ids.append(ev.source_id)
             m = ev.memory_item
-            if m is None or m.id in seen_parent_ids:
+            if m is None:
                 continue
-            if m.status != MemoryStatus.ACTIVE or m.valid_to is not None:
-                continue
-            if m.visibility != target_visibility:
-                continue
+            all_fed_memory_ids_set.add(m.id)
+            raw_parent_ids = m.attrs.get("parent_memory_ids")
+            if isinstance(raw_parent_ids, list):
+                for pid in raw_parent_ids:
+                    if isinstance(pid, str) and pid.strip():
+                        all_fed_memory_ids_set.add(pid.strip())
+            for sid in m.source_ids:
+                if sid and sid not in seen_all_src_ids:
+                    seen_all_src_ids.add(sid)
+                    all_source_ids.append(sid)
+
             p_scope = compute_entity_owner_scope(
                 m.visibility,
                 user_id=m.user_id,
                 agent_id=m.agent_id,
                 uri_path=m.uri_path,
             )
-            if p_scope == owner_scope:
-                seen_parent_ids.add(m.id)
-                same_bucket_parents.append(m)
+            if m.layer == MemoryLayer.L2_OBSERVATION and m.visibility == Visibility.RESTRICTED:
+                item_scope = f"uri:{_item_restricted_bucket(m)}"
+            else:
+                item_scope = p_scope
+            if m.visibility != target_visibility or item_scope != owner_scope:
+                has_cross_bucket_memory_item = True
+            if (
+                m.layer == MemoryLayer.L1_FACT
+                and m.status == MemoryStatus.ACTIVE
+                and m.valid_to is None
+                and m.visibility == target_visibility
+                and p_scope == owner_scope
+                and m.id not in seen_l1_parent_ids
+            ):
+                seen_l1_parent_ids.add(m.id)
+                same_bucket_l1_parents.append(m)
 
-        same_bucket_parent_ids = sorted(p.id for p in same_bucket_parents)
-        parent_source_pairs = [
-            (p.id, sid) for p in same_bucket_parents for sid in p.source_ids if sid
-        ]
-        unique_source_ids = list(dict.fromkeys(sid for _, sid in parent_source_pairs))
+        l1_parent_id_set = {p.id for p in same_bucket_l1_parents}
+        all_fed_memory_ids = sorted(all_fed_memory_ids_set)
+        derived_subjects = sorted(derived_subjects_set)
+        can_use_dream_commit = (
+            bool(same_bucket_l1_parents)
+            and not has_cross_bucket_memory_item
+            and all_fed_memory_ids_set.issubset(l1_parent_id_set)
+        )
+
+        parent_source_pairs: list[tuple[str, str]] = []
+        paired_src_ids: set[str] = set()
+        for p in same_bucket_l1_parents:
+            for sid in p.source_ids:
+                if sid and sid not in paired_src_ids:
+                    paired_src_ids.add(sid)
+                    parent_source_pairs.append((p.id, sid))
+        for sid in all_source_ids:
+            if sid not in paired_src_ids:
+                paired_src_ids.add(sid)
+                parent_source_pairs.append(("", sid))
+
         obs_attrs: dict[str, Any] = {
             "bucket_scope": owner_scope,
             "reflect_query": query,
-            "parent_memory_ids": same_bucket_parent_ids,
+            "parent_memory_ids": (
+                sorted(l1_parent_id_set) if can_use_dream_commit else all_fed_memory_ids
+            ),
+            "derived_from_subjects": derived_subjects,
             "decay_weight": 1.0,
         }
         now = utc_now()
@@ -1768,6 +1813,7 @@ class MemoHubEngine:
                 uri_path=obs_uri,
                 target_key=content_hash,
                 payload={
+                    "memory_id": obs_id,
                     "text": sanitized_answer,
                     "summary_l0": sanitized_answer[:80],
                     "fact_type": FactType.WORLD.value,
@@ -1778,7 +1824,7 @@ class MemoHubEngine:
                     "valid_from": now.isoformat(),
                     "mentioned_at": now.isoformat(),
                     "confidence": synthesis.confidence,
-                    "source_ids": unique_source_ids,
+                    "source_ids": all_source_ids,
                     "attrs": obs_attrs,
                     "reflect_query": query,
                     "extractor_model": getattr(self.router, "model_name", self.cfg.llm_model),
@@ -1823,8 +1869,8 @@ class MemoHubEngine:
             )
 
         mentioned_at = (
-            max(_normalize_utc(p.mentioned_at) for p in same_bucket_parents)
-            if same_bucket_parents
+            max(_normalize_utc(p.mentioned_at) for p in same_bucket_l1_parents)
+            if same_bucket_l1_parents
             else now
         )
         obs_item = MemoryItem(
@@ -1845,17 +1891,17 @@ class MemoHubEngine:
             recorded_at=now,
             mentioned_at=mentioned_at,
             confidence=synthesis.confidence,
-            proof_count=max(1, len(same_bucket_parents)),
+            proof_count=max(1, len(same_bucket_l1_parents)),
             status=MemoryStatus.ACTIVE,
-            source_ids=unique_source_ids,
+            source_ids=all_source_ids,
             extractor_model=getattr(self.router, "model_name", self.cfg.llm_model),
             prompt_version=self.cfg.prompt_version,
             version=1,
         )
 
         saved_obs_id: str | None = None
-        if same_bucket_parents:
-            expected_parent_versions = {p.id: int(p.version) for p in same_bucket_parents}
+        if can_use_dream_commit:
+            expected_parent_versions = {p.id: int(p.version) for p in same_bucket_l1_parents}
             committed = await self.repo.commit_dream_observation(
                 ctx,
                 obs_item,
@@ -2570,11 +2616,37 @@ class MemoHubEngine:
             )
             raw_attrs = rev.payload.get("attrs")
             item_attrs = dict(raw_attrs) if isinstance(raw_attrs, dict) else {}
-            id_prefix = "obs" if item_layer == MemoryLayer.L2_OBSERVATION else "mem"
-            memory_id = f"{id_prefix}_{uuid.uuid4().hex[:12]}"
             uri_path = str(rev.payload.get("uri_path") or rev.uri_path or "")
-            if not uri_path:
-                uri_path = f"mem://team/{space_id}/experiences/{memory_id}.md"
+            if item_layer == MemoryLayer.L2_OBSERVATION:
+                raw_mid = rev.payload.get("memory_id")
+                if (
+                    isinstance(raw_mid, str)
+                    and _OBS_ID_RE.fullmatch(raw_mid) is not None
+                    and await self.repo.get_memory(ctx, raw_mid) is None
+                ):
+                    memory_id = raw_mid
+                else:
+                    memory_id = f"obs_{uuid.uuid4().hex[:12]}"
+                if not uri_path or not uri_path.endswith(f"/{memory_id}.md"):
+                    bucket_hint = "mem://"
+                    if rev.visibility == Visibility.RESTRICTED and uri_path:
+                        bucket_hint = normalize_restricted_uri_bucket(uri_path)
+                        if bucket_hint == "mem://observations":
+                            bucket_hint = "mem://"
+                        elif bucket_hint.endswith("/observations"):
+                            bucket_hint = bucket_hint[: -len("/observations")] or "mem://"
+                    uri_path = build_observation_uri(
+                        space_id,
+                        rev.visibility,
+                        user_id=rev.subject_id,
+                        agent_id=rev.submitted_agent_id or ctx.agent_id,
+                        uri_path=bucket_hint,
+                        obs_id=memory_id,
+                    )
+            else:
+                memory_id = f"mem_{uuid.uuid4().hex[:12]}"
+                if not uri_path:
+                    uri_path = f"mem://team/{space_id}/experiences/{memory_id}.md"
             materialized_item = MemoryItem(
                 id=memory_id,
                 tenant_id=ctx.tenant_id,

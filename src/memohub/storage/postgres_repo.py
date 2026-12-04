@@ -153,6 +153,101 @@ def _acl_clause(ctx: RequestContext, write: bool = False) -> tuple[str, list[Any
     return sql, params
 
 
+def _source_acl_clause(ctx: RequestContext) -> tuple[str, list[Any]]:
+    """Build 4-tier SQL READ ACL predicate for memory_sources s joined with memory_items m."""
+    is_admin = 1 if "admin" in ctx.roles else 0
+    personal_space_id = f"personal:{ctx.user_id}"
+    src_uri_expr = (
+        "CASE "
+        "WHEN NULLIF(BTRIM(s.uri_hint), '') IS NULL THEN m.uri_path "
+        "WHEN LEFT(LOWER(BTRIM(s.uri_hint)), 6) = 'mem://' THEN BTRIM(s.uri_hint) "
+        "ELSE 'mem://' || LTRIM(BTRIM(s.uri_hint), '/') "
+        "END"
+    )
+    uri_match_sql = _pg_uri_prefix_match_sql(src_uri_expr)
+    sql = f"""(
+        NOT EXISTS (
+            SELECT 1 FROM spaces sp
+            WHERE sp.tenant_id = s.tenant_id AND sp.id = s.space_id
+              AND sp.kind = 'personal' AND sp.owner_id != %s
+        )
+        AND (
+            EXISTS (
+                SELECT 1 FROM spaces sp
+                WHERE sp.tenant_id = s.tenant_id AND sp.id = s.space_id
+            )
+            OR LEFT(s.space_id, 9) != 'personal:'
+            OR s.space_id = %s
+        )
+        AND (
+            (s.visibility = 'private' AND s.subject_id = %s)
+            OR (s.visibility = 'agent' AND s.agent_id = %s)
+            OR (
+                s.visibility = 'team' AND (
+                    CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM spaces sp
+                            WHERE sp.tenant_id = s.tenant_id AND sp.id = s.space_id
+                              AND sp.kind = 'personal'
+                        ) THEN EXISTS (
+                            SELECT 1 FROM spaces sp
+                            WHERE sp.tenant_id = s.tenant_id AND sp.id = s.space_id
+                              AND sp.owner_id = %s
+                        )
+                        WHEN (
+                            NOT EXISTS (
+                                SELECT 1 FROM spaces sp
+                                WHERE sp.tenant_id = s.tenant_id AND sp.id = s.space_id
+                            )
+                            AND LEFT(s.space_id, 9) = 'personal:'
+                        ) THEN (s.space_id = %s)
+                        ELSE (
+                            %s = 1
+                            OR EXISTS (
+                                SELECT 1 FROM spaces sp
+                                WHERE sp.tenant_id = s.tenant_id AND sp.id = s.space_id
+                                  AND sp.owner_id = %s
+                            )
+                            OR EXISTS (
+                                SELECT 1 FROM memory_acl a
+                                WHERE a.tenant_id = s.tenant_id AND a.space_id = s.space_id
+                                  AND a.principal_id = %s
+                                  AND a.permission IN ('read', 'write', 'admin')
+                            )
+                        )
+                    END
+                )
+            )
+            OR (
+                s.visibility = 'restricted' AND (
+                    %s = 1
+                    OR EXISTS (
+                        SELECT 1 FROM memory_acl a
+                        WHERE a.tenant_id = s.tenant_id AND a.space_id = s.space_id
+                          AND a.principal_id = %s
+                          AND a.permission IN ('read', 'write', 'admin')
+                          AND {uri_match_sql}
+                    )
+                )
+            )
+        )
+    )"""
+    params: list[Any] = [
+        ctx.user_id,
+        personal_space_id,
+        ctx.user_id,
+        ctx.agent_id,
+        ctx.user_id,
+        personal_space_id,
+        is_admin,
+        ctx.user_id,
+        ctx.user_id,
+        is_admin,
+        ctx.user_id,
+    ]
+    return sql, params
+
+
 def _temporal_clause(as_of: datetime | None) -> tuple[str, list[Any]]:
     if as_of is None:
         return "m.status = 'active' AND m.valid_to IS NULL", []
@@ -1582,6 +1677,7 @@ class PostgresRepository(StorageRepository):
         self, ctx: RequestContext, memory_id: str
     ) -> list[MemorySource]:
         acl_sql, acl_params = _acl_clause(ctx)
+        src_acl_sql, src_acl_params = _source_acl_clause(ctx)
         async with self._tenant_tx(ctx.tenant_id) as cur:
             await cur.execute(
                 f"""
@@ -1598,15 +1694,20 @@ class PostgresRepository(StorageRepository):
                 return []
 
             await cur.execute(
-                """
+                f"""
                 SELECT s.*
                 FROM memory_sources s
                 JOIN memory_provenance p
                   ON p.source_id = s.id AND p.tenant_id = s.tenant_id
-                WHERE p.tenant_id = %s AND p.memory_id = %s AND s.deleted_at IS NULL
+                JOIN memory_items m
+                  ON m.id = p.memory_id AND m.tenant_id = p.tenant_id
+                WHERE p.tenant_id = %s AND p.memory_id = %s
+                  AND m.status != 'deleted'
+                  AND s.deleted_at IS NULL
+                  AND {src_acl_sql}
                 ORDER BY s.occurred_at ASC, s.created_at ASC, s.id ASC
                 """,
-                (ctx.tenant_id, memory_id),
+                [ctx.tenant_id, memory_id, *src_acl_params],
             )
             rows = await cur.fetchall()
             return [_row_to_source(r) for r in rows]
@@ -1962,20 +2063,38 @@ class PostgresRepository(StorageRepository):
             source_derived_params.append(subject_id)
             if space_id is not None:
                 source_derived_params.append(space_id)
+            source_derived_params.append(subject_id)
             await cur.execute(
                 f"""
                 SELECT m.id
                 FROM memory_items m
                 WHERE m.tenant_id = %s
                   AND m.layer = 'L2_observation'{derived_filter}
-                  AND EXISTS (
-                      SELECT 1
-                      FROM memory_provenance p
-                      JOIN memory_sources s
-                        ON s.tenant_id = p.tenant_id AND s.id = p.source_id
-                      WHERE p.tenant_id = m.tenant_id
-                        AND p.memory_id = m.id
-                        AND s.subject_id = %s{source_erasure_filter}
+                  AND (
+                      EXISTS (
+                          SELECT 1
+                          FROM memory_provenance p
+                          JOIN memory_sources s
+                            ON s.tenant_id = p.tenant_id AND s.id = p.source_id
+                          WHERE p.tenant_id = m.tenant_id
+                            AND p.memory_id = m.id
+                            AND s.subject_id = %s{source_erasure_filter}
+                      )
+                      OR (
+                          jsonb_typeof(m.attrs_json -> 'derived_from_subjects') = 'array'
+                          AND EXISTS (
+                              SELECT 1 FROM jsonb_array_elements_text(
+                                  CASE
+                                      WHEN jsonb_typeof(
+                                          m.attrs_json -> 'derived_from_subjects'
+                                      ) = 'array'
+                                      THEN m.attrs_json -> 'derived_from_subjects'
+                                      ELSE '[]'::jsonb
+                                  END
+                              ) AS je(val)
+                              WHERE je.val = %s
+                          )
+                      )
                   )
                 """,
                 source_derived_params,
@@ -4456,6 +4575,34 @@ class PostgresRepository(StorageRepository):
         authorized = await cur.fetchone()
         if authorized is None:
             raise PermissionError("Write ACL denied for restricted dream observation")
+
+    async def assert_restricted_observation_writable(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        obs_uri: str,
+        bucket_scope: str,
+    ) -> None:
+        """Verify caller holds SQL WRITE/ADMIN ACL on both obs_uri and its restricted bucket."""
+        if "admin" in ctx.roles:
+            return
+        bucket_uri = (
+            bucket_scope.removeprefix("uri:")
+            if isinstance(bucket_scope, str) and bucket_scope.startswith("uri:")
+            else _normalize_observation_restricted_bucket(obs_uri)
+        )
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            space_row = await self._fetch_space_write_row(cur, ctx, space_id)
+            is_personal_space = (
+                space_row is not None and space_row["kind"] == SpaceKind.PERSONAL.value
+            ) or (space_row is None and space_id.startswith("personal:"))
+            if is_personal_space and not eval_space_write_access(ctx, space_id, space_row):
+                raise PermissionError(
+                    f"Observation write ACL denied for personal space {space_id!r}"
+                )
+            await self._assert_restricted_dream_writable(
+                cur, ctx, space_id, obs_uri, bucket_uri
+            )
 
     async def list_active_l1_for_dream(
         self,

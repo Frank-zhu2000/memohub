@@ -593,6 +593,18 @@ def test_reflect_rest_validation_as_of_cutoff_and_empty_space(tmp_path: Path) ->
                     ).status_code
                     == 422
                 )
+                assert (
+                    client.post(
+                        "/v1/spaces/team:eng/reflect",
+                        headers=alice_headers,
+                        json={
+                            "query": "anything",
+                            "as_of": t_cutoff.isoformat(),
+                            "save_as_observation": True,
+                        },
+                    ).status_code
+                    == 422
+                )
 
                 # 2. Empty space -> clean empty-evidence response, zero LLM call, zero DB write
                 empty_r = client.post(
@@ -1029,14 +1041,23 @@ def test_reflect_save_as_observation_privacy_guard_review_policy_and_dream_coexi
                 assert _count_rows(db_path, "review_queue") == reviews_before + 1
 
                 # Approving that review item materializes a genuine L2_OBSERVATION
+                # with aligned obs_id == uri_path filename stem!
+                queued_review = client.portal.call(
+                    engine.get_review, alice_ctx, "team:eng", rev_body["review_id"]
+                )
+                assert queued_review is not None
+                queued_obs_id = queued_review.payload["memory_id"]
                 approved = client.portal.call(
                     engine.approve_review, alice_ctx, "team:eng", rev_body["review_id"]
                 )
                 assert approved is not None
                 assert approved.status == ReviewStatus.APPROVED
                 mat_id = approved.snapshot["applied_target_id"]
+                assert mat_id == queued_obs_id
                 mat_item = client.portal.call(engine.get_memory, bob_ctx, mat_id)
                 assert mat_item is not None
+                assert mat_item.id == queued_obs_id
+                assert mat_item.uri_path.endswith(f"/{mat_item.id}.md")
                 assert mat_item.layer == MemoryLayer.L2_OBSERVATION
                 assert mat_item.visibility == Visibility.TEAM
 
@@ -1322,6 +1343,555 @@ async def test_reflect_rejects_blank_query_and_invalid_subject_id(tmp_path: Path
                     visibility=Visibility.PRIVATE,
                 ),
             )
+    finally:
+        await engine.stop()
+        await repo.close()
+
+
+async def test_reflect_hop3_source_acl_blocks_cross_bucket_and_enforces_uri_prefix(
+    tmp_path: Path,
+) -> None:
+    """Critical #1: Hop-3 provenance enforces SQL 4-tier ACL on sources + uri_prefix scoping."""
+    engine, repo, router, _ = _build_engine(tmp_path, db_name="crit1.db", mode="team")
+    await repo.init_schema()
+    alice = RequestContext(tenant_id="t_c1", user_id="alice", agent_id="agent_a", roles=["member"])
+    admin = RequestContext(tenant_id="t_c1", user_id="boss", agent_id="agent_adm", roles=["admin"])
+    try:
+        await repo.ensure_space(
+            admin,
+            SpaceRecord(
+                id="team:eng",
+                tenant_id="t_c1",
+                kind=SpaceKind.TEAM,
+                owner_id="boss",
+                default_visibility=Visibility.TEAM,
+            ),
+        )
+        # Alice holds leaf-only READ on sec/a.md
+        await engine.grant_acl(
+            admin,
+            "team:eng",
+            AclGrantRequest(
+                principal_id="alice",
+                resource_uri_prefix="mem://team/eng/sec/a.md",
+                permission=AclPermission.READ,
+            ),
+        )
+        # Seed Team profile (uri_path=None) so we verify non-root uri_prefix excludes it!
+        await engine.update_profile(
+            admin,
+            "team:eng",
+            "alice",
+            ProfileUpdateRequest(static_facts=["TEAM_PROFILE_OUT_OF_URI_SCOPE"]),
+        )
+
+        src_legal = MemorySource(
+            id="src_c1_legal",
+            tenant_id="t_c1",
+            space_id="team:eng",
+            subject_id="boss",
+            content="CROSS_BUCKET_LEGAL_SECRET NDA penalty details",
+            content_hash="h_c1_legal",
+            visibility=Visibility.RESTRICTED,
+            uri_hint="mem://team/eng/legal/contract.md",
+            occurred_at=datetime(2026, 4, 1, 8, 0, tzinfo=UTC),
+        )
+        src_sib = MemorySource(
+            id="src_c1_sib",
+            tenant_id="t_c1",
+            space_id="team:eng",
+            subject_id="boss",
+            content="SIBLING_LEAF_SEC_B_SECRET sibling details",
+            content_hash="h_c1_sib",
+            visibility=Visibility.RESTRICTED,
+            uri_hint="mem://team/eng/sec/b.md",
+            occurred_at=datetime(2026, 4, 1, 9, 0, tzinfo=UTC),
+        )
+        src_sec_a = MemorySource(
+            id="src_c1_sec_a",
+            tenant_id="t_c1",
+            space_id="team:eng",
+            subject_id="boss",
+            content="AUTHORIZED_SEC_A_TRANSCRIPT safe summary",
+            content_hash="h_c1_sec_a",
+            visibility=Visibility.RESTRICTED,
+            uri_hint="mem://team/eng/sec/a.md",
+            occurred_at=datetime(2026, 4, 1, 10, 0, tzinfo=UTC),
+        )
+        for src in (src_legal, src_sib, src_sec_a):
+            await repo.save_source(admin, src)
+
+        # Attach ALL 3 sources to sec/a.md (earlier unauthorized sources appear first in order!)
+        sec_item = await _seed_memory(
+            repo,
+            admin,
+            item_id="mem_c1_sec_a",
+            space_id="team:eng",
+            user_id="boss",
+            visibility=Visibility.RESTRICTED,
+            uri_path="mem://team/eng/sec/a.md",
+            text="AuditGate sec/a compliance finding",
+            source_ids=[src_legal.id, src_sib.id, src_sec_a.id],
+        )
+
+        # Alice queries with max_hops=3 and uri_prefix="mem://team/eng/sec/"
+        router.reflect_calls.clear()
+        alice_resp = await engine.reflect(
+            alice,
+            "team:eng",
+            ReflectRequest(
+                query="AuditGate compliance",
+                uri_prefix="mem://team/eng/sec/",
+                max_hops=3,
+                include_profile=True,
+            ),
+        )
+        fed_text = " ".join(txt for _, txt in router.reflect_calls[-1][1])
+        assert "AUTHORIZED_SEC_A_TRANSCRIPT" in fed_text
+        assert "CROSS_BUCKET_LEGAL_SECRET" not in fed_text
+        assert "SIBLING_LEAF_SEC_B_SECRET" not in fed_text
+        assert "TEAM_PROFILE_OUT_OF_URI_SCOPE" not in fed_text
+        assert all(c.kind != "profile" for c in alice_resp.citations)
+        src_cites = [c for c in alice_resp.citations if c.kind == "source"]
+        assert len(src_cites) == 1
+        assert src_cites[0].source_id == src_sec_a.id
+        assert src_cites[0].memory_id == sec_item.id
+
+        # Admin queries with uri_prefix="mem://team/eng/sec/": legal/ source is outside uri_prefix!
+        router.reflect_calls.clear()
+        admin_resp = await engine.reflect(
+            admin,
+            "team:eng",
+            ReflectRequest(
+                query="AuditGate compliance",
+                uri_prefix="mem://team/eng/sec/",
+                max_hops=3,
+                include_profile=True,
+            ),
+        )
+        admin_fed = " ".join(txt for _, txt in router.reflect_calls[-1][1])
+        assert "CROSS_BUCKET_LEGAL_SECRET" not in admin_fed
+        assert "TEAM_PROFILE_OUT_OF_URI_SCOPE" not in admin_fed
+        assert all(c.source_id != src_legal.id for c in admin_resp.citations)
+    finally:
+        await engine.stop()
+        await repo.close()
+
+
+async def test_reflect_restricted_write_acl_blocks_leaf_escalation_and_allows_slot_only_dir_writer(
+    tmp_path: Path,
+) -> None:
+    """Critical #2: leaf WRITE cannot escalate to sec/observations/; dir WRITE works w/ 0 L1."""
+    engine, repo, _, _ = _build_engine(tmp_path, db_name="crit2.db", mode="team")
+    await repo.init_schema()
+    bob = RequestContext(tenant_id="t_c2", user_id="bob", agent_id="agent_b", roles=["member"])
+    carol = RequestContext(tenant_id="t_c2", user_id="carol", agent_id="agent_c", roles=["member"])
+    admin = RequestContext(tenant_id="t_c2", user_id="boss", agent_id="agent_adm", roles=["admin"])
+    try:
+        await repo.ensure_space(
+            admin,
+            SpaceRecord(
+                id="team:eng",
+                tenant_id="t_c2",
+                kind=SpaceKind.TEAM,
+                owner_id="boss",
+                default_visibility=Visibility.TEAM,
+                config={"review_policy": ReviewPolicy.NONE.value},
+            ),
+        )
+        # Bob holds leaf-only WRITE on mem://team/eng/sec/my_note.md
+        await engine.grant_acl(
+            admin,
+            "team:eng",
+            AclGrantRequest(
+                principal_id="bob",
+                resource_uri_prefix="mem://team/eng/sec/my_note.md",
+                permission=AclPermission.WRITE,
+            ),
+        )
+        # Carol holds directory WRITE on mem://team/eng/sec/
+        await engine.grant_acl(
+            admin,
+            "team:eng",
+            AclGrantRequest(
+                principal_id="carol",
+                resource_uri_prefix="mem://team/eng/sec/",
+                permission=AclPermission.WRITE,
+            ),
+        )
+
+        # (a) Bob has a single restricted L1 fact at my_note.md: MUST get 403 trying to save obs!
+        await _seed_memory(
+            repo,
+            admin,
+            item_id="mem_c2_leaf",
+            space_id="team:eng",
+            user_id="bob",
+            visibility=Visibility.RESTRICTED,
+            uri_path="mem://team/eng/sec/my_note.md",
+            text="VaultKey rotation schedule for my_note",
+        )
+        with pytest.raises(PermissionError):
+            await engine.reflect(
+                bob,
+                "team:eng",
+                ReflectRequest(
+                    query="VaultKey rotation",
+                    include_profile=False,
+                    save_as_observation=True,
+                    visibility=Visibility.RESTRICTED,
+                ),
+            )
+        # Even under review_policy=team_and_restricted, Bob MUST NOT enqueue restricted review!
+        await repo.update_space_config(
+            admin, "team:eng", {"review_policy": ReviewPolicy.TEAM_AND_RESTRICTED.value}
+        )
+        with pytest.raises(PermissionError):
+            await engine.reflect(
+                bob,
+                "team:eng",
+                ReflectRequest(
+                    query="VaultKey rotation",
+                    include_profile=False,
+                    save_as_observation=True,
+                    visibility=Visibility.RESTRICTED,
+                ),
+            )
+
+        # (b) Clean restricted bucket mem://team/eng/vault/ with ONLY an L2_observation (0 L1!)
+        await repo.update_space_config(
+            admin, "team:eng", {"review_policy": ReviewPolicy.NONE.value}
+        )
+        await engine.grant_acl(
+            admin,
+            "team:eng",
+            AclGrantRequest(
+                principal_id="carol",
+                resource_uri_prefix="mem://team/eng/vault/",
+                permission=AclPermission.WRITE,
+            ),
+        )
+        await _seed_memory(
+            repo,
+            admin,
+            item_id="obs_c2_vault_only",
+            space_id="team:eng",
+            user_id="boss",
+            layer=MemoryLayer.L2_OBSERVATION,
+            visibility=Visibility.RESTRICTED,
+            uri_path="mem://team/eng/vault/observations/obs_c2_vault_only.md",
+            text="VaultPolicy zero L1 facts bucket observation",
+            attrs={"bucket_scope": "uri:mem://team/eng/vault"},
+        )
+        carol_resp = await engine.reflect(
+            carol,
+            "team:eng",
+            ReflectRequest(
+                query="VaultPolicy",
+                uri_prefix="mem://team/eng/vault/",
+                include_profile=False,
+                save_as_observation=True,
+                visibility=Visibility.RESTRICTED,
+            ),
+        )
+        assert carol_resp.saved_observation_id is not None
+        saved_carol = await engine.get_memory(carol, carol_resp.saved_observation_id)
+        assert saved_carol is not None
+        assert saved_carol.visibility == Visibility.RESTRICTED
+        assert saved_carol.uri_path.startswith("mem://team/eng/vault/observations/")
+    finally:
+        await engine.stop()
+        await repo.close()
+
+
+async def test_reflect_gdpr_cross_user_downgrade_erasure_as_of_422_and_l1_only_parents(
+    tmp_path: Path,
+) -> None:
+    """Critical #3: as_of+save=422; cross-user downgrade/slot GDPR closure; L1-only parents."""
+    engine, repo, _, _ = _build_engine(tmp_path, db_name="crit3.db", mode="team")
+    await repo.init_schema()
+    alice = RequestContext(tenant_id="t_c3", user_id="alice", agent_id="agent_a", roles=["owner"])
+    bob = RequestContext(tenant_id="t_c3", user_id="bob", agent_id="agent_b", roles=["member"])
+    admin = RequestContext(tenant_id="t_c3", user_id="boss", agent_id="agent_adm", roles=["admin"])
+    try:
+        await repo.ensure_space(
+            alice,
+            SpaceRecord(
+                id="team:eng",
+                tenant_id="t_c3",
+                kind=SpaceKind.TEAM,
+                owner_id="alice",
+                default_visibility=Visibility.TEAM,
+                config={"review_policy": ReviewPolicy.NONE.value},
+            ),
+        )
+        await engine.grant_acl(
+            alice,
+            "team:eng",
+            AclGrantRequest(
+                principal_id="bob",
+                resource_uri_prefix="mem://team/eng/",
+                permission=AclPermission.WRITE,
+            ),
+        )
+
+        # 1. Historical as_of + save_as_observation=True MUST fail with InvalidInputError (422)
+        with pytest.raises(InvalidInputError):
+            await engine.reflect(
+                alice,
+                "team:eng",
+                ReflectRequest(
+                    query="anything",
+                    as_of=datetime(2026, 1, 1, tzinfo=UTC),
+                    save_as_observation=True,
+                ),
+            )
+
+        # 2. Bob downgrades Alice's sourceless TEAM slot to Bob's PRIVATE observation ->
+        #    erasing Alice wipes Bob's derived observation while keeping Bob's own L1 intact!
+        await engine.upsert_slot(
+            alice,
+            "team:eng",
+            "alice.quota",
+            SlotUpsertRequest(value="gold-tier", visibility=Visibility.TEAM),
+        )
+        bob_own = await _seed_memory(
+            repo,
+            bob,
+            item_id="mem_c3_bob_own",
+            space_id="team:eng",
+            user_id="bob",
+            visibility=Visibility.PRIVATE,
+            uri_path="mem://private/bob/own.md",
+            text="Unrelated Bob independent note",
+        )
+        bob_slot_reflect = await engine.reflect(
+            bob,
+            "team:eng",
+            ReflectRequest(
+                query="gold-tier quota",
+                include_profile=False,
+                include_slots=True,
+                filters=RecallFilters(visibilities=[Visibility.TEAM]),
+                save_as_observation=True,
+                visibility=Visibility.PRIVATE,
+            ),
+        )
+        assert bob_slot_reflect.saved_observation_id is not None
+        bob_slot_obs_id = bob_slot_reflect.saved_observation_id
+        bob_slot_obs = await engine.get_memory(bob, bob_slot_obs_id)
+        assert bob_slot_obs is not None
+        assert "alice" in bob_slot_obs.attrs.get("derived_from_subjects", [])
+
+        # Erase Alice -> Bob's observation derived from Alice's slot is WIPED; Bob's own L1 lives!
+        await engine.erase_subject(admin, "team:eng", "alice")
+        assert await engine.get_memory(bob, bob_slot_obs_id) is None
+        assert await engine.get_memory(bob, bob_own.id) is not None
+
+        # 3. Alice mixes Bob's sourceless TEAM fact + Alice's PRIVATE fact and saves as PRIVATE ->
+        #    erasing Bob wipes Alice's derived observation while keeping Alice's PRIVATE L1 intact!
+        alice_priv = await _seed_memory(
+            repo,
+            alice,
+            item_id="mem_c3_alice_priv",
+            space_id="team:eng",
+            user_id="alice",
+            visibility=Visibility.PRIVATE,
+            uri_path="mem://private/alice/mix.md",
+            text="MixTopic Alice private design note",
+        )
+        bob_team = await _seed_memory(
+            repo,
+            bob,
+            item_id="mem_c3_bob_team",
+            space_id="team:eng",
+            user_id="bob",
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/eng/mix_bob.md",
+            text="MixTopic Bob sourceless team fact",
+        )
+        alice_mix_resp = await engine.reflect(
+            alice,
+            "team:eng",
+            ReflectRequest(
+                query="MixTopic",
+                include_profile=False,
+                include_slots=False,
+                save_as_observation=True,
+                visibility=Visibility.PRIVATE,
+            ),
+        )
+        assert alice_mix_resp.saved_observation_id is not None
+        alice_mix_obs = await engine.get_memory(alice, alice_mix_resp.saved_observation_id)
+        assert alice_mix_obs is not None
+        assert bob_team.id in alice_mix_obs.attrs.get("parent_memory_ids", [])
+        assert "bob" in alice_mix_obs.attrs.get("derived_from_subjects", [])
+
+        await engine.erase_subject(admin, "team:eng", "bob")
+        assert await engine.get_memory(alice, alice_mix_resp.saved_observation_id) is None
+        assert await engine.get_memory(alice, alice_priv.id) is not None
+
+        # 4. Fed L2_observation NEVER enters same_bucket_l1_parents (no commit_dream_observation
+        #    parent pollution with L2 IDs; pure L1 bucket uses L1-only parent_memory_ids)
+        l1_a = await _seed_memory(
+            repo,
+            alice,
+            item_id="mem_c3_l1_a",
+            space_id="team:eng",
+            user_id="alice",
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/eng/l1_a.md",
+            text="LineageProbe L1 fact alpha",
+        )
+        l2_existing = await _seed_memory(
+            repo,
+            alice,
+            item_id="obs_c3_existing",
+            space_id="team:eng",
+            user_id="alice",
+            layer=MemoryLayer.L2_OBSERVATION,
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/eng/observations/obs_c3_existing.md",
+            text="LineageProbe existing consolidated observation",
+            attrs={"bucket_scope": "team", "parent_memory_ids": [l1_a.id]},
+        )
+        l1_only_resp = await engine.reflect(
+            alice,
+            "team:eng",
+            ReflectRequest(
+                query="LineageProbe",
+                max_hops=0,
+                include_profile=False,
+                include_slots=False,
+                filters=RecallFilters(
+                    layers=[MemoryLayer.L1_FACT],
+                    visibilities=[Visibility.TEAM],
+                ),
+                save_as_observation=True,
+                visibility=Visibility.TEAM,
+            ),
+        )
+        assert l1_only_resp.saved_observation_id is not None
+        l1_only_obs = await engine.get_memory(alice, l1_only_resp.saved_observation_id)
+        assert l1_only_obs is not None
+        assert l1_only_obs.attrs["parent_memory_ids"] == [l1_a.id]
+        assert l2_existing.id not in l1_only_obs.attrs["parent_memory_ids"]
+        # Existing L2 observation remains active (never superseded by Reflect)
+        l2_after = await engine.get_memory(alice, l2_existing.id)
+        assert l2_after is not None and l2_after.status == MemoryStatus.ACTIVE
+
+        # When BOTH L1 and existing L2_observation are fed, Reflect persists via upsert_memory
+        # preserving full GDPR parent lineage without corrupting Dream continuity or superseding L2
+        mixed_layer_resp = await engine.reflect(
+            alice,
+            "team:eng",
+            ReflectRequest(
+                query="LineageProbe",
+                max_hops=2,
+                include_profile=False,
+                include_slots=False,
+                filters=RecallFilters(visibilities=[Visibility.TEAM]),
+                save_as_observation=True,
+                visibility=Visibility.TEAM,
+            ),
+        )
+        assert mixed_layer_resp.saved_observation_id is not None
+        mixed_obs = await engine.get_memory(alice, mixed_layer_resp.saved_observation_id)
+        assert mixed_obs is not None
+        assert l1_a.id in mixed_obs.attrs["parent_memory_ids"]
+        assert l2_existing.id in mixed_obs.attrs["parent_memory_ids"]
+        assert (await engine.get_memory(alice, l2_existing.id)).status == MemoryStatus.ACTIVE
+    finally:
+        await engine.stop()
+        await repo.close()
+
+
+async def test_reflect_hops_executed_zero_when_budget_truncates_evidence(tmp_path: Path) -> None:
+    """Minor #5: hops_executed reflects only budget-surviving items (0 when evidence_count==0)."""
+    engine, repo, _, _ = _build_engine(tmp_path, db_name="minor5.db", mode="team")
+    await repo.init_schema()
+    alice = RequestContext(tenant_id="t_m5", user_id="alice", agent_id="claude", roles=["owner"])
+    try:
+        await repo.ensure_space(
+            alice,
+            SpaceRecord(id="team:eng", tenant_id="t_m5", kind=SpaceKind.TEAM, owner_id="alice"),
+        )
+        # Seed a huge seed + huge graph neighbor (>150 tokens each) so budget_tokens=128 drops all
+        big_seed = await _seed_memory(
+            repo,
+            alice,
+            item_id="mem_m5_big_seed",
+            space_id="team:eng",
+            user_id="alice",
+            text="BudgetProbe " + ("中文测试长文本用来撑满预算窗口 " * 20),
+        )
+        big_neighbor = await _seed_memory(
+            repo,
+            alice,
+            item_id="mem_m5_big_neighbor",
+            space_id="team:eng",
+            user_id="alice",
+            text="NeighborProbe " + ("图谱邻居超长文本用于验证预算截断 " * 20),
+        )
+        await repo.upsert_memory_link(
+            alice,
+            MemoryLink(
+                tenant_id="t_m5",
+                space_id="team:eng",
+                from_memory_id=big_seed.id,
+                to_memory_id=big_neighbor.id,
+                link_type=LinkType.CAUSAL,
+            ),
+        )
+
+        # Budget=128 truncates ALL items -> evidence_count == 0 AND hops_executed == 0!
+        resp_empty = await engine.reflect(
+            alice,
+            "team:eng",
+            ReflectRequest(
+                query="BudgetProbe",
+                max_hops=2,
+                budget_tokens=128,
+                include_profile=False,
+                include_slots=False,
+            ),
+        )
+        assert resp_empty.evidence_count == 0
+        assert resp_empty.hops_executed == 0
+
+        # Small seed + huge neighbor: seed survives, neighbor truncated -> hops_executed == 0!
+        await _seed_memory(
+            repo,
+            alice,
+            item_id="mem_m5_small_seed",
+            space_id="team:eng",
+            user_id="alice",
+            text="SmallSeedToken short fact",
+        )
+        await repo.upsert_memory_link(
+            alice,
+            MemoryLink(
+                tenant_id="t_m5",
+                space_id="team:eng",
+                from_memory_id="mem_m5_small_seed",
+                to_memory_id=big_neighbor.id,
+                link_type=LinkType.CAUSAL,
+            ),
+        )
+        resp_seed_only = await engine.reflect(
+            alice,
+            "team:eng",
+            ReflectRequest(
+                query="SmallSeedToken",
+                max_hops=1,
+                top_k=1,
+                budget_tokens=128,
+                include_profile=False,
+                include_slots=False,
+            ),
+        )
+        assert resp_seed_only.evidence_count == 1
+        assert resp_seed_only.hops_executed == 0
     finally:
         await engine.stop()
         await repo.close()

@@ -1,6 +1,6 @@
 ---
 name: memohub-memory
-description: Use MemoHub MCP tools for persistent personal and team memory: fast-path user profiles, hybrid bi-temporal recall, progressive mem:// L0/L1/L2 browsing, and explicit retain/forget.
+description: Use MemoHub MCP tools for persistent personal and team memory: fast-path user profiles, hybrid bi-temporal recall, progressive mem:// L0/L1/L2 browsing, structured slots/reviews, bounded drill-down reflection, and explicit retain/forget.
 ---
 
 # MemoHub Memory Skill（便携通用壳）
@@ -16,7 +16,7 @@ description: Use MemoHub MCP tools for persistent personal and team memory: fast
   - 任务结束或得出明确结论时：对长期有效的规范、决策或踩坑，显式调用 `memory_retain(...)`。
 - **已启用原生 Hook 的 Harness（Claude Code）**：
   - `SessionStart` 与 `UserPromptSubmit` Hook 已自动注入用户画像与相关背景，**避免在每轮重复自动调 `memory_profile` / `memory_recall`**；
-  - 仅在需要**跨时间回放（`as_of`）**、**按目录渐进下钻（`memory_browse`）**、**强制指定空间沉淀（`memory_retain`）**或**纠偏/擦除（`memory_forget`）**时主动调用本 Skill 工具。
+  - 仅在需要**跨时间回放（`as_of`）**、**按目录渐进下钻（`memory_browse`）**、**跨证据综合推理问答（`memory_reflect`）**、**强制指定空间沉淀（`memory_retain`）**或**纠偏/擦除（`memory_forget`）**时主动调用本 Skill 工具。
 
 ---
 
@@ -99,6 +99,21 @@ description: Use MemoHub MCP tools for persistent personal and team memory: fast
 - `action` (`str`, 必填): 决策动作，仅允许 `approve`（审批通过并原子落库/CAS 更新槽位）、`reject`（驳回 `pending` 提案）、`retract`（一键撤回已 `approved` 记忆或恢复未漂移槽位前值，若槽位版本已漂移返回 HTTP `409`）、`cancel`（仅原提交者可取消本人 `pending` 提案）。
 - `space_id` (`str | None`): 目标空间 ID，默认取 `MEMOHUB_SPACE_ID`。
 - `reason` (`str`, 默认 `""`): 审批、驳回、撤回或取消的审计原因备注。
+
+### 2.10 `memory_reflect` — 默认只读的有界 3 跳下钻综合推理问答
+在四档 SQL ACL、`as_of` 与 `budget_tokens` 边界内跨画像、结构化槽位、混合检索 + 1–2 跳轻图、`L2_observation` 与按需 L0 溯源正文执行有界 `0..3` 跳下钻综合推理。**默认严格只读（`save_as_observation=false`，零 DB 写入）**；后端采用**整数编号防幻觉引用**机制，仅向推理模型暴露已授权证据的 `1..M` 整数编号，并严格校验合法非布尔整型后映射回真实 `memory_id` / `slot_key` / `source_id` / `uri_path` 溯源引用（静默剔除越界或非法索引）。
+- `query` (`str`, 必填): 需要综合推理的自然语言问题（不能为空白）。
+- `space_id` (`str | None`): 目标记忆空间 ID，默认取 `MEMOHUB_SPACE_ID`（团队空间通常传 `"team:<project>"`）。
+- `subject_id` (`str | None`): 限定归属主体 ID。
+- `as_of` (`str | None`): ISO-8601 双时间轴历史时间点；为空时仅综合当前有效事实与槽位，指定后仅引用该历史时刻有效的授权证据（含历史 L0 溯源，绝不泄露未来事实）。
+- `budget_tokens` (`int`, 默认 `3072`): 证据收集与推理上下文 Token 预算上限（`128–16384`），严格控预算不越界。
+- `max_hops` (`int`, 默认 `2`): 有界下钻跳数（仅允许 `0..3`）：`0` = 画像 + 槽位 + RRF 种子；`1` = +1 跳轻图邻居；`2` = +2 跳轻图与授权 `L2_observation`；`3` = 额外对 Top-3 授权记忆按需下钻截断的 L0 原文溯源。
+- `top_k` (`int`, 默认 `8`): 召回种子记忆条目上限（`1–30`）。
+- `include_profile` (`bool`, 默认 `true`): 是否将主体双层画像纳入授权证据集合。
+- `include_slots` (`bool`, 默认 `true`): 是否将授权结构化槽位（`memory_slot`）纳入证据集合。
+- `uri_prefix` (`str | None`): 仅综合指定 `mem://` 虚拟路径前缀下的授权记忆。
+- `save_as_observation` (`bool`, 默认 `false`): 是否将综合结论显式写回为 `L2_observation`。**默认 `false` 严格只读（零写入）**；显式设为 `true` 时强制经过 `WriteGuard` 脱敏/拦截注入、**全量喂入证据的隐私防降级守卫**（含 `private` 证据严禁以 `team`/`restricted`/`agent` 写回，含 `restricted`/`agent` 证据严禁降级以 `team` 写回，防止将私有信息洗白为团队观察）、空间写 ACL 与空间 `review_policy`（命中审批策略时自动入队 `review_queue` 返回 `review_id` 而不直接写入 `memory_items`）。
+- `visibility` (`str | None`): 仅当 `save_as_observation=true` 时生效的目标可见性（`private` / `team` / `restricted` / `agent`）；留空时由服务端依据全部证据自动选择满足隐私防降级守卫的最安全合法可见性。
 
 ---
 

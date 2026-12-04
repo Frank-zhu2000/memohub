@@ -30,7 +30,7 @@ memohub/
 │   ├── storage/                     # Repository 抽象 + SQLite(sqlite-vec) / PostgreSQL(pgvector+RLS) + 001–003 迁移
 │   ├── core/                        # 写守卫、云端路由、批抽队列、槽位/事件服务、审批与撤回、引擎主干、mem:// & MD 投影
 │   ├── api/                         # FastAPI 薄壳入口（/v1/* + /compat/mem0/*，32 路径 / 39 操作 / 10 标签）
-│   ├── mcp_server/                  # mcp 2.x 薄壳服务（memory_profile/recall/retain/browse/forget）
+│   ├── mcp_server/                  # mcp 2.x 纯 HTTP 薄壳服务（10 个工具：profile/recall/retain/browse/forget/slot/review/reflect）
 │   ├── proxy/                       # 零代码 OpenAI/Anthropic 透明 LLM Proxy 薄壳（:8767，SSE 实时透传 + Fail-Open）
 │   └── adapters/                    # 零重依赖框架薄壳（AgentScope LongTermMemory 适配器）
 ├── evals/
@@ -119,6 +119,7 @@ $env:PYTHONUTF8=1; uv run memohub proxy --host 127.0.0.1 --port 8767
 ```
 
 - **Team `streamable-http` 鉴权与部署边界**：`memohub-mcp` 从自身进程环境变量读取 `MEMOHUB_API_KEY`、`MEMOHUB_URL`、`MEMOHUB_TENANT_ID`、`MEMOHUB_USER_ID` 与 `MEMOHUB_SPACE_ID`。当设置 `MEMOHUB_API_KEY` 时，`/mcp` 端点会强制校验入站请求头 `Authorization: Bearer <MEMOHUB_API_KEY>`（与 `packages/agent-plugin/mcp.team.json` 保持一致，未授权请求直接返回 `401`）。若需将 `memohub-mcp` 或 `memohub proxy` 暴露至 `127.0.0.1` 之外，**务必部署在终止 TLS 的反向代理之后**。
+- **10 个纯 HTTP 薄壳 MCP 工具**：`memory_profile`、`memory_recall`、`memory_retain`、`memory_browse`、`memory_forget`、`memory_slot_get`、`memory_slot_set`、`memory_review_list`、`memory_review_decide`、`memory_reflect`（默认严格只读、有界 `0..3` 跳下钻综合推理与 `1..M` 整数索引防幻觉引用；完整参数契约见 [packages/agent-plugin/skills/memohub-memory/SKILL.md](packages/agent-plugin/skills/memohub-memory/SKILL.md)）。
 
 ### 5. 多 Harness 插件接入
 

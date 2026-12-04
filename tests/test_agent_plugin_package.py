@@ -168,6 +168,7 @@ async def test_skill_md_matches_registered_mcp_tools_without_drift() -> None:
         "memory_slot_set",
         "memory_review_list",
         "memory_review_decide",
+        "memory_reflect",
     }
 
     tool_sections = _extract_tool_sections(content)
@@ -218,6 +219,15 @@ async def test_skill_md_matches_registered_mcp_tools_without_drift() -> None:
     forget_section = tool_sections["memory_forget"]
     assert "admin" in forget_section and "个人空间" in forget_section
 
+    # memory_reflect must document default read-only, 0..3 hops, integer citations & write guards
+    reflect_section = tool_sections["memory_reflect"]
+    assert "只读" in reflect_section
+    assert "save_as_observation" in reflect_section
+    assert "0..3" in reflect_section
+    assert "1..M" in reflect_section
+    assert "WriteGuard" in reflect_section
+    assert "review_policy" in reflect_section
+
     # 4-tier visibility, L0/L1/L2 progressive browsing, shared space_id, and PII safety
     for vis in ("private", "team", "restricted", "agent"):
         assert vis in content, f"Visibility tier {vis!r} missing from SKILL.md"
@@ -249,3 +259,5 @@ def test_agent_plugin_readme_covers_multi_harness_install() -> None:
     assert "/mcp" in content
     assert "PYTHONUTF8=1" in content or "python -X utf8" in content
     assert "Windows" in content or "windows" in lowered
+    assert "10 个 MCP 工具" in content
+    assert "memory_reflect" in content

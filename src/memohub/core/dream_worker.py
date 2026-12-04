@@ -13,6 +13,7 @@ from typing import Any
 
 from memohub.config import Settings
 from memohub.core.buffer_worker import ExtractionBufferWorker, _fact_md5
+from memohub.core.cache_lock import DistributedLockBackend
 from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
 from memohub.core.uri_projector import UriProjector, _is_canonical_personal_space
@@ -72,6 +73,7 @@ class DreamWorker:
         buffer_worker: ExtractionBufferWorker,
         *,
         system_ctx: RequestContext | None = None,
+        lock: DistributedLockBackend | None = None,
     ) -> None:
         self.cfg = cfg
         self.repo = repo
@@ -79,6 +81,7 @@ class DreamWorker:
         self.guard = guard
         self.projector = projector
         self.buffer_worker = buffer_worker
+        self.lock = lock
         self._system_ctx = system_ctx or RequestContext(
             tenant_id="local",
             user_id="owner",
@@ -206,6 +209,17 @@ class DreamWorker:
         req: DreamRequest | None = None,
     ) -> DreamResponse:
         """Run same-visibility-bucket dedup, decay refresh, and L2_observation consolidation."""
+        if self.lock is not None:
+            async with self.lock.acquire(f"dream:{ctx.tenant_id}:{space_id}"):
+                return await self._run_space_locked(ctx, space_id, req)
+        return await self._run_space_locked(ctx, space_id, req)
+
+    async def _run_space_locked(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        req: DreamRequest | None = None,
+    ) -> DreamResponse:
         t0 = time.perf_counter()
         effective_req = req or DreamRequest()
         dry_run = bool(effective_req.dry_run)

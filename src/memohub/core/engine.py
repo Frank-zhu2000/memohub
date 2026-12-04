@@ -22,8 +22,20 @@ from memohub.core.buffer_worker import (
     extract_bounded_entities,
     merge_profile_entries,
 )
+from memohub.core.cache_lock import (
+    DistributedLockBackend,
+    HotCacheBackend,
+    build_cache_and_lock,
+)
+from memohub.core.cold_archive import (
+    ColdArchiveBackend,
+    build_archive_backend,
+    decrypt_archive_payload,
+    encrypt_archive_payload,
+)
 from memohub.core.dream_worker import DreamWorker
 from memohub.core.guard import WriteGuard
+from memohub.core.kms import KmsProvider, build_kms_provider
 from memohub.core.llm_router import ModelRouter
 from memohub.core.recall_assembler import assemble_recall_with_slots, estimate_tokens
 from memohub.core.rerank_client import RerankClient
@@ -36,13 +48,22 @@ from memohub.core.slot_service import (
     verify_webhook_signature,
 )
 from memohub.core.uri_projector import UriProjector, _is_canonical_personal_space
-from memohub.exceptions import ConfigurationError, InvalidInputError, WriteBlockedError
+from memohub.exceptions import (
+    ArchiveIntegrityError,
+    ConfigurationError,
+    CryptoShreddedError,
+    InvalidInputError,
+    WriteBlockedError,
+)
 from memohub.models import (
     AclEntry,
     AclGrantRequest,
+    ArchiveRequest,
+    ArchiveResponse,
     BusinessEventKind,
     BusinessEventRequest,
     BusinessEventResponse,
+    ColdArchiveBlob,
     DreamRequest,
     DreamResponse,
     EntityRecord,
@@ -80,10 +101,12 @@ from memohub.models import (
     SpaceConfigUpdateRequest,
     SpaceKind,
     SpaceRecord,
+    SubjectKeyStatus,
     UriNode,
     UriTier,
     UserProfile,
     Visibility,
+    compute_subject_key_hash,
     utc_now,
 )
 from memohub.storage.base import (
@@ -92,6 +115,7 @@ from memohub.storage.base import (
     build_ref_uri,
     compute_entity_owner_scope,
     effective_review_policy,
+    eval_acl_manage_access,
     eval_subject_erase_access,
     normalize_restricted_uri_bucket,
     recall_filters_are_empty,
@@ -245,6 +269,10 @@ class MemoHubEngine:
         router: ModelRouter,
         projector: UriProjector,
         rerank_client: RerankClient | None = None,
+        cache: HotCacheBackend | None = None,
+        lock: DistributedLockBackend | None = None,
+        kms: KmsProvider | None = None,
+        archive: ColdArchiveBackend | None = None,
     ) -> None:
         self.cfg = cfg
         self.repo = repo
@@ -252,8 +280,36 @@ class MemoHubEngine:
         self.router = router
         self.projector = projector
         self.rerank_client = rerank_client
-        self.worker = ExtractionBufferWorker(cfg, repo, router, projector, guard=guard)
-        self.dream_worker = DreamWorker(cfg, repo, router, guard, projector, self.worker)
+        if cache is None or lock is None:
+            default_cache, default_lock = build_cache_and_lock(cfg)
+            self.cache: HotCacheBackend = cache if cache is not None else default_cache
+            self.lock: DistributedLockBackend = lock if lock is not None else default_lock
+        else:
+            self.cache = cache
+            self.lock = lock
+        self.kms: KmsProvider = kms if kms is not None else build_kms_provider(cfg)
+        self.archive: ColdArchiveBackend = (
+            archive if archive is not None else build_archive_backend(cfg)
+        )
+        self.worker = ExtractionBufferWorker(
+            cfg,
+            repo,
+            router,
+            projector,
+            guard=guard,
+            cache=self.cache,
+            lock=self.lock,
+            provenance_loader=self.get_provenance,
+        )
+        self.dream_worker = DreamWorker(
+            cfg,
+            repo,
+            router,
+            guard,
+            projector,
+            self.worker,
+            lock=self.lock,
+        )
 
     async def start(self) -> None:
         """Start background extraction worker and optional Dream consolidation scheduler."""
@@ -264,6 +320,19 @@ class MemoHubEngine:
         """Gracefully stop background Dream scheduler and drain pending extraction buffers."""
         await self.dream_worker.stop()
         await self.worker.stop()
+
+    async def aclose(self) -> None:
+        """Close pluggable cache, distributed lock, KMS, and cold-archive backends cleanly."""
+        errors: list[Exception] = []
+        for resource in (self.cache, self.lock, self.kms, self.archive):
+            aclose_fn = getattr(resource, "aclose", None)
+            if callable(aclose_fn):
+                try:
+                    await aclose_fn()
+                except Exception as exc:
+                    errors.append(exc)
+        if errors:
+            raise errors[0]
 
     async def run_dream(
         self,
@@ -313,6 +382,9 @@ class MemoHubEngine:
         source_metadata.pop("offloaded", None)
         source_metadata.pop("offload_uri", None)
         source_metadata.pop("offload_chars", None)
+        source_metadata.pop("archived", None)
+        source_metadata.pop("archive_uri", None)
+        source_metadata.pop("archive_key_id", None)
         source_metadata["actor_user_id"] = ctx.user_id
         source_metadata["actor_roles"] = list(ctx.roles)
         should_offload = (req.kind.strip().lower() == "tool_log") or (
@@ -891,11 +963,201 @@ class MemoHubEngine:
         """List memories under a mem:// prefix (enforcing tenant isolation, ACL & bi-temporal)."""
         return await self.repo.list_by_uri(ctx, space_id, uri_prefix, as_of=as_of)
 
+    async def _rehydrate_sources(
+        self, ctx: RequestContext, sources: list[MemorySource]
+    ) -> list[MemorySource]:
+        """Transparently download, verify, and decrypt cold-archived L0 MemorySource contents."""
+        if not sources:
+            return sources
+        blobs = await self.repo.get_cold_archive_blobs(ctx, [s.id for s in sources])
+        if not blobs:
+            return sources
+
+        unwrapped_deks: dict[tuple[str, str], bytes] = {}
+        rehydrated: list[MemorySource] = []
+        for src in sources:
+            blob = blobs.get(src.id)
+            if blob is None:
+                rehydrated.append(src)
+                continue
+            if (
+                blob.tenant_id != ctx.tenant_id
+                or blob.space_id != src.space_id
+                or blob.subject_id != src.subject_id
+            ):
+                raise ArchiveIntegrityError(
+                    f"Cold archive metadata scope mismatch for source {src.id!r}."
+                )
+            subject_hash = compute_subject_key_hash(blob.tenant_id, blob.subject_id)
+            dek_cache_key = (blob.key_id, subject_hash)
+            dek = unwrapped_deks.get(dek_cache_key)
+            if dek is None:
+                key_rec = await self.repo.get_subject_key_by_id(ctx, blob.key_id)
+                if key_rec is None or key_rec.status == SubjectKeyStatus.DESTROYED:
+                    raise CryptoShreddedError(
+                        f"Subject encryption key {blob.key_id!r} is missing or destroyed."
+                    )
+                dek = await self.kms.unwrap_dek(
+                    key_rec,
+                    expected_tenant_id=blob.tenant_id,
+                    expected_subject_id_hash=subject_hash,
+                )
+                unwrapped_deks[dek_cache_key] = dek
+            ciphertext = await self.archive.get_bytes(blob.object_key)
+            plaintext = decrypt_archive_payload(
+                dek,
+                ciphertext,
+                tenant_id=blob.tenant_id,
+                space_id=blob.space_id,
+                source_id=blob.source_id,
+                subject_id_hash=subject_hash,
+                expected_ciphertext_sha256=blob.ciphertext_sha256,
+                expected_plaintext_sha256=blob.plaintext_sha256,
+            )
+            rehydrated.append(src.model_copy(update={"content": plaintext}))
+        return rehydrated
+
     async def get_provenance(
         self, ctx: RequestContext, memory_id: str
     ) -> list[MemorySource]:
-        """Return L0 source records supporting a memory item (enforcing ACL)."""
-        return await self.repo.get_provenance(ctx, memory_id)
+        """Return L0 source records supporting a memory item (enforcing ACL + cold rehydration)."""
+        sources = await self.repo.get_provenance(ctx, memory_id)
+        return await self._rehydrate_sources(ctx, sources)
+
+    async def archive_space_sources(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        req: ArchiveRequest | None = None,
+    ) -> ArchiveResponse:
+        """Encrypt and offload completed L0 sources to cold S3 archive (owner/admin only)."""
+        effective_req = req or ArchiveRequest()
+        space_rec = await self.repo.get_space(ctx, space_id)
+        space_row = (
+            {"kind": space_rec.kind.value, "owner_id": space_rec.owner_id}
+            if space_rec is not None
+            else None
+        )
+        if not eval_acl_manage_access(ctx, space_id, space_row):
+            raise PermissionError(f"Archive access denied for space {space_id!r}")
+        if not self.cfg.enable_archive or not self.archive.enabled:
+            return ArchiveResponse(space_id=space_id, archive_enabled=False)
+
+        scanned_sources = 0
+        archived_count = 0
+        skipped_count = 0
+        archived_bytes = 0
+
+        async with self.lock.acquire(f"archive:{ctx.tenant_id}:{space_id}"):
+            candidates = await self.repo.list_archivable_sources(
+                ctx,
+                space_id,
+                older_than_days=effective_req.older_than_days,
+                include_offloaded=effective_req.include_offloaded,
+                limit=effective_req.limit,
+            )
+            scanned_sources = len(candidates)
+            initial_epochs = self.worker.capture_subject_epochs(
+                ctx.tenant_id, space_id, (s.subject_id for s in candidates)
+            )
+
+            for src in candidates:
+                if bool(src.metadata.get("archived")):
+                    skipped_count += 1
+                    continue
+
+                async with self.worker.subject_sync_guard(
+                    ctx.tenant_id, space_id, src.subject_id
+                ):
+                    if src.subject_id in initial_epochs and self.worker.has_subject_epoch_changed(
+                        ctx.tenant_id,
+                        space_id,
+                        {src.subject_id: initial_epochs[src.subject_id]},
+                    ):
+                        skipped_count += 1
+                        continue
+                    src_epoch = self.worker.capture_subject_epochs(
+                        ctx.tenant_id, space_id, (src.subject_id,)
+                    )
+                    subject_hash = compute_subject_key_hash(ctx.tenant_id, src.subject_id)
+                    key_rec = await self.repo.get_active_subject_key(ctx, src.subject_id)
+                    if key_rec is None:
+                        new_key, dek = await self.kms.create_wrapped_subject_key(
+                            tenant_id=ctx.tenant_id,
+                            subject_id=src.subject_id,
+                        )
+                        key_rec = await self.repo.create_subject_key(ctx, new_key)
+                    else:
+                        dek = await self.kms.unwrap_dek(
+                            key_rec,
+                            expected_tenant_id=ctx.tenant_id,
+                            expected_subject_id_hash=subject_hash,
+                        )
+
+                    plaintext_bytes = src.content.encode("utf-8")
+                    ciphertext = encrypt_archive_payload(
+                        dek,
+                        src.content,
+                        tenant_id=ctx.tenant_id,
+                        space_id=space_id,
+                        source_id=src.id,
+                        subject_id_hash=subject_hash,
+                    )
+                    object_key = self.archive.build_object_key(
+                        tenant_id=ctx.tenant_id,
+                        space_id=space_id,
+                        subject_id_hash=subject_hash,
+                        source_id=src.id,
+                    )
+                    archive_uri = await self.archive.put_bytes(object_key, ciphertext)
+                    blob = ColdArchiveBlob(
+                        source_id=src.id,
+                        tenant_id=ctx.tenant_id,
+                        space_id=space_id,
+                        subject_id=src.subject_id,
+                        object_key=object_key,
+                        archive_uri=archive_uri,
+                        key_id=key_rec.id,
+                        ciphertext_sha256=hashlib.sha256(ciphertext).hexdigest(),
+                        plaintext_sha256=hashlib.sha256(plaintext_bytes).hexdigest(),
+                        plaintext_bytes=len(plaintext_bytes),
+                        ciphertext_bytes=len(ciphertext),
+                        archived_at=utc_now(),
+                    )
+                    placeholder = f"[ARCHIVED:{src.id}]"
+                    try:
+                        if self.worker.has_subject_epoch_changed(
+                            ctx.tenant_id, space_id, src_epoch
+                        ):
+                            committed = False
+                        else:
+                            committed = await self.repo.mark_source_archived(
+                                ctx, blob, placeholder=placeholder
+                            )
+                    except Exception:
+                        try:
+                            await self.archive.delete_object(object_key)
+                        except Exception:
+                            logger.exception(
+                                "Failed to roll back S3 archive object %s after DB error",
+                                object_key,
+                            )
+                        raise
+                    if not committed:
+                        await self.archive.delete_object(object_key)
+                        skipped_count += 1
+                        continue
+                    archived_count += 1
+                    archived_bytes += blob.plaintext_bytes
+
+        return ArchiveResponse(
+            space_id=space_id,
+            archive_enabled=True,
+            scanned_sources=scanned_sources,
+            archived_count=archived_count,
+            skipped_count=skipped_count,
+            archived_bytes=archived_bytes,
+        )
 
     async def get_revisions(
         self, ctx: RequestContext, memory_id: str
@@ -916,16 +1178,30 @@ class MemoHubEngine:
             role=req.role,
             permission=req.permission,
         )
-        return await self.repo.grant_acl(ctx, entry)
+        saved = await self.repo.grant_acl(ctx, entry)
+        await self.cache.invalidate_space(ctx.tenant_id, space_id)
+        return saved
 
     async def list_acl(self, ctx: RequestContext, space_id: str) -> list[AclEntry]:
         """List explicit ACL grants for space_id (requires admin or space owner)."""
         return await self.repo.list_acl(ctx, space_id)
 
+    async def _get_cached_profile(
+        self, ctx: RequestContext, space_id: str, subject_id: str
+    ) -> UserProfile | None:
+        """Read caller-scoped profile from hot cache, filling ONLY after SQL ACL lookup."""
+        cached = await self.cache.get_profile(ctx, space_id, subject_id)
+        if cached is not None:
+            return cached
+        profile = await self.repo.get_profile(ctx, space_id, subject_id)
+        if profile is not None:
+            await self.cache.set_profile(ctx, space_id, subject_id, profile)
+        return profile
+
     async def get_profile(
         self, ctx: RequestContext, space_id: str, subject_id: str
     ) -> UserProfile:
-        profile = await self.repo.get_profile(ctx, space_id, subject_id)
+        profile = await self._get_cached_profile(ctx, space_id, subject_id)
         if profile is None:
             profile = UserProfile(
                 tenant_id=ctx.tenant_id,
@@ -1005,6 +1281,7 @@ class MemoHubEngine:
             )
             profile.rendered_md = self.projector.render_profile_md(profile)
             saved = await self.repo.save_profile(ctx, profile)
+            await self.cache.invalidate_subject(ctx.tenant_id, space_id, subject_id)
             if (
                 self.cfg.mode == "personal"
                 and is_personal
@@ -1502,7 +1779,7 @@ class MemoHubEngine:
             seen_source_ids: set[str] = set()
             added_any_source = False
             for item in included_memory_items[:3]:
-                sources = await self.repo.get_provenance(ctx, item.id)
+                sources = await self.get_provenance(ctx, item.id)
                 for src in sources:
                     if src.id in seen_source_ids:
                         continue
@@ -2099,7 +2376,7 @@ class MemoHubEngine:
         slots = await self.repo.list_slots(ctx, space_id, as_of=normalized_as_of)
         target_subject = self._resolve_profile_target(space_id, normalized, ctx)
         profile = (
-            await self.repo.get_profile(ctx, space_id, target_subject)
+            await self._get_cached_profile(ctx, space_id, target_subject)
             if target_subject is not None
             else None
         )
@@ -2155,7 +2432,7 @@ class MemoHubEngine:
 
         if self.projector.is_profile_uri(normalized):
             target_subject = self._resolve_profile_target(space_id, normalized, ctx) or ctx.user_id
-            profile = await self.repo.get_profile(ctx, space_id, target_subject)
+            profile = await self._get_cached_profile(ctx, space_id, target_subject)
             return self.projector.render_uri_view(normalized, [], tier, profile=profile)
 
         effective_tier = tier
@@ -2185,7 +2462,7 @@ class MemoHubEngine:
         if effective_tier == UriTier.L2 and scoped_items:
             provenance_map = {}
             for item in scoped_items:
-                provenance_map[item.id] = await self.repo.get_provenance(ctx, item.id)
+                provenance_map[item.id] = await self.get_provenance(ctx, item.id)
 
         return self.projector.render_uri_view(
             normalized,
@@ -2205,7 +2482,7 @@ class MemoHubEngine:
         for item in ref_items:
             if not bool(item.attrs.get("offloaded")):
                 continue
-            prov_sources = await self.repo.get_provenance(ctx, item.id)
+            prov_sources = await self.get_provenance(ctx, item.id)
             target_sid = item.attrs.get("offload_source_id")
             matched_src = next(
                 (s for s in prov_sources if s.id == target_sid),
@@ -2358,6 +2635,7 @@ class MemoHubEngine:
             )
             saved_src, _ = await self.repo.save_source(ctx, source)
             saved_profile = await self.repo.save_profile(ctx, profile)
+            await self.cache.invalidate_subject(ctx.tenant_id, space_id, subject_id)
             active_items = await self.repo.list_active_memories_for_subject(
                 ctx, space_id, subject_id, limit=500
             )
@@ -2423,7 +2701,16 @@ class MemoHubEngine:
                         has_personal_in_tenant = True
                         break
 
+            blobs_to_delete = await self.repo.list_subject_archive_blobs(
+                ctx, space_id, subject_id
+            )
             counts = await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
+            await self.cache.invalidate_subject(ctx.tenant_id, space_id, subject_id)
+            deleted_s3 = (
+                await self.archive.delete_objects([b.object_key for b in blobs_to_delete])
+                if blobs_to_delete
+                else 0
+            )
             if (
                 should_erase_md
                 and not has_personal_in_tenant
@@ -2437,6 +2724,7 @@ class MemoHubEngine:
                     + counts.get("reviews", 0)
                     + counts.get("entities", 0)
                     + counts.get("memory_links", 0)
+                    + counts.get("archive_blobs", 0)
                 )
                 > 0
             ):
@@ -2447,6 +2735,7 @@ class MemoHubEngine:
                 if (should_erase_md and has_personal_in_tenant)
                 else 0
             )
+            counts["archived_objects_deleted"] = deleted_s3
             return counts
 
         return await self.worker.erase_subject_guarded(
@@ -2499,7 +2788,9 @@ class MemoHubEngine:
             patch["review_require_self_approval"] = bool(req.review_require_self_approval)
         if not patch:
             raise InvalidInputError("At least one space config field must be provided")
-        return await self.repo.update_space_config(ctx, space_id, patch)
+        updated = await self.repo.update_space_config(ctx, space_id, patch)
+        await self.cache.invalidate_space(ctx.tenant_id, space_id)
+        return updated
 
     async def submit_review(
         self,
@@ -2971,6 +3262,7 @@ class MemoHubEngine:
                                     ),
                                 )
             if decided is not None:
+                await self.cache.invalidate_space(ctx.tenant_id, space_id)
                 await self._refresh_personal_projection_if_needed(ctx, space_id, rev.subject_id)
             return decided
 
@@ -3001,5 +3293,6 @@ class MemoHubEngine:
                 ctx, space_id, review_id, action="retract", reason=reason
             )
             if decided is not None:
+                await self.cache.invalidate_space(ctx.tenant_id, space_id)
                 await self._refresh_personal_projection_if_needed(ctx, space_id, rev.subject_id)
             return decided

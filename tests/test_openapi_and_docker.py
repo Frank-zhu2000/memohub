@@ -56,6 +56,7 @@ _EXPECTED_CORE_PATHS = {
     "/v1/spaces/{space_id}/profile/{subject_id}",
     "/v1/personal/md/sync",
     "/v1/spaces/{space_id}/acl",
+    "/v1/spaces/{space_id}/archive",
     "/v1/spaces/{space_id}/recall",
     "/v1/spaces/{space_id}/graph",
     "/v1/spaces/{space_id}/dream",
@@ -113,6 +114,8 @@ _EXPECTED_RESPONSE_SCHEMAS = {
     "ReflectRequest",
     "ReflectCitation",
     "ReflectResponse",
+    "ArchiveRequest",
+    "ArchiveResponse",
     "ErrorResponse",
     "ConflictErrorResponse",
     "WriteBlockedErrorResponse",
@@ -223,6 +226,8 @@ def test_openapi_schema_completeness_and_checked_in_snapshot_sync() -> None:
     assert "503" not in paths["/compat/mem0/v3/memories/add"]["post"]["responses"]
     assert "503" in paths["/v1/spaces/{space_id}/recall"]["post"]["responses"]
     assert "503" in paths["/v1/spaces/{space_id}/reflect"]["post"]["responses"]
+    assert "503" in paths["/v1/spaces/{space_id}/archive"]["post"]["responses"]
+    assert "403" in paths["/v1/spaces/{space_id}/archive"]["post"]["responses"]
     assert "503" in paths["/compat/mem0/v1/memories/search"]["post"]["responses"]
     assert "503" in paths["/compat/mem0/v3/memories/search"]["post"]["responses"]
 
@@ -628,7 +633,7 @@ def test_personal_mode_boots_without_psycopg_or_pgvector_via_lazy_storage_import
     """Simulate `--extra personal`-only install (psycopg/pgvector absent): clean app boot."""
     _run_isolated_extra_probe(
         tmp_path,
-        blocked_roots=("psycopg", "psycopg_pool", "pgvector"),
+        blocked_roots=("psycopg", "psycopg_pool", "pgvector", "redis"),
         mode="personal",
         expected_repo_cls="SqliteRepository",
         blocked_repo_attr="PostgresRepository",

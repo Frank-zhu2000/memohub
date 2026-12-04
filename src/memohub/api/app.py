@@ -20,8 +20,10 @@ from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
 from memohub.core.uri_projector import UriProjector
 from memohub.exceptions import (
+    ArchiveIntegrityError,
     ConfigurationError,
     ConflictError,
+    CryptoShreddedError,
     InvalidInputError,
     SignatureVerificationError,
     WriteBlockedError,
@@ -29,6 +31,8 @@ from memohub.exceptions import (
 from memohub.models import (
     AclEntry,
     AclGrantRequest,
+    ArchiveRequest,
+    ArchiveResponse,
     BusinessEventRequest,
     BusinessEventResponse,
     DreamRequest,
@@ -97,7 +101,7 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
         "name": "governance",
         "description": (
             "Four-tier ACL management, L0 provenance, revision audit trails, invalidation, "
-            "and GDPR erasure."
+            "encrypted cold archiving, and GDPR erasure."
         ),
     },
     {
@@ -219,11 +223,16 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        await engine.stop()
-        await engine.repo.close()
-        global _engine
-        if _engine is engine:
-            _engine = None
+        try:
+            await engine.stop()
+        finally:
+            try:
+                await engine.aclose()
+            finally:
+                await engine.repo.close()
+                global _engine
+                if _engine is engine:
+                    _engine = None
 
 
 app = FastAPI(
@@ -283,6 +292,20 @@ async def handle_signature_verification_error(
     _request: Request, exc: SignatureVerificationError
 ) -> JSONResponse:
     return JSONResponse(status_code=401, content={"detail": str(exc)})
+
+
+@app.exception_handler(CryptoShreddedError)
+async def handle_crypto_shredded_error(
+    _request: Request, exc: CryptoShreddedError
+) -> JSONResponse:
+    return JSONResponse(status_code=410, content={"detail": str(exc)})
+
+
+@app.exception_handler(ArchiveIntegrityError)
+async def handle_archive_integrity_error(
+    _request: Request, exc: ArchiveIntegrityError
+) -> JSONResponse:
+    return JSONResponse(status_code=502, content={"detail": str(exc)})
 
 
 class InvalidatePayload(BaseModel):
@@ -371,6 +394,10 @@ _ERR_409: dict[str, Any] = {
     "model": ConflictErrorResponse,
     "description": "Optimistic-locking (CAS) expected_version mismatch.",
 }
+_ERR_410: dict[str, Any] = {
+    "model": ErrorResponse,
+    "description": "Archived L0 source encryption key has been crypto-shredded and destroyed.",
+}
 _ERR_422: dict[str, Any] = {
     "model": ErrorResponse,
     "description": "Invalid request payload, URI syntax, or query parameter.",
@@ -379,9 +406,15 @@ _ERR_422_GUARD: dict[str, Any] = {
     "model": WriteBlockedErrorResponse,
     "description": "Blocked by WriteGuard (prompt injection) or invalid input.",
 }
+_ERR_502: dict[str, Any] = {
+    "model": ErrorResponse,
+    "description": "Cold archive object storage error or cryptographic integrity check failure.",
+}
 _ERR_503: dict[str, Any] = {
     "model": ErrorResponse,
-    "description": "Missing required cloud LLM, Embedding, or Rerank API configuration.",
+    "description": (
+        "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, or S3 configuration."
+    ),
 }
 
 
@@ -647,7 +680,9 @@ async def run_dream(
     responses={
         401: _ERR_401,
         403: _ERR_403,
+        410: _ERR_410,
         422: _ERR_422_GUARD,
+        502: _ERR_502,
         503: _ERR_503,
     },
 )
@@ -1103,7 +1138,7 @@ async def list_uri(
         "Render progressive `L0` (one-line `.abstract`), `L1` (structured `.overview`), or `L2` "
         "(full text + provenance) views for a `mem://` URI under strict ACL and `as_of` filters."
     ),
-    responses={401: _ERR_401, 422: _ERR_422},
+    responses={401: _ERR_401, 410: _ERR_410, 422: _ERR_422, 502: _ERR_502},
 )
 async def read_uri(
     space_id: Annotated[str, Query()],
@@ -1144,7 +1179,7 @@ async def get_memory(
     response_model=list[MemorySource],
     summary="Get L0 provenance sources for a memory item",
     description="Return ACL-verified L0 `MemorySource` records supporting a derived memory item.",
-    responses={401: _ERR_401},
+    responses={401: _ERR_401, 410: _ERR_410, 502: _ERR_502},
 )
 async def get_memory_provenance(
     memory_id: str,
@@ -1192,6 +1227,35 @@ async def invalidate_memory(
     if not ok:
         raise HTTPException(status_code=404, detail="Memory not found")
     return InvalidateResponse(invalidated=True)
+
+
+@app.post(
+    "/v1/spaces/{space_id}/archive",
+    tags=["governance"],
+    response_model=ArchiveResponse,
+    summary="Archive eligible L0 sources to encrypted cold storage",
+    description=(
+        "Encrypt completed L0 `memory_sources` in `space_id` with per-subject envelope DEKs "
+        "(`AES-256-GCM`), upload ciphertext to S3/MinIO/COS cold storage, persist integrity "
+        "metadata in `cold_archive_blobs`, and replace DB source bodies with compact "
+        "`[ARCHIVED:{source_id}]` placeholders while preserving `content_hash` idempotency. "
+        "Restricted to space `owner` or `admin`."
+    ),
+    responses={
+        401: _ERR_401,
+        403: _ERR_403,
+        422: _ERR_422,
+        502: _ERR_502,
+        503: _ERR_503,
+    },
+)
+async def archive_space_sources(
+    space_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    body: Annotated[ArchiveRequest, Body(default_factory=ArchiveRequest)],
+) -> ArchiveResponse:
+    return await engine.archive_space_sources(ctx, space_id, body)
 
 
 @app.delete(

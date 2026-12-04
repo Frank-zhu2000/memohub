@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from memohub.config import Settings
+from memohub.core.cache_lock import DistributedLockBackend, HotCacheBackend
 from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
 from memohub.core.slot_service import validate_slot_value
@@ -295,12 +296,19 @@ class ExtractionBufferWorker:
         router: ModelRouter,
         projector: UriProjector,
         guard: WriteGuard | None = None,
+        cache: HotCacheBackend | None = None,
+        lock: DistributedLockBackend | None = None,
+        provenance_loader: Callable[[RequestContext, str], Awaitable[list[MemorySource]]]
+        | None = None,
     ) -> None:
         self.cfg = cfg
         self.repo = repo
         self.router = router
         self.projector = projector
         self.guard = guard or WriteGuard(block_prompt_injection=cfg.block_prompt_injection)
+        self.cache = cache
+        self.lock = lock
+        self._provenance_loader = provenance_loader or repo.get_provenance
         self._locks: dict[_BufferKey, tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
         self._erase_op_locks: dict[
             tuple[str, str], tuple[asyncio.AbstractEventLoop, asyncio.Lock]
@@ -514,31 +522,45 @@ class ExtractionBufferWorker:
     async def flush_subject(
         self, ctx: RequestContext, space_id: str, subject_id: str
     ) -> int:
-        """Drain all pending L0 sources for one subject with per-key lock coordination."""
+        """Drain all pending L0 sources for one subject with per-key & distributed lock."""
         await self._wait_for_erasure_barrier(ctx.tenant_id, space_id, subject_id)
         key = (ctx.tenant_id, space_id, subject_id)
         self._contexts[key] = ctx
         lock = self._lock_for(key)
         async with lock:
-            self._queued_keys.discard(key)
-            self._cancel_idle_timer(key)
-            self._pending_counts[key] = 0
-            claim_limit = max(self.cfg.buffer_turns * 4, 20)
-            total_written = 0
-            while True:
-                iteration_epoch = self._current_epoch(ctx.tenant_id, space_id, subject_id)
-                sources = await self.repo.claim_pending_sources(
-                    ctx.tenant_id, space_id, subject_id, limit=claim_limit
-                )
-                if not sources:
-                    break
-                written, aborted = await self._process_claimed_batch(
-                    ctx, space_id, subject_id, sources, iteration_epoch
-                )
-                total_written += written
-                if aborted:
-                    break
-            return total_written
+            if self.lock is not None:
+                async with self.lock.acquire(
+                    f"buffer:{ctx.tenant_id}:{space_id}:{subject_id}"
+                ):
+                    return await self._flush_subject_locked(ctx, space_id, subject_id, key)
+            return await self._flush_subject_locked(ctx, space_id, subject_id, key)
+
+    async def _flush_subject_locked(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        subject_id: str,
+        key: _BufferKey,
+    ) -> int:
+        self._queued_keys.discard(key)
+        self._cancel_idle_timer(key)
+        self._pending_counts[key] = 0
+        claim_limit = max(self.cfg.buffer_turns * 4, 20)
+        total_written = 0
+        while True:
+            iteration_epoch = self._current_epoch(ctx.tenant_id, space_id, subject_id)
+            sources = await self.repo.claim_pending_sources(
+                ctx.tenant_id, space_id, subject_id, limit=claim_limit
+            )
+            if not sources:
+                break
+            written, aborted = await self._process_claimed_batch(
+                ctx, space_id, subject_id, sources, iteration_epoch
+            )
+            total_written += written
+            if aborted:
+                break
+        return total_written
 
     async def flush_all(self) -> int:
         """Flush every buffered subject currently tracked by the worker."""
@@ -1255,6 +1277,11 @@ class ExtractionBufferWorker:
                                 space_id,
                                 actor_ctx.user_id,
                             )
+                        else:
+                            if self.cache is not None:
+                                await self.cache.invalidate_subject(
+                                    actor_ctx.tenant_id, space_id, subject_id
+                                )
 
             for prep in prepared_offloads:
                 src = prep.source
@@ -1358,7 +1385,7 @@ class ExtractionBufferWorker:
                 for ref_item in ref_items:
                     if not bool(ref_item.attrs.get("offloaded")):
                         continue
-                    prov_sources = await self.repo.get_provenance(actor_ctx, ref_item.id)
+                    prov_sources = await self._provenance_loader(actor_ctx, ref_item.id)
                     target_sid = ref_item.attrs.get("offload_source_id")
                     matched_src = next(
                         (s for s in prov_sources if s.id == target_sid),

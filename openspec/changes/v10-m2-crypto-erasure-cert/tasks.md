@@ -13,4 +13,4 @@
 ## 3. MCP 第 11 工具、CLI 脱敏与全链路回归门禁（TDD）
 
 - [x] 3.1 在 `src/memohub/mcp_server/server.py` 扩展 `memory_forget`（可选 `dry_run`、`issue_certificate`）并新增第 11 个纯 HTTP 工具 `memory_erasure_certificate`，同步 `packages/agent-plugin/skills/memohub-memory/SKILL.md`、`packages/agent-plugin/README.md`、`tests/test_mcp_server.py`、`tests/test_agent_plugin_package.py` 与 `tests/test_thin_shell_boundaries.py`；在 `src/memohub/cli.py` 扩展 `doctor --json`（`erasure_cert_signing_configured`）及错误密钥脱敏。
-- [ ] 3.2 完善 `tests/test_v10_crypto_erasure_cert.py` 端到端集成测试，运行全量本地门禁（`openspec validate --all --strict`、`ruff`、`pytest -v -W error`、`memohub eval` 96/64/40）及 `memohub-cloud` 真机 PostgreSQL 16 14 表 `FORCE RLS` + Redis 7 + MinIO 联调验证，经独立审查 Worker 审校清零后提交 PR。
+- [x] 3.2 完善 `tests/test_v10_crypto_erasure_cert.py` 端到端集成测试，运行全量本地门禁（`openspec validate --all --strict`、`ruff`、`pytest -v -W error`、`memohub eval` 96/64/40）及 `memohub-cloud` 真机 PostgreSQL 16 14 表 `FORCE RLS` + Redis 7 + MinIO 联调验证，经独立审查 Worker 审校清零后提交 PR。

@@ -44,6 +44,7 @@ _EXPECTED_TAGS = {
     "events",
     "reviews",
     "graph",
+    "dream",
     "mem0-compat",
 }
 
@@ -56,6 +57,7 @@ _EXPECTED_CORE_PATHS = {
     "/v1/spaces/{space_id}/acl",
     "/v1/spaces/{space_id}/recall",
     "/v1/spaces/{space_id}/graph",
+    "/v1/spaces/{space_id}/dream",
     "/v1/spaces/{space_id}/slots/{slot_key}",
     "/v1/spaces/{space_id}/slots",
     "/v1/spaces/{space_id}/slots/{slot_key}:invalidate",
@@ -103,6 +105,9 @@ _EXPECTED_RESPONSE_SCHEMAS = {
     "MemoryLink",
     "GraphNodeSummary",
     "GraphQueryResponse",
+    "DreamRequest",
+    "DreamBucketSummary",
+    "DreamResponse",
     "ErrorResponse",
     "ConflictErrorResponse",
     "WriteBlockedErrorResponse",

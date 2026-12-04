@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 from datetime import UTC, datetime
@@ -15,7 +16,7 @@ import httpx
 
 from memohub.config import Settings
 from memohub.exceptions import ConfigurationError, EmbeddingDimensionError
-from memohub.models import ExtractionResult, utc_now
+from memohub.models import ConsolidationResult, ExtractionResult, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +212,105 @@ and identifiers from the input (output Chinese facts in Chinese and English fact
 never translate Chinese input into English or vice versa).
 
 Return ONLY raw valid JSON matching this schema with no commentary."""
+
+_CONSOLIDATION_SYSTEM_PROMPT = """\
+You are a precision memory consolidation engine for MemoHub.
+Given a numbered list of active L1 facts `[1]..[N]` belonging to a SINGLE visibility bucket
+(and optional existing observations for continuity), synthesize concise, high-signal L2
+observations that summarize durable patterns, decisions, preferences, or architecture themes
+supported by those facts.
+
+Output ONLY a strict JSON object with this schema:
+- "observations": array of synthesized observation objects (typically 1 concise observation;
+  return an empty array [] if the facts cannot be meaningfully consolidated), each with:
+  - "text": concise, self-contained synthesized observation grounded strictly in the provided facts
+  - "summary_l0": one-line summary (<= 80 characters)
+  - "parent_indices": array of 1-based integers from `[1]..[N]` indicating which provided facts
+    support this observation. NEVER invent indices, IDs, or facts not present in the input list.
+  - "confidence": float between 0.0 and 1.0
+
+Language rule: Preserve the original language and exact proper nouns, code tokens, file paths,
+and identifiers from the input (output Chinese observations in Chinese and English observations
+in English; never translate Chinese input into English or vice versa).
+
+Return ONLY raw valid JSON matching this schema with no commentary."""
+
+
+def _parse_chat_json_content(body: Any) -> Any:
+    """Extract and tolerantly parse JSON content from an OpenAI-compatible chat completion body."""
+    choices = body.get("choices") or [] if isinstance(body, dict) else []
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ValueError("Invalid /chat/completions response: missing choices")
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        raise ValueError("LLM returned empty choice message")
+    content = message.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Invalid /chat/completions response: empty message content")
+
+    text = content.strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        cleaned = _strip_json_fences(text)
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError:
+            start = cleaned.find("{")
+            end = cleaned.rfind("}")
+            if start != -1 and end > start:
+                try:
+                    return json.loads(cleaned[start : end + 1])
+                except json.JSONDecodeError as inner_exc:
+                    raise ValueError(f"LLM returned invalid JSON: {inner_exc}") from inner_exc
+            raise ValueError(f"LLM returned invalid JSON: {exc}") from exc
+
+
+def _normalize_consolidation_payload(payload: Any) -> dict[str, Any]:
+    """Tolerantly normalize LLM consolidation JSON while validating strict integer indices."""
+    if not isinstance(payload, dict):
+        raise ValueError("LLM consolidation response must be a JSON object")
+
+    raw_obs = payload.get("observations")
+    if raw_obs is None:
+        raw_obs = []
+    if not isinstance(raw_obs, list):
+        raise ValueError("LLM consolidation field 'observations' must be a JSON array")
+
+    cleaned_observations: list[dict[str, Any]] = []
+    for raw_item in raw_obs:
+        if not isinstance(raw_item, dict):
+            continue
+        raw_text = raw_item.get("text")
+        if not isinstance(raw_text, str):
+            continue
+        text = raw_text.strip()
+        if not text:
+            continue
+        raw_summary = raw_item.get("summary_l0")
+        summary_l0 = raw_summary.strip() if isinstance(raw_summary, str) else ""
+        parent_indices = _coerce_strict_int_indices(raw_item.get("parent_indices"))
+
+        raw_conf = raw_item.get("confidence")
+        if raw_conf is None or isinstance(raw_conf, bool):
+            confidence = 0.85
+        else:
+            try:
+                val = float(raw_conf)
+                confidence = max(0.0, min(1.0, val)) if math.isfinite(val) else 0.85
+            except (TypeError, ValueError):
+                confidence = 0.85
+
+        cleaned_observations.append(
+            {
+                "text": text,
+                "summary_l0": summary_l0,
+                "parent_indices": parent_indices,
+                "confidence": confidence,
+            }
+        )
+
+    return {"observations": cleaned_observations}
 
 
 def _strip_json_fences(raw: str) -> str:
@@ -486,34 +586,61 @@ class ModelRouter:
             resp.raise_for_status()
             body = resp.json()
 
-        choices = body.get("choices") or []
-        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise ValueError("Invalid /chat/completions response: missing choices")
-        message = choices[0].get("message")
-        if not isinstance(message, dict):
-            raise ValueError("LLM returned empty choice message")
-        content = message.get("content")
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError("Invalid /chat/completions response: empty message content")
-
-        text = content.strip()
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError as exc:
-            cleaned = _strip_json_fences(text)
-            try:
-                parsed = json.loads(cleaned)
-            except json.JSONDecodeError:
-                # Fallback: extract outermost JSON object if extra prose surrounded it
-                start = cleaned.find("{")
-                end = cleaned.rfind("}")
-                if start != -1 and end > start:
-                    try:
-                        parsed = json.loads(cleaned[start : end + 1])
-                    except json.JSONDecodeError as inner_exc:
-                        raise ValueError(f"LLM returned invalid JSON: {inner_exc}") from inner_exc
-                else:
-                    raise ValueError(f"LLM returned invalid JSON: {exc}") from exc
-
+        parsed = _parse_chat_json_content(body)
         normalized = _normalize_extraction_payload(parsed)
         return ExtractionResult.model_validate(normalized)
+
+    async def consolidate(
+        self,
+        facts: list[tuple[int, str]],
+        existing_observations: list[str] | None = None,
+    ) -> ConsolidationResult:
+        """Synthesize same-bucket L1 facts `[1]..[N]` into L2_observation candidates."""
+        api_key = self.cfg.llm_api_key.strip()
+        if not api_key:
+            raise ConfigurationError("MEMOHUB_LLM_API_KEY is required for memory consolidation.")
+        if not facts:
+            return ConsolidationResult()
+
+        formatted_facts = "\n".join(f"[{idx}] {fact_text}" for idx, fact_text in facts)
+        cleaned_existing = [
+            obs.strip()
+            for obs in (existing_observations or [])
+            if isinstance(obs, str) and obs.strip()
+        ]
+        existing_block = (
+            "\n".join(f"- {obs}" for obs in cleaned_existing) if cleaned_existing else "(none)"
+        )
+        user_prompt = (
+            f"same_bucket_active_facts:\n{formatted_facts}\n\n"
+            f"existing_observations:\n{existing_block}"
+        )
+
+        url = f"{self.cfg.llm_base_url.rstrip('/')}/chat/completions"
+        payload: dict[str, Any] = {
+            "model": self.cfg.llm_model,
+            "temperature": 0.0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": _CONSOLIDATION_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        reasoning_effort = self.cfg.llm_reasoning_effort.strip()
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
+
+        async with _create_async_client(
+            url, timeout=self.cfg.llm_timeout_s, transport=self._transport
+        ) as client:
+            resp = await client.post(
+                url,
+                headers={"Authorization": f"Bearer {api_key}"},
+                json=payload,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+
+        parsed = _parse_chat_json_content(body)
+        normalized = _normalize_consolidation_payload(parsed)
+        return ConsolidationResult.model_validate(normalized)

@@ -9,7 +9,7 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
@@ -274,6 +274,36 @@ class ExtractionBufferWorker:
             self._subject_erasure_epochs.get((tenant_id, subject_id), 0),
             self._space_erasure_epochs.get((tenant_id, space_id, subject_id), 0),
         )
+
+    def capture_subject_epochs(
+        self,
+        tenant_id: str,
+        space_id: str,
+        subject_ids: Iterable[str],
+    ) -> dict[str, tuple[int, int]]:
+        """Capture read-only per-subject erasure epochs for Dream concurrency barriers."""
+        return {
+            sid: self._current_epoch(tenant_id, space_id, sid)
+            for sid in sorted({s for s in subject_ids if s})
+        }
+
+    def has_subject_epoch_changed(
+        self,
+        tenant_id: str,
+        space_id: str,
+        captured: dict[str, tuple[int, int]],
+    ) -> bool:
+        """Return True if any captured subject was erased or is currently being erased."""
+        for sid, epoch in captured.items():
+            if self._current_epoch(tenant_id, space_id, sid) != epoch:
+                return True
+            sub_barrier = self._erasing_barriers.get((tenant_id, sid))
+            if sub_barrier is not None and not sub_barrier.is_set():
+                return True
+            spc_barrier = self._space_erasing_barriers.get((tenant_id, space_id, sid))
+            if spc_barrier is not None and not spc_barrier.is_set():
+                return True
+        return False
 
     def _bump_erasure_epoch(
         self, tenant_id: str, space_id: str | None, subject_id: str

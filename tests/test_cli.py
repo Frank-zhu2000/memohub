@@ -580,6 +580,7 @@ def test_cli_openapi_exports_valid_utf8_json_and_entry_point(
     assert proc.returncode == 0
     assert "up" in proc.stdout
     assert "proxy" in proc.stdout
+    assert "dream" in proc.stdout
     assert "doctor" in proc.stdout
     assert "openapi" in proc.stdout
     assert "eval" in proc.stdout
@@ -1042,3 +1043,231 @@ def test_cli_eval_live_judge_invokes_run_benchmark_with_fixed_judge_client(
     err_out = capsys.readouterr().err
     assert judge_secret not in err_out
     assert "[REDACTED]" in err_out
+
+
+def test_cli_doctor_reports_dream_background_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify doctor --json and human output expose Dream background flags."""
+    _isolate_env(monkeypatch, tmp_path)
+    monkeypatch.delenv("MEMOHUB_DREAM_INTERVAL_S", raising=False)
+
+    assert cli.main(["doctor", "--json"]) == 0
+    default_report = json.loads(capsys.readouterr().out)
+    assert default_report["dream_background_enabled"] is False
+    assert default_report["dream_interval_s"] == 0.0
+
+    monkeypatch.setenv("MEMOHUB_DREAM_INTERVAL_S", "900")
+    assert cli.main(["doctor", "--json"]) == 0
+    enabled_report = json.loads(capsys.readouterr().out)
+    assert enabled_report["dream_background_enabled"] is True
+    assert enabled_report["dream_interval_s"] == 900.0
+
+    assert cli.main(["doctor"]) == 0
+    human_out = capsys.readouterr().out
+    assert "background_enabled=True" in human_out
+    assert "interval_s=900.0" in human_out
+
+
+def test_cli_dream_pure_http_success_error_redaction_and_proxy_bypass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify `memohub dream` thin HTTP client: JSON/human output, secret redaction & NO_PROXY."""
+    secret_key = "team-dream-bearer-ultra-secret-9988"
+    _isolate_env(monkeypatch, tmp_path, api_key=secret_key)
+
+    captured_requests: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(
+            (str(request.url), dict(request.headers), json.loads(request.content.decode("utf-8")))
+        )
+        return httpx.Response(
+            200,
+            json={
+                "space_id": "personal:alice",
+                "dry_run": True,
+                "buckets_scanned": 1,
+                "deduped_facts": 1,
+                "decay_updated": 3,
+                "observations_created": 0,
+                "skipped_buckets": 0,
+                "aborted_buckets": 0,
+                "buckets": [
+                    {
+                        "visibility": "private",
+                        "owner_scope": "user:alice",
+                        "active_l1_count": 3,
+                        "deduped_count": 1,
+                        "decay_updated_count": 3,
+                        "observation_id": None,
+                        "status": "dry_run",
+                    }
+                ],
+                "latency_ms": 4.2,
+            },
+        )
+
+    monkeypatch.setattr(
+        cli,
+        "_create_http_client",
+        lambda _url, *, timeout=60.0: httpx.Client(
+            transport=httpx.MockTransport(_ok_handler),
+            timeout=timeout,
+            trust_env=False,
+        ),
+    )
+
+    rc_json = cli.main(
+        [
+            "dream",
+            "--space",
+            "personal:alice",
+            "--base-url",
+            "http://127.0.0.1:8765/",
+            "--api-key",
+            secret_key,
+            "--tenant-id",
+            "t_dream",
+            "--user-id",
+            "alice",
+            "--agent-id",
+            "codex",
+            "--roles",
+            "owner",
+            "--min-facts",
+            "2",
+            "--visibility",
+            "private",
+            "--dry-run",
+            "--json",
+        ]
+    )
+    assert rc_json == 0
+    out_json = capsys.readouterr()
+    assert secret_key not in (out_json.out + out_json.err)
+    parsed = json.loads(out_json.out)
+    assert parsed["space_id"] == "personal:alice"
+    assert parsed["dry_run"] is True
+    assert parsed["buckets_scanned"] == 1
+    assert len(captured_requests) == 1
+    req_url, req_headers, req_body = captured_requests[0]
+    assert req_url == "http://127.0.0.1:8765/v1/spaces/personal%3Aalice/dream"
+    assert req_headers["authorization"] == f"Bearer {secret_key}"
+    assert req_headers["x-tenant-id"] == "t_dream"
+    assert req_headers["x-user-id"] == "alice"
+    assert req_headers["x-agent-id"] == "codex"
+    assert req_headers["x-roles"] == "owner"
+    assert req_body == {"dry_run": True, "min_facts": 2, "visibility": "private"}
+
+    # Human-readable output path
+    rc_human = cli.main(
+        [
+            "dream",
+            "--space",
+            "personal:alice",
+            "--base-url",
+            "http://127.0.0.1:8765",
+            "--api-key",
+            secret_key,
+        ]
+    )
+    assert rc_human == 0
+    human_cap = capsys.readouterr()
+    assert "MemoHub Dream Consolidation" in human_cap.out
+    assert "private/user:alice" in human_cap.out
+    assert secret_key not in (human_cap.out + human_cap.err)
+
+    # HTTP error response containing api_key MUST redact secret
+    def _err_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            json={"detail": f"Unauthorized token {secret_key}"},
+        )
+
+    monkeypatch.setattr(
+        cli,
+        "_create_http_client",
+        lambda _url, *, timeout=60.0: httpx.Client(
+            transport=httpx.MockTransport(_err_handler),
+            timeout=timeout,
+            trust_env=False,
+        ),
+    )
+    rc_401 = cli.main(
+        [
+            "dream",
+            "--space",
+            "team:eng",
+            "--base-url",
+            "http://127.0.0.1:8765",
+            "--api-key",
+            secret_key,
+        ]
+    )
+    assert rc_401 == 1
+    err_401 = capsys.readouterr()
+    assert "HTTP 401" in err_401.err
+    assert secret_key not in (err_401.out + err_401.err)
+    assert "[REDACTED]" in err_401.err
+
+    # Transport exception containing api_key MUST redact secret
+    def _transport_fail(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"Connection refused with key={secret_key}")
+
+    monkeypatch.setattr(
+        cli,
+        "_create_http_client",
+        lambda _url, *, timeout=60.0: httpx.Client(
+            transport=httpx.MockTransport(_transport_fail),
+            timeout=timeout,
+            trust_env=False,
+        ),
+    )
+    rc_conn = cli.main(
+        [
+            "dream",
+            "--space",
+            "team:eng",
+            "--base-url",
+            "http://127.0.0.1:8765",
+            "--api-key",
+            secret_key,
+        ]
+    )
+    assert rc_conn == 1
+    err_conn = capsys.readouterr()
+    assert secret_key not in (err_conn.out + err_conn.err)
+    assert "[REDACTED]" in err_conn.err
+
+    # Validation errors: blank space or embedded credentials in --base-url -> exit 2, no leak
+    rc_blank = cli.main(["dream", "--space", "   "])
+    assert rc_blank == 2
+    _ = capsys.readouterr()
+    rc_cred_url = cli.main(
+        [
+            "dream",
+            "--space",
+            "team:eng",
+            "--base-url",
+            f"http://user:{secret_key}@127.0.0.1:8765",
+        ]
+    )
+    assert rc_cred_url == 2
+    err_cred = capsys.readouterr()
+    assert secret_key not in (err_cred.out + err_cred.err)
+
+    # Loopback & malformed CIDR NO_PROXY fallback on real _create_http_client
+    monkeypatch.undo()
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7897")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7897")
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,::1,10.0.0.0/8,::1/128")
+    monkeypatch.setenv("no_proxy", "localhost,127.0.0.1,::1,10.0.0.0/8,::1/128")
+    with cli._create_http_client("http://127.0.0.1:8765/v1/spaces/x/dream") as c_loop:
+        assert c_loop._mounts == {}
+    with cli._create_http_client("http://10.1.2.3:8765/v1/spaces/x/dream") as c_cidr:
+        assert c_cidr._mounts == {}

@@ -17,6 +17,7 @@ from memohub.exceptions import InvalidInputError
 from memohub.models import (
     FactType,
     MemoryItem,
+    MemoryLayer,
     MemorySlot,
     MemorySource,
     MemoryStatus,
@@ -441,6 +442,14 @@ class UriProjector:
             elif m.source_ids:
                 sid_list = ", ".join(f"`{sid}`" for sid in m.source_ids)
                 lines.append(f"- 溯源 (L0 Sources): {sid_list}")
+            if m.layer == MemoryLayer.L2_OBSERVATION:
+                raw_parents = m.attrs.get("parent_memory_ids")
+                if isinstance(raw_parents, list) and raw_parents:
+                    parent_list = ", ".join(
+                        f"`{pid}`" for pid in raw_parents if isinstance(pid, str)
+                    )
+                    if parent_list:
+                        lines.append(f"- 派生父记忆 (Parents): {parent_list}")
             lines.append("")
             lines.append(m.text)
             blocks.append("\n".join(lines))
@@ -593,6 +602,46 @@ class UriProjector:
         return "\n".join(lines)
 
     @staticmethod
+    def render_observation_md(item: MemoryItem) -> str:
+        """Render canonical Markdown + YAML frontmatter for an active L2_observation."""
+        bucket_scope = str(item.attrs.get("bucket_scope") or "")
+        fingerprint = str(item.attrs.get("consolidation_fingerprint") or "")
+        raw_parents = item.attrs.get("parent_memory_ids")
+        parent_ids = (
+            [str(pid) for pid in raw_parents if isinstance(pid, str) and pid]
+            if isinstance(raw_parents, list)
+            else []
+        )
+        parents_str = ", ".join(parent_ids) if parent_ids else "(none)"
+        sources_str = ", ".join(item.source_ids) if item.source_ids else "(none)"
+        lines = [
+            "---",
+            f"id: {item.id}",
+            f"subject_id: {item.user_id}",
+            f"space_id: {item.space_id}",
+            f"layer: {item.layer.value}",
+            f"visibility: {item.visibility.value}",
+            f"uri_path: {item.uri_path}",
+            f"bucket_scope: {bucket_scope}",
+            f"consolidation_fingerprint: {fingerprint}",
+            f"recorded_at: {item.recorded_at.isoformat()}",
+            f"confidence: {item.confidence}",
+            f"proof_count: {item.proof_count}",
+            "source_of_truth: memohub_db",
+            "---",
+            "",
+            f"# Observation: {item.id}",
+            "",
+            f"- summary_l0: {item.summary_l0.strip() or item.text.strip()[:80]}",
+            f"- parent_memory_ids: {parents_str}",
+            f"- source_ids: {sources_str}",
+            "",
+            item.text,
+            "",
+        ]
+        return "\n".join(lines)
+
+    @staticmethod
     def render_slot_markdown(slot: MemorySlot) -> str:
         """Render canonical Markdown + YAML frontmatter for an active structured slot."""
         valid_to_str = slot.valid_to.isoformat() if slot.valid_to is not None else "null"
@@ -736,6 +785,66 @@ class UriProjector:
                     existing.unlink(missing_ok=True)
         return sorted(written)
 
+    @staticmethod
+    def _validate_safe_filename_stem(raw_id: str) -> str:
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise InvalidInputError("Invalid observation id: must be a non-empty string")
+        cleaned = raw_id.strip()
+        stem = cleaned.split(".", 1)[0].upper()
+        if (
+            cleaned in {".", ".."}
+            or ".." in cleaned
+            or any(ch in cleaned for ch in _WINDOWS_INVALID_CHARS)
+            or any(ord(ch) < 32 for ch in cleaned)
+            or cleaned.endswith((".", " "))
+            or cleaned.startswith(" ")
+            or stem in _WINDOWS_RESERVED_NAMES
+        ):
+            raise InvalidInputError(f"Unsafe observation id for local filesystem path: {raw_id!r}")
+        return cleaned
+
+    def sync_personal_observations_md(
+        self,
+        space_id: str,
+        user_id: str,
+        observations: list[MemoryItem],
+    ) -> list[Path]:
+        """Atomically project Personal L2_observations to personal/{user_id}/observations/."""
+        if not self.enable_local_md:
+            return []
+        personal_dir = self._safe_personal_dir(user_id)
+        obs_dir = (personal_dir / "observations").resolve()
+        if obs_dir.parent != personal_dir:
+            raise InvalidInputError(f"Resolved observations dir escapes personal dir: {user_id!r}")
+
+        active_obs = [
+            m
+            for m in observations
+            if m.layer == MemoryLayer.L2_OBSERVATION
+            and m.status == MemoryStatus.ACTIVE
+            and m.valid_to is None
+            and m.space_id == space_id
+            and m.user_id == user_id
+        ]
+        written: list[Path] = []
+        active_files: set[str] = set()
+        for obs in active_obs:
+            safe_id = self._validate_safe_filename_stem(obs.id)
+            obs_path = (obs_dir / f"{safe_id}.md").resolve()
+            if obs_path.parent != obs_dir:
+                raise InvalidInputError(
+                    f"Observation path escapes personal observations dir: {obs.id!r}"
+                )
+            self._atomic_write_text(obs_path, self.render_observation_md(obs))
+            active_files.add(obs_path.name)
+            written.append(obs_path)
+
+        if obs_dir.is_dir():
+            for existing in obs_dir.glob("*.md"):
+                if existing.name not in active_files:
+                    existing.unlink(missing_ok=True)
+        return sorted(written)
+
     def sync_personal_workspace(
         self,
         profile: UserProfile | None,
@@ -751,6 +860,8 @@ class UriProjector:
         active_items = [
             m for m in items if m.status == MemoryStatus.ACTIVE and m.valid_to is None
         ]
+        active_facts = [m for m in active_items if m.layer != MemoryLayer.L2_OBSERVATION]
+        active_observations = [m for m in active_items if m.layer == MemoryLayer.L2_OBSERVATION]
         written: list[Path] = []
 
         effective_profile = profile
@@ -770,15 +881,15 @@ class UriProjector:
         abstract_path = memories_dir / ".abstract.md"
         overview_path = memories_dir / ".overview.md"
         self._atomic_write_text(
-            abstract_path, self._render_l0_abstract(mem_base_uri, active_items)
+            abstract_path, self._render_l0_abstract(mem_base_uri, active_facts)
         )
         self._atomic_write_text(
-            overview_path, self._render_l1_overview(mem_base_uri, active_items)
+            overview_path, self._render_l1_overview(mem_base_uri, active_facts)
         )
         written.extend([abstract_path, overview_path])
 
         grouped: dict[FactType, list[MemoryItem]] = defaultdict(list)
-        for item in active_items:
+        for item in active_facts:
             grouped[item.fact_type].append(item)
 
         active_category_files: set[str] = set()
@@ -797,6 +908,11 @@ class UriProjector:
             for existing in memories_dir.glob("*.md"):
                 if existing.name not in preserved:
                     existing.unlink(missing_ok=True)
+
+        if active_observations or (personal_dir / "observations").is_dir():
+            written.extend(
+                self.sync_personal_observations_md(space_id, subject_id, active_observations)
+            )
 
         if slots is not None:
             written.extend(self.sync_personal_slots(subject_id, space_id, slots))

@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 
-from memohub.models import ExtractedFact, ExtractionResult, FactType
+from memohub.models import (
+    ConsolidatedObservation,
+    ConsolidationResult,
+    ExtractedFact,
+    ExtractionResult,
+    FactType,
+)
 from memohub.storage.base import normalize_entity_name
 
 _QUOTED_ENTITY_RE = re.compile(
@@ -179,13 +186,20 @@ class FakeModelRouter:
         dim: int = 16,
         extractor: Callable[[str, list[tuple[int, str]]], ExtractionResult] | None = None,
         model_name: str = "fake-small-llm",
+        consolidator: Callable[
+            [list[tuple[int, str]], list[str] | None],
+            ConsolidationResult | Awaitable[ConsolidationResult],
+        ]
+        | None = None,
     ) -> None:
         self.dim = dim
         self.extractor = extractor
+        self.consolidator = consolidator
         self.model_name = model_name
         self.embed_calls: list[list[str]] = []
         self.extract_calls: list[tuple[str, list[tuple[int, str]]]] = []
         self.extract_reference_times: list[datetime | None] = []
+        self.consolidate_calls: list[tuple[list[tuple[int, str]], list[str] | None]] = []
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         self.embed_calls.append(list(texts))
@@ -213,3 +227,40 @@ class FakeModelRouter:
             for ln in lines
         ]
         return ExtractionResult(add=facts)
+
+    async def consolidate(
+        self,
+        facts: list[tuple[int, str]],
+        existing_observations: list[str] | None = None,
+    ) -> ConsolidationResult:
+        copied_existing = list(existing_observations) if existing_observations is not None else None
+        self.consolidate_calls.append((list(facts), copied_existing))
+        if self.consolidator is not None:
+            out = self.consolidator(facts, existing_observations)
+            if inspect.isawaitable(out):
+                return await out
+            return out
+        if not facts:
+            return ConsolidationResult()
+        cleaned_texts = [text.strip() for _, text in facts if text and text.strip()]
+        if not cleaned_texts:
+            return ConsolidationResult()
+        has_cjk = any(re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", t) for t in cleaned_texts)
+        if has_cjk:
+            body = "；".join(cleaned_texts)
+            obs_text = f"综合观察：{body}"
+        else:
+            body = "; ".join(cleaned_texts)
+            obs_text = f"Consolidated observation: {body}"
+        if len(obs_text) > 480:
+            obs_text = obs_text[:477].rstrip() + "..."
+        return ConsolidationResult(
+            observations=[
+                ConsolidatedObservation(
+                    text=obs_text,
+                    summary_l0=obs_text[:80],
+                    parent_indices=[idx for idx, _ in facts],
+                    confidence=0.9,
+                )
+            ]
+        )

@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import importlib
 import importlib.util
+import ipaddress
 import json
 import os
 import platform
@@ -18,8 +19,9 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
+import httpx
 import uvicorn
 
 from memohub import __version__
@@ -36,6 +38,7 @@ from memohub.proxy.app import (
 _LIBPQ_PASSWORD_RE = re.compile(
     r"(?i)(\bpassword\s*=\s*)(?:'(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\"|\S+)"
 )
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MCP_STARTUP_TIMEOUT_S = 2.0
 _MCP_STARTUP_POLL_S = 0.02
 _MCP_GRACEFUL_TIMEOUT_S = 5.0
@@ -195,6 +198,8 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
         "rerank_api_key_configured": rerank_key_ok,
         "rerank_model_configured": rerank_model_ok,
         "rerank_base_url_configured": rerank_url_ok,
+        "dream_background_enabled": bool(cfg.dream_interval_s > 0.0),
+        "dream_interval_s": float(cfg.dream_interval_s),
         "sqlite_path": cfg.sqlite_path,
         "md_export_dir": cfg.md_export_dir,
         "enable_md_projection": cfg.enable_md_projection,
@@ -397,6 +402,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         f"judge={report['judge_api_key_configured']}, "
         f"rerank={report['rerank_api_key_configured']} (enabled={report['rerank_enabled']})"
     )
+    print(
+        "  Dream worker:   "
+        f"background_enabled={report['dream_background_enabled']} "
+        f"(interval_s={report['dream_interval_s']})"
+    )
     print(f"  SQLite path:    {report['sqlite_path']}")
     print(f"  MD export dir:  {report['md_export_dir']} (enabled={report['enable_md_projection']})")
     print(f"  Postgres DSN:   {report['postgres_dsn_redacted']}")
@@ -498,6 +508,197 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
         return 0
 
     uvicorn.run(create_proxy_app(cfg), host=cfg.host, port=cfg.port, reload=False)
+    return 0
+
+
+def _cli_host_matches_no_proxy(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    if not host:
+        return False
+    host_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+    try:
+        host_ip = ipaddress.ip_address(host)
+    except ValueError:
+        host_ip = None
+
+    raw = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    for raw_entry in raw.split(","):
+        entry = raw_entry.strip().lower()
+        if not entry:
+            continue
+        if entry == "*":
+            return True
+        if "/" in entry:
+            if host_ip is not None:
+                try:
+                    network = ipaddress.ip_network(entry, strict=False)
+                except ValueError:
+                    continue
+                if host_ip.version == network.version and host_ip in network:
+                    return True
+            continue
+        if entry.startswith("[") and "]" in entry:
+            entry = entry[1 : entry.index("]")]
+        elif ":" in entry and entry.count(":") == 1:
+            entry = entry.split(":", 1)[0]
+        if entry.startswith("."):
+            if host == entry[1:] or host.endswith(entry):
+                return True
+        elif host == entry or host.endswith(f".{entry}"):
+            return True
+    return False
+
+
+def _create_http_client(url: str, *, timeout: float = 60.0) -> httpx.Client:
+    """Build a sync httpx.Client with loopback proxy bypass and CIDR NO_PROXY fallback."""
+    host = (urlsplit(url).hostname or "").lower()
+    if host in _LOOPBACK_HOSTS:
+        return httpx.Client(timeout=timeout, trust_env=False)
+    try:
+        return httpx.Client(timeout=timeout, trust_env=True)
+    except httpx.InvalidURL:
+        if _cli_host_matches_no_proxy(url):
+            return httpx.Client(timeout=timeout, trust_env=False)
+        scheme = urlsplit(url).scheme.lower()
+        proxy_url = (
+            os.environ.get("HTTPS_PROXY")
+            or os.environ.get("https_proxy")
+            or os.environ.get("ALL_PROXY")
+            or os.environ.get("all_proxy")
+            if scheme == "https"
+            else os.environ.get("HTTP_PROXY")
+            or os.environ.get("http_proxy")
+            or os.environ.get("ALL_PROXY")
+            or os.environ.get("all_proxy")
+        )
+        if proxy_url and proxy_url.strip():
+            return httpx.Client(timeout=timeout, proxy=proxy_url.strip(), trust_env=False)
+        return httpx.Client(timeout=timeout, trust_env=False)
+
+
+def _cmd_dream(args: argparse.Namespace) -> int:
+    space_id = (args.space or "").strip()
+    if not space_id:
+        print("Error: --space must be a non-empty space_id.", file=sys.stderr)
+        return 2
+
+    cfg = Settings()
+    default_base_url = (
+        os.getenv("MEMOHUB_URL") or f"http://{_loopback_connect_host(cfg.host)}:{cfg.port}"
+    )
+    base_url = (args.base_url if args.base_url is not None else default_base_url).strip().rstrip(
+        "/"
+    )
+    effective_api_key = (
+        args.api_key if args.api_key is not None else cfg.api_key
+    ).strip()
+    secrets = (
+        effective_api_key,
+        cfg.api_key,
+        cfg.llm_api_key,
+        cfg.embedding_api_key,
+        cfg.judge_api_key,
+        cfg.rerank_api_key,
+        os.getenv("MEMOHUB_API_KEY", ""),
+    )
+
+    parts = urlsplit(base_url)
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        safe_url = redact_secrets(redact_dsn(base_url), secrets)
+        print(
+            f"Error: invalid --base-url {safe_url!r}; expected http:// or https:// URL.",
+            file=sys.stderr,
+        )
+        return 2
+    if "@" in parts.netloc:
+        print(
+            "Error: --base-url must not contain embedded userinfo credentials.",
+            file=sys.stderr,
+        )
+        return 2
+
+    tenant_id = (args.tenant_id or os.getenv("MEMOHUB_TENANT_ID") or "local").strip() or "local"
+    user_id = (args.user_id or os.getenv("MEMOHUB_USER_ID") or "owner").strip() or "owner"
+    agent_id = (
+        args.agent_id or os.getenv("MEMOHUB_AGENT_ID") or "cli-dream"
+    ).strip() or "cli-dream"
+
+    headers: dict[str, str] = {
+        "X-Tenant-Id": tenant_id,
+        "X-User-Id": user_id,
+        "X-Agent-Id": agent_id,
+    }
+    if args.roles and args.roles.strip():
+        headers["X-Roles"] = args.roles.strip()
+    if effective_api_key:
+        headers["Authorization"] = f"Bearer {effective_api_key}"
+
+    body: dict[str, Any] = {"dry_run": bool(args.dry_run)}
+    if args.min_facts is not None:
+        body["min_facts"] = args.min_facts
+    if args.visibility is not None:
+        body["visibility"] = args.visibility
+
+    url = f"{base_url}/v1/spaces/{quote(space_id, safe='')}/dream"
+    try:
+        with _create_http_client(url, timeout=60.0) as client:
+            resp = client.post(url, headers=headers, json=body)
+    except (httpx.HTTPError, ValueError) as exc:
+        detail = redact_secrets(redact_dsn(str(exc) or type(exc).__name__), secrets)
+        print(f"Error: Dream request failed: {detail}", file=sys.stderr)
+        return 1
+
+    if resp.is_error:
+        raw_detail: Any = resp.text[:300]
+        try:
+            err_json = resp.json()
+            if isinstance(err_json, dict) and "detail" in err_json:
+                raw_detail = err_json["detail"]
+        except ValueError:
+            pass
+        detail_str = (
+            raw_detail
+            if isinstance(raw_detail, str)
+            else json.dumps(raw_detail, ensure_ascii=False)
+        )
+        safe_detail = redact_secrets(redact_dsn(detail_str), secrets)
+        print(f"Error: HTTP {resp.status_code}: {safe_detail}", file=sys.stderr)
+        return 1
+
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        safe_detail = redact_secrets(redact_dsn(str(exc)), secrets)
+        print(f"Error: invalid JSON response from server: {safe_detail}", file=sys.stderr)
+        return 1
+
+    if args.as_json:
+        print(
+            redact_secrets(
+                json.dumps(data, ensure_ascii=False, indent=2),
+                secrets,
+            )
+        )
+        return 0
+
+    print(f"MemoHub Dream Consolidation (space={data.get('space_id', space_id)})")
+    print(f"  Dry run:       {data.get('dry_run', False)}")
+    print(f"  Buckets:       {data.get('buckets_scanned', 0)} scanned")
+    print(f"  Deduped L1:    {data.get('deduped_facts', 0)}")
+    print(f"  Decay updated: {data.get('decay_updated', 0)}")
+    print(f"  Observations:  {data.get('observations_created', 0)} created")
+    print(
+        f"  Skipped/Abort: {data.get('skipped_buckets', 0)} skipped, "
+        f"{data.get('aborted_buckets', 0)} aborted"
+    )
+    for bucket in data.get("buckets", []):
+        if isinstance(bucket, dict):
+            obs_suffix = f" obs={bucket['observation_id']}" if bucket.get("observation_id") else ""
+            print(
+                f"  - [{bucket.get('visibility')}/{bucket.get('owner_scope')}] "
+                f"status={bucket.get('status')} active_l1={bucket.get('active_l1_count', 0)}"
+                f"{obs_suffix}"
+            )
     return 0
 
 
@@ -612,6 +813,29 @@ def build_parser() -> argparse.ArgumentParser:
     proxy_parser.add_argument("--recall-timeout-ms", type=int, default=None)
     proxy_parser.add_argument("--check-only", action="store_true", default=False)
 
+    dream_parser = subparsers.add_parser(
+        "dream",
+        help="Trigger visibility-bucketed Dream consolidation via REST API (pure HTTP thin shell)",
+    )
+    dream_parser.add_argument(
+        "--space", required=True, help="Target space_id (e.g. personal:alice)"
+    )
+    dream_parser.add_argument("--base-url", default=None, help="MemoHub API base URL")
+    dream_parser.add_argument("--api-key", default=None, help="Optional Team Bearer API key")
+    dream_parser.add_argument("--tenant-id", default=None, help="Tenant identifier header")
+    dream_parser.add_argument("--user-id", default=None, help="User identifier header")
+    dream_parser.add_argument("--agent-id", default=None, help="Agent identifier header")
+    dream_parser.add_argument("--roles", default=None, help="Optional comma-separated roles header")
+    dream_parser.add_argument("--min-facts", type=int, default=None, help="Minimum active L1 facts")
+    dream_parser.add_argument(
+        "--visibility",
+        choices=("private", "team", "restricted", "agent"),
+        default=None,
+        help="Optional visibility filter",
+    )
+    dream_parser.add_argument("--dry-run", action="store_true", default=False)
+    dream_parser.add_argument("--json", action="store_true", default=False, dest="as_json")
+
     doctor_parser = subparsers.add_parser(
         "doctor",
         help="Inspect runtime dependencies, UTF-8 settings, and API key readiness",
@@ -660,6 +884,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_up(args)
     if args.command == "proxy":
         return _cmd_proxy(args)
+    if args.command == "dream":
+        return _cmd_dream(args)
     if args.command == "doctor":
         return _cmd_doctor(args)
     if args.command == "openapi":

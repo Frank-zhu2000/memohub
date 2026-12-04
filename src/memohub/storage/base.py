@@ -1,10 +1,12 @@
 """Abstract StorageRepository defining the single-core dual-profile contract."""
 
+import hashlib
+import json
 import re
 import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from memohub.models import (
@@ -122,6 +124,74 @@ def compute_entity_owner_scope(
     if vis == Visibility.RESTRICTED:
         return f"uri:{normalize_restricted_uri_bucket(uri_path)}"
     return "team"
+
+
+def compute_bucket_fingerprint(items: list[MemoryItem]) -> str:
+    """Compute a deterministic SHA-256 fingerprint over sorted ``(id, version, content_hash)``.
+
+    Any item addition, removal, version increment, or content_hash mutation changes the
+    digest, while ``attrs["decay_weight"]``-only refreshes preserve the fingerprint so
+    repeated Dream runs remain idempotent.
+    """
+    rows = sorted((item.id, int(item.version), item.content_hash) for item in items)
+    payload = json.dumps(rows, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _as_utc(dt: datetime) -> datetime:
+    """Interpret naive datetimes as UTC and normalize aware datetimes to UTC."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def compute_decay_weight(
+    recorded_at: datetime,
+    *,
+    now: datetime | None = None,
+    half_life_days: float = 30.0,
+    floor: float = 0.25,
+) -> float:
+    """Compute deterministic exponential time-decay weight clamped to ``[floor, 1.0]``."""
+    if half_life_days <= 0.0:
+        raise ValueError("half_life_days must be > 0")
+    if not (0.0 <= floor <= 1.0):
+        raise ValueError("floor must be within [0.0, 1.0]")
+    now_utc = _as_utc(now) if now is not None else datetime.now(UTC)
+    rec_utc = _as_utc(recorded_at)
+    age_days = max(0.0, (now_utc - rec_utc).total_seconds() / 86400.0)
+    raw = 0.5 ** (age_days / half_life_days)
+    return round(max(floor, min(1.0, raw)), 4)
+
+
+def build_observation_uri(
+    space_id: str,
+    visibility: Visibility,
+    *,
+    user_id: str,
+    agent_id: str,
+    uri_path: str,
+    obs_id: str,
+) -> str:
+    """Build the canonical ``mem://`` observation URI preserving 4-tier ACL prefix invariants."""
+    vis = Visibility(visibility)
+    if space_id == "personal" or space_id.startswith("personal:"):
+        return f"mem://personal/{user_id}/observations/{obs_id}.md"
+    if vis == Visibility.RESTRICTED:
+        bucket = normalize_restricted_uri_bucket(uri_path)
+        if bucket == "mem://":
+            return f"mem://observations/{obs_id}.md"
+        return f"{bucket.rstrip('/')}/observations/{obs_id}.md"
+    if vis == Visibility.PRIVATE:
+        return f"mem://private/{user_id}/observations/{obs_id}.md"
+    if vis == Visibility.AGENT:
+        return f"mem://agent/{agent_id}/observations/{obs_id}.md"
+    space_slug = re.sub(r"/+", "/", space_id.replace("\\", "/").replace(":", "/")).strip("/")
+    if not space_slug:
+        return f"mem://team/observations/{obs_id}.md"
+    if space_slug == "team" or space_slug.startswith("team/"):
+        return f"mem://{space_slug}/observations/{obs_id}.md"
+    return f"mem://team/{space_slug}/observations/{obs_id}.md"
 
 
 def validate_slot_write_preconditions(ctx: RequestContext, slot: MemorySlot) -> None:
@@ -312,11 +382,13 @@ def build_erase_space_filter(
 
 
 def recall_filters_are_empty(filters: RecallFilters | None) -> bool:
-    """Return True if RecallFilters specifies an empty fact_types or visibilities allowlist."""
+    """Return True if RecallFilters specifies an empty fact_types, visibilities, or layers list."""
     if filters is None:
         return False
-    return (filters.fact_types is not None and not filters.fact_types) or (
-        filters.visibilities is not None and not filters.visibilities
+    return (
+        (filters.fact_types is not None and not filters.fact_types)
+        or (filters.visibilities is not None and not filters.visibilities)
+        or (filters.layers is not None and not filters.layers)
     )
 
 
@@ -332,6 +404,7 @@ def build_recall_filter_sql(
     for col, enums in (
         ("m.fact_type", filters.fact_types),
         ("m.visibility", filters.visibilities),
+        ("m.layer", filters.layers),
     ):
         if enums is None:
             continue
@@ -664,3 +737,46 @@ class StorageRepository(ABC):
         limit: int = 50,
     ) -> tuple[list[EntityRecord], list[MemoryLink], list[MemoryItem]]:
         """Query authorized subgraph of entities, memory_links, and memory_items via SQL ACL."""
+
+    @abstractmethod
+    async def list_active_l1_for_dream(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        visibility: Visibility | None = None,
+        limit: int = 500,
+    ) -> list[MemoryItem]:
+        """List caller-writable active L1 facts in space_id for Dream bucket consolidation."""
+
+    @abstractmethod
+    async def update_memory_decay_weights(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        weights: dict[str, float],
+    ) -> int:
+        """Update attrs.decay_weight on caller-writable active memories without bumping version."""
+
+    @abstractmethod
+    async def commit_dream_observation(
+        self,
+        ctx: RequestContext,
+        observation: MemoryItem,
+        embedding: list[float],
+        *,
+        bucket_scope: str,
+        expected_parent_versions: dict[str, int],
+        parent_source_pairs: list[tuple[str, str]],
+        supersede_existing_in_bucket: bool = True,
+    ) -> MemoryItem | None:
+        """Atomically commit an L2_observation after bucket lock and parent version verification."""
+
+    @abstractmethod
+    async def list_active_spaces_for_dream(
+        self,
+        ctx: RequestContext,
+        *,
+        limit: int = 100,
+    ) -> list[SpaceRecord]:
+        """List tenant-scoped active spaces eligible for background Dream consolidation."""

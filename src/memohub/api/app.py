@@ -31,6 +31,8 @@ from memohub.models import (
     AclGrantRequest,
     BusinessEventRequest,
     BusinessEventResponse,
+    DreamRequest,
+    DreamResponse,
     GraphQueryResponse,
     MdSyncRequest,
     MdSyncResponse,
@@ -126,6 +128,13 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
         "description": (
             "Visibility-bucketed relational 1-2 hop entity and causal light-graph read queries "
             "with SQL-pushed ACL and bi-temporal `as_of` filtering."
+        ),
+    },
+    {
+        "name": "dream",
+        "description": (
+            "Visibility-bucketed Dream consolidation: same-bucket redundant L1 deduplication, "
+            "time-decay weight refresh, and L2_observation synthesis."
         ),
     },
     {
@@ -561,6 +570,31 @@ async def query_graph(
         as_of=as_of,
         limit=limit,
     )
+
+
+@app.post(
+    "/v1/spaces/{space_id}/dream",
+    tags=["dream"],
+    response_model=DreamResponse,
+    summary="Trigger visibility-bucketed Dream consolidation",
+    description=(
+        "Execute same-bucket redundant L1 deduplication, deterministic time-decay weight refresh, "
+        "and L2_observation consolidation across caller-writable visibility buckets in `space_id`."
+    ),
+    responses={
+        401: _ERR_401,
+        403: _ERR_403,
+        422: _ERR_422,
+        503: _ERR_503,
+    },
+)
+async def run_dream(
+    space_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    body: Annotated[DreamRequest, Body(default_factory=DreamRequest)],
+) -> DreamResponse:
+    return await engine.run_dream(ctx, space_id, body)
 
 
 @app.put(

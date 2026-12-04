@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import math
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
@@ -236,6 +238,136 @@ def _pg_attrs_has_entity_id_sql(alias: str = "m", match_expr: str = "= %s") -> s
         f"THEN {alias}.attrs_json -> 'entity_ids' ELSE '[]'::jsonb END"
         f") AS je(val) WHERE je.val {match_expr}))"
     )
+
+
+def _normalize_observation_restricted_bucket(uri_path: str) -> str:
+    """Resolve the parent restricted bucket URI for an observation path.
+
+    ``build_observation_uri`` mounts restricted observations under
+    ``{bucket}/observations/{obs_id}.md`` (or ``mem://observations/{obs_id}.md`` for root
+    ``mem://``), so stripping one trailing ``/observations`` segment aligns observations
+    with their parent L1 facts' ``compute_entity_owner_scope`` bucket.
+    """
+    bucket = normalize_restricted_uri_bucket(uri_path)
+    if bucket == "mem://observations":
+        return "mem://"
+    if bucket.endswith("/observations"):
+        parent = bucket[: -len("/observations")]
+        return parent if parent and parent != "mem:" else "mem://"
+    return bucket
+
+
+def _compute_observation_bucket_scope(
+    visibility: Visibility,
+    *,
+    user_id: str,
+    agent_id: str,
+    uri_path: str,
+) -> str:
+    vis = Visibility(visibility)
+    if vis != Visibility.RESTRICTED:
+        return compute_entity_owner_scope(
+            vis, user_id=user_id, agent_id=agent_id, uri_path=uri_path
+        )
+    return f"uri:{_normalize_observation_restricted_bucket(uri_path)}"
+
+
+def _dream_write_acl_clause(ctx: RequestContext) -> tuple[str, list[Any]]:
+    """Build strict 4-tier SQL WRITE ACL predicate for Dream L1 scan and decay updates."""
+    is_admin = 1 if "admin" in ctx.roles else 0
+    personal_space = f"personal:{ctx.user_id}"
+    uri_match_sql = _pg_uri_prefix_match_sql("m.uri_path")
+    sql = f"""(
+        NOT EXISTS (
+            SELECT 1 FROM spaces sp
+            WHERE sp.tenant_id = m.tenant_id
+              AND sp.id = m.space_id
+              AND sp.kind = 'personal'
+              AND sp.owner_id != %s
+        )
+        AND (
+            EXISTS (
+                SELECT 1 FROM spaces sp
+                WHERE sp.tenant_id = m.tenant_id
+                  AND sp.id = m.space_id
+            )
+            OR LEFT(m.space_id, 9) != 'personal:'
+            OR m.space_id = %s
+        )
+        AND (
+            (m.visibility = 'private' AND m.user_id = %s)
+            OR (m.visibility = 'agent' AND m.agent_id = %s)
+            OR (
+                m.visibility = 'team' AND (
+                    CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM spaces sp
+                            WHERE sp.tenant_id = m.tenant_id
+                              AND sp.id = m.space_id
+                              AND sp.kind = 'personal'
+                        ) THEN EXISTS (
+                            SELECT 1 FROM spaces sp
+                            WHERE sp.tenant_id = m.tenant_id
+                              AND sp.id = m.space_id
+                              AND sp.kind = 'personal'
+                              AND sp.owner_id = %s
+                        )
+                        WHEN (
+                            NOT EXISTS (
+                                SELECT 1 FROM spaces sp
+                                WHERE sp.tenant_id = m.tenant_id
+                                  AND sp.id = m.space_id
+                            )
+                            AND LEFT(m.space_id, 9) = 'personal:'
+                        ) THEN (m.space_id = %s)
+                        ELSE (
+                            %s = 1
+                            OR EXISTS (
+                                SELECT 1 FROM spaces sp
+                                WHERE sp.tenant_id = m.tenant_id
+                                  AND sp.id = m.space_id
+                                  AND sp.owner_id = %s
+                            )
+                            OR EXISTS (
+                                SELECT 1 FROM memory_acl a
+                                WHERE a.tenant_id = m.tenant_id
+                                  AND a.space_id = m.space_id
+                                  AND a.principal_id = %s
+                                  AND a.permission IN ('write', 'admin')
+                            )
+                        )
+                    END
+                )
+            )
+            OR (
+                m.visibility = 'restricted' AND (
+                    %s = 1
+                    OR EXISTS (
+                        SELECT 1 FROM memory_acl a
+                        WHERE a.tenant_id = m.tenant_id
+                          AND a.space_id = m.space_id
+                          AND a.principal_id = %s
+                          AND a.permission IN ('write', 'admin')
+                          AND {uri_match_sql}
+                    )
+                )
+            )
+        )
+    )"""
+    params: list[Any] = [
+        ctx.user_id,
+        personal_space,
+        ctx.user_id,
+        ctx.agent_id,
+        ctx.user_id,
+        personal_space,
+        is_admin,
+        ctx.user_id,
+        ctx.user_id,
+        is_admin,
+        ctx.user_id,
+    ]
+    return sql, params
 
 
 def _memory_graph_acl_clause(ctx: RequestContext, write: bool = False) -> tuple[str, list[Any]]:
@@ -1110,6 +1242,7 @@ class PostgresRepository(StorageRepository):
                 SELECT m.*
                 FROM memory_items m
                 WHERE m.tenant_id = %s AND m.space_id = %s AND m.user_id = %s
+                  AND m.layer = 'L1_fact'
                   AND m.content_hash = %s
                   AND m.status = 'active' AND m.valid_to IS NULL
                   AND {acl_sql}
@@ -1805,10 +1938,109 @@ class PostgresRepository(StorageRepository):
 
             await cur.execute(
                 f"""
+                SELECT memory_items.id
+                FROM memory_items
+                WHERE memory_items.tenant_id = %s
+                  AND memory_items.user_id = %s{items_filter}
+                """,
+                subject_params,
+            )
+            erased_memory_ids: list[str] = [str(r["id"]) for r in await cur.fetchall()]
+            seen_erased: set[str] = set(erased_memory_ids)
+            derived_filter = build_erase_space_filter(
+                "m", space_id, exclude_personal=exclude_personal, pg=True
+            )
+            source_erasure_filter = build_erase_space_filter(
+                "s", space_id, exclude_personal=exclude_personal, pg=True
+            )
+
+            # Seed derived L2_observation rows citing any erased subject memory_sources
+            # (handles dedup-merged shared sources and cases where own_mem_rows is empty).
+            source_derived_params: list[Any] = [ctx.tenant_id]
+            if space_id is not None:
+                source_derived_params.append(space_id)
+            source_derived_params.append(subject_id)
+            if space_id is not None:
+                source_derived_params.append(space_id)
+            await cur.execute(
+                f"""
+                SELECT m.id
+                FROM memory_items m
+                WHERE m.tenant_id = %s
+                  AND m.layer = 'L2_observation'{derived_filter}
+                  AND EXISTS (
+                      SELECT 1
+                      FROM memory_provenance p
+                      JOIN memory_sources s
+                        ON s.tenant_id = p.tenant_id AND s.id = p.source_id
+                      WHERE p.tenant_id = m.tenant_id
+                        AND p.memory_id = m.id
+                        AND s.subject_id = %s{source_erasure_filter}
+                  )
+                """,
+                source_derived_params,
+            )
+            for drow in await cur.fetchall():
+                did = str(drow["id"])
+                if did not in seen_erased:
+                    seen_erased.add(did)
+                    erased_memory_ids.append(did)
+
+            frontier = list(erased_memory_ids)
+            while frontier:
+                derived_params: list[Any] = [ctx.tenant_id]
+                if space_id is not None:
+                    derived_params.append(space_id)
+                derived_params.extend([list(frontier), list(frontier)])
+                await cur.execute(
+                    f"""
+                    SELECT m.id
+                    FROM memory_items m
+                    WHERE m.tenant_id = %s
+                      AND m.layer = 'L2_observation'{derived_filter}
+                      AND (
+                          EXISTS (
+                              SELECT 1 FROM memory_provenance p
+                              WHERE p.tenant_id = m.tenant_id
+                                AND p.memory_id = m.id
+                                AND p.parent_memory_id = ANY(%s)
+                          )
+                          OR (
+                              jsonb_typeof(m.attrs_json -> 'parent_memory_ids') = 'array'
+                              AND EXISTS (
+                                  SELECT 1 FROM jsonb_array_elements_text(
+                                      CASE
+                                          WHEN jsonb_typeof(
+                                              m.attrs_json -> 'parent_memory_ids'
+                                          ) = 'array'
+                                          THEN m.attrs_json -> 'parent_memory_ids'
+                                          ELSE '[]'::jsonb
+                                      END
+                                  ) AS je(val)
+                                  WHERE je.val = ANY(%s)
+                              )
+                          )
+                      )
+                    """,
+                    derived_params,
+                )
+                next_frontier: list[str] = []
+                for drow in await cur.fetchall():
+                    did = str(drow["id"])
+                    if did not in seen_erased:
+                        seen_erased.add(did)
+                        erased_memory_ids.append(did)
+                        next_frontier.append(did)
+                frontier = next_frontier
+
+            await cur.execute(
+                f"""
                 DELETE FROM memory_provenance
                 WHERE tenant_id = %s
                   AND (
-                      memory_id IN (
+                      memory_id = ANY(%s)
+                      OR parent_memory_id = ANY(%s)
+                      OR memory_id IN (
                           SELECT id FROM memory_items
                           WHERE tenant_id = %s AND user_id = %s{items_filter}
                       )
@@ -1818,7 +2050,13 @@ class PostgresRepository(StorageRepository):
                       )
                   )
                 """,
-                [ctx.tenant_id, *subject_params, *subject_params],
+                [
+                    ctx.tenant_id,
+                    erased_memory_ids,
+                    erased_memory_ids,
+                    *subject_params,
+                    *subject_params,
+                ],
             )
             prov_count = max(0, int(cur.rowcount or 0))
 
@@ -1827,7 +2065,8 @@ class PostgresRepository(StorageRepository):
                 DELETE FROM memory_revisions
                 WHERE tenant_id = %s
                   AND (
-                      memory_id IN (
+                      memory_id = ANY(%s)
+                      OR memory_id IN (
                           SELECT id FROM memory_items
                           WHERE tenant_id = %s AND user_id = %s{items_filter}
                       )
@@ -1837,7 +2076,7 @@ class PostgresRepository(StorageRepository):
                       )
                   )
                 """,
-                [ctx.tenant_id, *subject_params, *subject_params],
+                [ctx.tenant_id, erased_memory_ids, *subject_params, *subject_params],
             )
             rev_count = max(0, int(cur.rowcount or 0))
 
@@ -1846,7 +2085,9 @@ class PostgresRepository(StorageRepository):
                 DELETE FROM memory_links
                 WHERE tenant_id = %s{links_filter}
                   AND (
-                      from_memory_id IN (
+                      from_memory_id = ANY(%s)
+                      OR to_memory_id = ANY(%s)
+                      OR from_memory_id IN (
                           SELECT id FROM memory_items
                           WHERE tenant_id = %s AND user_id = %s{items_filter}
                       )
@@ -1861,16 +2102,24 @@ class PostgresRepository(StorageRepository):
                       )
                   )
                 """,
-                [*scoped_prefix_params, *subject_params, *subject_params, *subject_params],
+                [
+                    *scoped_prefix_params,
+                    erased_memory_ids,
+                    erased_memory_ids,
+                    *subject_params,
+                    *subject_params,
+                    *subject_params,
+                ],
             )
             links_count = max(0, int(cur.rowcount or 0))
 
             await cur.execute(
                 f"""
                 DELETE FROM memory_items
-                WHERE tenant_id = %s AND user_id = %s{items_filter}
+                WHERE tenant_id = %s{items_filter}
+                  AND (user_id = %s OR id = ANY(%s))
                 """,
-                subject_params,
+                [*scoped_prefix_params, subject_id, erased_memory_ids],
             )
             items_count = max(0, int(cur.rowcount or 0))
 
@@ -4168,3 +4417,504 @@ class PostgresRepository(StorageRepository):
             ordered_node_rows = [node_rows_by_id[mid] for mid in node_ids]
             nodes = await self._hydrate_items(cur, ctx.tenant_id, ordered_node_rows)
             return entities, links, nodes
+
+    async def _assert_restricted_dream_writable(
+        self,
+        cur: Any,
+        ctx: RequestContext,
+        space_id: str,
+        uri_path: str,
+        bucket_uri: str,
+    ) -> None:
+        if "admin" in ctx.roles:
+            return
+        obs_match_sql = _pg_uri_prefix_match_sql("%s")
+        bucket_match_sql = _pg_entity_uri_prefix_match_sql("%s")
+        await cur.execute(
+            f"""
+            SELECT 1 FROM memory_acl a
+            WHERE a.tenant_id = %s AND a.space_id = %s
+              AND a.principal_id = %s AND a.permission IN ('write', 'admin')
+              AND {obs_match_sql}
+              AND {bucket_match_sql}
+            LIMIT 1
+            """,
+            (
+                ctx.tenant_id,
+                space_id,
+                ctx.user_id,
+                uri_path,
+                uri_path,
+                uri_path,
+                bucket_uri,
+                bucket_uri,
+                bucket_uri,
+                bucket_uri,
+                bucket_uri,
+            ),
+        )
+        authorized = await cur.fetchone()
+        if authorized is None:
+            raise PermissionError("Write ACL denied for restricted dream observation")
+
+    async def list_active_l1_for_dream(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        visibility: Visibility | None = None,
+        limit: int = 500,
+    ) -> list[MemoryItem]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit!r}")
+
+        acl_sql, acl_params = _dream_write_acl_clause(ctx)
+        clauses = [
+            "m.tenant_id = %s",
+            "m.space_id = %s",
+            "m.layer = 'L1_fact'",
+            "m.status = 'active'",
+            "m.valid_to IS NULL",
+            acl_sql,
+        ]
+        params: list[Any] = [ctx.tenant_id, space_id, *acl_params]
+        if visibility is not None:
+            vis = Visibility(visibility)
+            clauses.append("m.visibility = %s")
+            params.append(vis.value)
+        params.append(limit)
+
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT m.*
+                FROM memory_items m
+                WHERE {" AND ".join(clauses)}
+                ORDER BY m.recorded_at DESC, m.id ASC
+                LIMIT %s
+                """,
+                params,
+            )
+            rows = await cur.fetchall()
+            return await self._hydrate_items(cur, ctx.tenant_id, rows)
+
+    async def update_memory_decay_weights(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        weights: dict[str, float],
+    ) -> int:
+        if not weights:
+            return 0
+
+        validated: list[tuple[str, float]] = []
+        for mid, raw_w in sorted(weights.items()):
+            if not isinstance(mid, str) or not mid:
+                raise ValueError(f"memory_id must be a non-empty string, got {mid!r}")
+            if isinstance(raw_w, bool) or not isinstance(raw_w, (int, float)):
+                raise ValueError(
+                    f"decay_weight must be a finite float in (0.0, 1.0], got {raw_w!r}"
+                )
+            fw = float(raw_w)
+            if not math.isfinite(fw) or fw <= 0.0 or fw > 1.0:
+                raise ValueError(
+                    f"decay_weight must be a finite float in (0.0, 1.0], got {raw_w!r}"
+                )
+            validated.append((mid, fw))
+
+        acl_sql, acl_params = _dream_write_acl_clause(ctx)
+        updated = 0
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            for mid, fw in validated:
+                await cur.execute(
+                    f"""
+                    UPDATE memory_items AS m
+                    SET attrs_json = jsonb_set(
+                        COALESCE(attrs_json, '{{}}'::jsonb),
+                        '{{decay_weight}}',
+                        to_jsonb(%s::double precision),
+                        true
+                    )
+                    WHERE m.tenant_id = %s
+                      AND m.space_id = %s
+                      AND m.id = %s
+                      AND m.status = 'active'
+                      AND m.valid_to IS NULL
+                      AND {acl_sql}
+                    """,
+                    [fw, ctx.tenant_id, space_id, mid, *acl_params],
+                )
+                updated += max(0, int(cur.rowcount or 0))
+        return updated
+
+    async def commit_dream_observation(
+        self,
+        ctx: RequestContext,
+        observation: MemoryItem,
+        embedding: list[float],
+        *,
+        bucket_scope: str,
+        expected_parent_versions: dict[str, int],
+        parent_source_pairs: list[tuple[str, str]],
+        supersede_existing_in_bucket: bool = True,
+    ) -> MemoryItem | None:
+        if observation.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant observation write denied")
+        if observation.layer != MemoryLayer.L2_OBSERVATION:
+            raise ValueError(
+                f"commit_dream_observation requires MemoryLayer.L2_OBSERVATION, "
+                f"got {observation.layer!r}"
+            )
+        if len(embedding) != self.embedding_dim:
+            raise ValueError(
+                f"Expected embedding dimension {self.embedding_dim}, got {len(embedding)}"
+            )
+        if not expected_parent_versions:
+            raise ValueError("expected_parent_versions must be non-empty")
+
+        expected_versions: dict[str, int] = {}
+        for pid, ver in expected_parent_versions.items():
+            if not isinstance(pid, str) or not pid:
+                raise ValueError(f"Invalid parent memory id: {pid!r}")
+            if isinstance(ver, bool) or not isinstance(ver, int) or ver < 1:
+                raise ValueError(f"Invalid expected parent version for {pid!r}: {ver!r}")
+            expected_versions[pid] = ver
+
+        effective_bucket_scope = _compute_observation_bucket_scope(
+            observation.visibility,
+            user_id=observation.user_id,
+            agent_id=observation.agent_id,
+            uri_path=observation.uri_path,
+        )
+        if (
+            not isinstance(bucket_scope, str)
+            or not bucket_scope
+            or bucket_scope != effective_bucket_scope
+        ):
+            raise PermissionError("Observation bucket_scope mismatch")
+
+        if observation.visibility == Visibility.PRIVATE and observation.user_id != ctx.user_id:
+            raise PermissionError("Cannot commit another user's private observation")
+        if observation.visibility == Visibility.AGENT and observation.agent_id != ctx.agent_id:
+            raise PermissionError("Cannot commit another agent's observation")
+
+        parent_ids = sorted(expected_versions.keys())
+        obs_id = observation.id or f"obs_{uuid.uuid4().hex[:12]}"
+        obs_version = max(1, int(observation.version))
+        now_utc = utc_now()
+        fts_tokens = observation.fts_tokens or tokenize_for_fts(observation.text)
+        content_hash = (
+            observation.content_hash
+            or hashlib.md5(
+                " ".join(observation.text.strip().lower().split()).encode("utf-8")
+            ).hexdigest()
+        )
+        attrs = dict(observation.attrs)
+        attrs["bucket_scope"] = effective_bucket_scope
+        attrs["parent_memory_ids"] = parent_ids
+        vec_param = Vector(embedding)
+        lock_key = (
+            f"dream:{ctx.tenant_id}:{observation.space_id}:"
+            f"{observation.visibility.value}:{effective_bucket_scope}"
+        ).replace("\x00", "\\u0000")
+
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (lock_key,),
+            )
+
+            space_row = await self._fetch_space_write_row(cur, ctx, observation.space_id)
+            is_personal_space = (
+                space_row is not None and space_row["kind"] == SpaceKind.PERSONAL.value
+            ) or (space_row is None and observation.space_id.startswith("personal:"))
+            if is_personal_space and not eval_space_write_access(
+                ctx, observation.space_id, space_row
+            ):
+                raise PermissionError(
+                    f"Dream observation write ACL denied for space {observation.space_id!r}"
+                )
+            if observation.visibility == Visibility.TEAM:
+                if not eval_space_write_access(ctx, observation.space_id, space_row):
+                    raise PermissionError(
+                        f"Dream observation write ACL denied for space {observation.space_id!r}"
+                    )
+            elif observation.visibility == Visibility.RESTRICTED:
+                bucket_uri = _normalize_observation_restricted_bucket(observation.uri_path)
+                await self._assert_restricted_dream_writable(
+                    cur, ctx, observation.space_id, observation.uri_path, bucket_uri
+                )
+
+            await cur.execute(
+                """
+                SELECT id, version, status, valid_to, visibility, user_id, agent_id, uri_path
+                FROM memory_items
+                WHERE tenant_id = %s AND space_id = %s AND id = ANY(%s)
+                ORDER BY id ASC
+                FOR SHARE
+                """,
+                (ctx.tenant_id, observation.space_id, parent_ids),
+            )
+            parent_rows = await cur.fetchall()
+
+            for prow in parent_rows:
+                p_vis = Visibility(prow["visibility"])
+                p_scope = compute_entity_owner_scope(
+                    p_vis,
+                    user_id=str(prow["user_id"]),
+                    agent_id=str(prow["agent_id"]),
+                    uri_path=str(prow["uri_path"]),
+                )
+                if (p_vis, p_scope) != (observation.visibility, effective_bucket_scope):
+                    raise PermissionError("Cross-bucket consolidation forbidden")
+
+            if len(parent_rows) != len(expected_versions):
+                return None
+
+            seen_parents: set[str] = set()
+            for prow in parent_rows:
+                pid = str(prow["id"])
+                if pid not in expected_versions:
+                    return None
+                if prow["status"] != MemoryStatus.ACTIVE.value or prow["valid_to"] is not None:
+                    return None
+                if int(prow["version"]) != expected_versions[pid]:
+                    return None
+                seen_parents.add(pid)
+            if len(seen_parents) != len(expected_versions):
+                return None
+
+            if supersede_existing_in_bucket:
+                await cur.execute(
+                    """
+                    SELECT id, status, valid_to, version
+                    FROM memory_items
+                    WHERE tenant_id = %s
+                      AND space_id = %s
+                      AND layer = 'L2_observation'
+                      AND status = 'active'
+                      AND valid_to IS NULL
+                      AND visibility = %s
+                      AND attrs_json ->> 'bucket_scope' = %s
+                    ORDER BY id ASC
+                    FOR UPDATE
+                    """,
+                    (
+                        ctx.tenant_id,
+                        observation.space_id,
+                        observation.visibility.value,
+                        effective_bucket_scope,
+                    ),
+                )
+                prior_rows = await cur.fetchall()
+                for prior in prior_rows:
+                    old_ver = int(prior["version"])
+                    new_ver = old_ver + 1
+                    prev_vt = _parse_dt(prior["valid_to"])
+                    await cur.execute(
+                        """
+                        UPDATE memory_items
+                        SET status = 'invalidated',
+                            valid_to = %s,
+                            expired_at = %s,
+                            version = version + 1
+                        WHERE tenant_id = %s AND id = %s
+                        """,
+                        (now_utc, now_utc, ctx.tenant_id, prior["id"]),
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO memory_revisions (
+                            id, tenant_id, memory_id, action, reason, actor_id,
+                            before_json, after_json, created_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            f"rev_{uuid.uuid4().hex[:12]}",
+                            ctx.tenant_id,
+                            prior["id"],
+                            "invalidate",
+                            "dream_superseded",
+                            ctx.user_id,
+                            json.dumps(
+                                {
+                                    "status": prior["status"],
+                                    "valid_to": prev_vt.isoformat() if prev_vt else None,
+                                    "version": old_ver,
+                                },
+                                ensure_ascii=False,
+                            ),
+                            json.dumps(
+                                {
+                                    "status": MemoryStatus.INVALIDATED.value,
+                                    "valid_to": now_utc.isoformat(),
+                                    "expired_at": now_utc.isoformat(),
+                                    "version": new_ver,
+                                    "superseded_by": obs_id,
+                                },
+                                ensure_ascii=False,
+                            ),
+                            now_utc,
+                        ),
+                    )
+
+            try:
+                await cur.execute(
+                    """
+                    INSERT INTO memory_items (
+                        id, tenant_id, space_id, user_id, agent_id, visibility, uri_path,
+                        layer, fact_type, text, summary_l0, content_hash, fts_tokens, embedding,
+                        attrs_json, valid_from, valid_to, recorded_at, expired_at, mentioned_at,
+                        confidence, proof_count, status, extractor_model, prompt_version, version
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, NULL, %s, NULL, %s,
+                        %s, %s, 'active', %s, %s, %s
+                    )
+                    RETURNING *
+                    """,
+                    (
+                        obs_id,
+                        ctx.tenant_id,
+                        observation.space_id,
+                        observation.user_id,
+                        observation.agent_id,
+                        observation.visibility.value,
+                        observation.uri_path,
+                        MemoryLayer.L2_OBSERVATION.value,
+                        observation.fact_type.value,
+                        observation.text,
+                        observation.summary_l0,
+                        content_hash,
+                        fts_tokens,
+                        vec_param,
+                        Jsonb(attrs),
+                        _ensure_utc(observation.valid_from) or now_utc,
+                        _ensure_utc(observation.recorded_at) or now_utc,
+                        _ensure_utc(observation.mentioned_at) or now_utc,
+                        float(observation.confidence),
+                        int(observation.proof_count),
+                        observation.extractor_model,
+                        observation.prompt_version,
+                        obs_version,
+                    ),
+                )
+            except psycopg.errors.InsufficientPrivilege as exc:
+                raise PermissionError("Cross-tenant observation write denied") from exc
+
+            stored = await cur.fetchone()
+            assert stored is not None
+
+            seen_sources: set[str] = set()
+            for raw_parent_id, raw_source_id in parent_source_pairs:
+                sid = str(raw_source_id or "").strip()
+                if not sid or sid in seen_sources:
+                    continue
+                seen_sources.add(sid)
+                parent_mem_id = str(raw_parent_id or "").strip() or None
+                await cur.execute(
+                    """
+                    INSERT INTO memory_provenance (
+                        tenant_id, memory_id, source_id, parent_memory_id, created_at
+                    ) VALUES (%s, %s, %s, %s, %s)
+                    ON CONFLICT (memory_id, source_id) DO NOTHING
+                    """,
+                    (ctx.tenant_id, obs_id, sid, parent_mem_id, now_utc),
+                )
+
+            for parent_id in parent_ids:
+                if parent_id == obs_id:
+                    continue
+                await cur.execute(
+                    """
+                    INSERT INTO memory_links (
+                        id, tenant_id, space_id, from_memory_id, to_memory_id,
+                        link_type, entity_id, weight, created_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (
+                        tenant_id, space_id, from_memory_id, to_memory_id, link_type, entity_id
+                    )
+                    DO UPDATE SET weight = GREATEST(memory_links.weight, EXCLUDED.weight)
+                    """,
+                    (
+                        f"lnk_{uuid.uuid4().hex[:12]}",
+                        ctx.tenant_id,
+                        observation.space_id,
+                        obs_id,
+                        parent_id,
+                        LinkType.RELATED.value,
+                        "",
+                        1.0,
+                        now_utc,
+                    ),
+                )
+
+            await cur.execute(
+                """
+                INSERT INTO memory_revisions (
+                    id, tenant_id, memory_id, action, reason, actor_id,
+                    before_json, after_json, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, NULL, %s, %s)
+                """,
+                (
+                    f"rev_{uuid.uuid4().hex[:12]}",
+                    ctx.tenant_id,
+                    obs_id,
+                    "dream_consolidate",
+                    "dream_consolidation",
+                    ctx.user_id,
+                    json.dumps(
+                        {
+                            "text": observation.text,
+                            "status": MemoryStatus.ACTIVE.value,
+                            "version": obs_version,
+                            "bucket_scope": effective_bucket_scope,
+                            "parent_memory_ids": parent_ids,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now_utc,
+                ),
+            )
+            return _row_to_item(stored, sorted(seen_sources))
+
+    async def list_active_spaces_for_dream(
+        self,
+        ctx: RequestContext,
+        *,
+        limit: int = 100,
+    ) -> list[SpaceRecord]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit!r}")
+
+        is_admin = 1 if "admin" in ctx.roles else 0
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                """
+                SELECT sp.*
+                FROM spaces sp
+                WHERE sp.tenant_id = %s
+                  AND (
+                      (sp.kind = 'personal' AND sp.owner_id = %s)
+                      OR (
+                          sp.kind != 'personal' AND (
+                              %s = 1
+                              OR sp.owner_id = %s
+                              OR EXISTS (
+                                  SELECT 1 FROM memory_acl a
+                                  WHERE a.tenant_id = sp.tenant_id
+                                    AND a.space_id = sp.id
+                                    AND a.principal_id = %s
+                                    AND a.permission IN ('write', 'admin')
+                              )
+                          )
+                      )
+                  )
+                ORDER BY sp.created_at DESC, sp.id ASC
+                LIMIT %s
+                """,
+                (ctx.tenant_id, ctx.user_id, is_admin, ctx.user_id, ctx.user_id, limit),
+            )
+            rows = await cur.fetchall()
+            return [_row_to_space(r) for r in rows]

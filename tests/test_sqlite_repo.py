@@ -16,8 +16,10 @@ from memohub.models import (
     FactType,
     LinkType,
     MemoryItem,
+    MemoryLayer,
     MemoryLink,
     MemorySource,
+    RecallFilters,
     RequestContext,
     SpaceKind,
     SpaceRecord,
@@ -37,7 +39,7 @@ async def test_sqlite_contract_bitemporal_acl_and_erasure(tmp_path: Path) -> Non
 
         # Verify all 11 SQLite tables have strictly 0 residue for erased tenants
         assert repo._conn is not None
-        for erased_tenant in ("tenant_erase", "tenant_graph_erase"):
+        for erased_tenant in ("tenant_erase", "tenant_graph_erase", "tenant_dream_erase"):
             for table in (
                 "memory_items",
                 "memory_sources",
@@ -575,5 +577,207 @@ async def test_sqlite_light_graph_persistence_and_zero_residue(tmp_path: Path) -
                     canonical_name="secretbucketent",
                 ),
             )
+    finally:
+        await repo2.close()
+
+
+async def test_sqlite_dream_persistence_provenance_and_derived_l2_zero_residue(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "梦境持久化目录" / "memohub.db"
+    admin = RequestContext(
+        tenant_id="t_dream_disk", user_id="boss", agent_id="claude", roles=["admin"]
+    )
+    alice = RequestContext(
+        tenant_id="t_dream_disk", user_id="alice", agent_id="claude", roles=["member"]
+    )
+    bob = RequestContext(
+        tenant_id="t_dream_disk", user_id="bob", agent_id="claude", roles=["member"]
+    )
+
+    repo1 = SqliteRepository(str(db_file), embedding_dim=16)
+    await repo1.init_schema()
+    try:
+        await repo1.ensure_space(
+            admin,
+            SpaceRecord(
+                id="team:disk_dream",
+                tenant_id="t_dream_disk",
+                kind=SpaceKind.TEAM,
+                owner_id="boss",
+            ),
+        )
+        for uid in ("alice", "bob"):
+            await repo1.grant_acl(
+                admin,
+                AclEntry(
+                    id=f"acl_dd_{uid}",
+                    tenant_id="t_dream_disk",
+                    space_id="team:disk_dream",
+                    resource_uri_prefix="mem://team/disk_dream/",
+                    principal_id=uid,
+                    permission=AclPermission.WRITE,
+                ),
+            )
+
+        src_a = MemorySource(
+            id="src_dd_a",
+            tenant_id="t_dream_disk",
+            space_id="team:disk_dream",
+            subject_id="alice",
+            content="Alice 持久化测试事实",
+            content_hash="h_src_dd_a",
+            operation_id="op_dd_a",
+        )
+        src_b = MemorySource(
+            id="src_dd_b",
+            tenant_id="t_dream_disk",
+            space_id="team:disk_dream",
+            subject_id="bob",
+            content="Bob 持久化测试事实",
+            content_hash="h_src_dd_b",
+            operation_id="op_dd_b",
+        )
+        await repo1.save_source(alice, src_a)
+        await repo1.save_source(bob, src_b)
+
+        m_a = await repo1.upsert_memory(
+            alice,
+            MemoryItem(
+                id="m_dd_a",
+                tenant_id="t_dream_disk",
+                space_id="team:disk_dream",
+                user_id="alice",
+                visibility=Visibility.TEAM,
+                uri_path="mem://team/disk_dream/a.md",
+                text="Alice 负责队列调度模块",
+                content_hash="h_m_dd_a",
+                source_ids=[src_a.id],
+            ),
+            deterministic_embed("Alice 负责队列调度模块", 16),
+        )
+        m_b = await repo1.upsert_memory(
+            bob,
+            MemoryItem(
+                id="m_dd_b",
+                tenant_id="t_dream_disk",
+                space_id="team:disk_dream",
+                user_id="bob",
+                visibility=Visibility.TEAM,
+                uri_path="mem://team/disk_dream/b.md",
+                text="Bob 负责持久化存储模块",
+                content_hash="h_m_dd_b",
+                source_ids=[src_b.id],
+            ),
+            deterministic_embed("Bob 负责持久化存储模块", 16),
+        )
+        obs = await repo1.commit_dream_observation(
+            bob,
+            MemoryItem(
+                id="obs_dd_shared",
+                tenant_id="t_dream_disk",
+                space_id="team:disk_dream",
+                user_id="bob",
+                visibility=Visibility.TEAM,
+                uri_path="mem://team/disk_dream/observations/obs_dd_shared.md",
+                layer=MemoryLayer.L2_OBSERVATION,
+                text="团队分工洞察：队列调度与持久化存储协作",
+            ),
+            deterministic_embed("团队分工洞察 队列调度与持久化存储协作", 16),
+            bucket_scope="team",
+            expected_parent_versions={m_a.id: 1, m_b.id: 1},
+            parent_source_pairs=[(m_a.id, src_a.id), (m_b.id, src_b.id)],
+        )
+        assert obs is not None
+
+        # Verify parent_memory_id rows in SQLite memory_provenance directly
+        assert repo1._conn is not None
+        prov_rows = repo1._conn.execute(
+            """
+            SELECT source_id, parent_memory_id
+            FROM memory_provenance
+            WHERE tenant_id = 't_dream_disk' AND memory_id = 'obs_dd_shared'
+            ORDER BY source_id ASC
+            """
+        ).fetchall()
+        assert [(r["source_id"], r["parent_memory_id"]) for r in prov_rows] == [
+            ("src_dd_a", "m_dd_a"),
+            ("src_dd_b", "m_dd_b"),
+        ]
+
+        # Also seed a provenance-only derived observation (attrs_json stripped of parent_memory_ids)
+        # to prove memory_provenance.parent_memory_id alone triggers GDPR erasure closure.
+        obs_prov_only = await repo1.commit_dream_observation(
+            bob,
+            MemoryItem(
+                id="obs_dd_prov_only",
+                tenant_id="t_dream_disk",
+                space_id="team:disk_dream",
+                user_id="bob",
+                visibility=Visibility.TEAM,
+                uri_path="mem://team/disk_dream/observations/obs_dd_prov_only.md",
+                layer=MemoryLayer.L2_OBSERVATION,
+                text="团队分工洞察：仅溯源血缘引用",
+            ),
+            deterministic_embed("团队分工洞察 仅溯源血缘引用", 16),
+            bucket_scope="team",
+            expected_parent_versions={m_a.id: 1, m_b.id: 1},
+            parent_source_pairs=[(m_a.id, src_b.id)],
+            supersede_existing_in_bucket=False,
+        )
+        assert obs_prov_only is not None
+        with repo1._tx() as conn:
+            conn.execute(
+                "UPDATE memory_items SET attrs_json = '{}' WHERE id = 'obs_dd_prov_only'"
+            )
+    finally:
+        await repo1.close()
+
+    # Reopen from disk and confirm L2_observation recall + derived GDPR erasure zero residue
+    repo2 = SqliteRepository(str(db_file), embedding_dim=16)
+    await repo2.init_schema()
+    try:
+        l2_hits = await repo2.hybrid_search(
+            bob,
+            "team:disk_dream",
+            "团队分工洞察",
+            deterministic_embed("团队分工洞察 队列调度与持久化存储协作", 16),
+            top_k=10,
+            filters=RecallFilters(layers=[MemoryLayer.L2_OBSERVATION]),
+        )
+        assert {m.id for m in l2_hits} == {"obs_dd_shared", "obs_dd_prov_only"}
+
+        erased = await repo2.cascade_erase_subject(admin, "team:disk_dream", "alice")
+        assert erased["items"] == 3  # m_dd_a + obs_dd_shared + obs_dd_prov_only
+        assert erased["sources"] == 1
+
+        # Verify strictly 0 residue for BOTH derived observations across every storage table
+        assert repo2._conn is not None
+        for wiped_id in ("m_dd_a", "obs_dd_shared", "obs_dd_prov_only"):
+            for table, col in (
+                ("memory_items", "id"),
+                ("memory_vec", "memory_id"),
+                ("memory_fts", "memory_id"),
+                ("memory_provenance", "memory_id"),
+                ("memory_revisions", "memory_id"),
+                ("memory_links", "from_memory_id"),
+                ("memory_links", "to_memory_id"),
+            ):
+                cnt = repo2._conn.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE {col} = ?",
+                    (wiped_id,),
+                ).fetchone()[0]
+                assert cnt == 0, f"Expected 0 rows in {table}.{col} for {wiped_id}, got {cnt}"
+
+        # Bob's own L1 fact & its vector/FTS/provenance indices remain 100% intact!
+        bob_l1_hits = await repo2.hybrid_search(
+            bob,
+            "team:disk_dream",
+            "持久化存储",
+            deterministic_embed("Bob 负责持久化存储模块", 16),
+            top_k=5,
+        )
+        assert [m.id for m in bob_l1_hits] == ["m_dd_b"]
+        assert [s.id for s in await repo2.get_provenance(bob, "m_dd_b")] == ["src_dd_b"]
     finally:
         await repo2.close()

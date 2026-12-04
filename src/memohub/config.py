@@ -62,5 +62,10 @@ class Settings(BaseSettings):
     block_prompt_injection: bool = True
     prompt_version: str = "v1"
 
+    # Dream Consolidation (v0.3-M2; background loop disabled by default)
+    dream_interval_s: float = Field(default=0.0, ge=0.0)
+    dream_min_facts: int = Field(default=3, ge=2)
+    dream_decay_half_life_days: float = Field(default=30.0, gt=0.0)
+
 
 settings = Settings()

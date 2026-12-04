@@ -20,6 +20,7 @@ from memohub.core.buffer_worker import (
     extract_bounded_entities,
     merge_profile_entries,
 )
+from memohub.core.dream_worker import DreamWorker
 from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
 from memohub.core.recall_assembler import assemble_recall_with_slots
@@ -40,6 +41,8 @@ from memohub.models import (
     BusinessEventKind,
     BusinessEventRequest,
     BusinessEventResponse,
+    DreamRequest,
+    DreamResponse,
     EntityRecord,
     ExtractStatus,
     FactType,
@@ -121,14 +124,26 @@ class MemoHubEngine:
         self.projector = projector
         self.rerank_client = rerank_client
         self.worker = ExtractionBufferWorker(cfg, repo, router, projector, guard=guard)
+        self.dream_worker = DreamWorker(cfg, repo, router, guard, projector, self.worker)
 
     async def start(self) -> None:
-        """Start background extraction worker lifecycle."""
+        """Start background extraction worker and optional Dream consolidation scheduler."""
         await self.worker.start()
+        await self.dream_worker.start()
 
     async def stop(self) -> None:
-        """Gracefully stop background extraction worker and drain pending buffers."""
+        """Gracefully stop background Dream scheduler and drain pending extraction buffers."""
+        await self.dream_worker.stop()
         await self.worker.stop()
+
+    async def run_dream(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        req: DreamRequest | None = None,
+    ) -> DreamResponse:
+        """Trigger visibility-bucketed Dream consolidation on space_id."""
+        return await self.dream_worker.run_space(ctx, space_id, req)
 
     async def retain(
         self, ctx: RequestContext, space_id: str, req: RetainRequest

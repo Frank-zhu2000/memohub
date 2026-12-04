@@ -243,6 +243,160 @@
         "title": "ConflictErrorResponse",
         "type": "object"
       },
+      "DreamBucketSummary": {
+        "description": "Per-visibility-bucket execution summary returned in DreamResponse.",
+        "properties": {
+          "active_l1_count": {
+            "default": 0,
+            "title": "Active L1 Count",
+            "type": "integer"
+          },
+          "decay_updated_count": {
+            "default": 0,
+            "title": "Decay Updated Count",
+            "type": "integer"
+          },
+          "deduped_count": {
+            "default": 0,
+            "title": "Deduped Count",
+            "type": "integer"
+          },
+          "observation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observation Id"
+          },
+          "owner_scope": {
+            "title": "Owner Scope",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "consolidated",
+              "skipped_idempotent",
+              "skipped_below_threshold",
+              "dry_run",
+              "aborted_conflict",
+              "aborted_erasure",
+              "no_output"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/Visibility"
+          }
+        },
+        "required": [
+          "visibility",
+          "owner_scope",
+          "status"
+        ],
+        "title": "DreamBucketSummary",
+        "type": "object"
+      },
+      "DreamRequest": {
+        "description": "Request payload for triggering visibility-bucketed Dream consolidation.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "title": "Dry Run",
+            "type": "boolean"
+          },
+          "min_facts": {
+            "anyOf": [
+              {
+                "maximum": 50.0,
+                "minimum": 2.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Facts"
+          },
+          "visibility": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Visibility"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "DreamRequest",
+        "type": "object"
+      },
+      "DreamResponse": {
+        "description": "Aggregate response returned by POST /v1/spaces/{space_id}/dream.",
+        "properties": {
+          "aborted_buckets": {
+            "default": 0,
+            "title": "Aborted Buckets",
+            "type": "integer"
+          },
+          "buckets": {
+            "items": {
+              "$ref": "#/components/schemas/DreamBucketSummary"
+            },
+            "title": "Buckets",
+            "type": "array"
+          },
+          "buckets_scanned": {
+            "default": 0,
+            "title": "Buckets Scanned",
+            "type": "integer"
+          },
+          "decay_updated": {
+            "default": 0,
+            "title": "Decay Updated",
+            "type": "integer"
+          },
+          "deduped_facts": {
+            "default": 0,
+            "title": "Deduped Facts",
+            "type": "integer"
+          },
+          "dry_run": {
+            "default": false,
+            "title": "Dry Run",
+            "type": "boolean"
+          },
+          "latency_ms": {
+            "default": 0.0,
+            "title": "Latency Ms",
+            "type": "number"
+          },
+          "observations_created": {
+            "default": 0,
+            "title": "Observations Created",
+            "type": "integer"
+          },
+          "skipped_buckets": {
+            "default": 0,
+            "title": "Skipped Buckets",
+            "type": "integer"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "space_id"
+        ],
+        "title": "DreamResponse",
+        "type": "object"
+      },
       "EntityRecord": {
         "description": "Visibility-bucketed lightweight entity node for relational 1-2 hop graph.",
         "properties": {
@@ -1993,6 +2147,20 @@
               }
             ],
             "title": "Fact Types"
+          },
+          "layers": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/MemoryLayer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Layers"
           },
           "min_confidence": {
             "anyOf": [
@@ -5142,6 +5310,123 @@
         ]
       }
     },
+    "/v1/spaces/{space_id}/dream": {
+      "post": {
+        "description": "Execute same-bucket redundant L1 deduplication, deterministic time-decay weight refresh, and L2_observation consolidation across caller-writable visibility buckets in `space_id`.",
+        "operationId": "run_dream_v1_spaces__space_id__dream_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DreamRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DreamResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing required cloud LLM, Embedding, or Rerank API configuration."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Trigger visibility-bucketed Dream consolidation",
+        "tags": [
+          "dream"
+        ]
+      }
+    },
     "/v1/spaces/{space_id}/events": {
       "post": {
         "description": "Verify optional `X-MemoHub-Signature-256` / `X-Hub-Signature-256` HMAC-SHA256 against exact raw request bytes before payload parsing, enforce L0 idempotency by `(kind, external_event_id)`, and atomically project adapted structured slots.",
@@ -7754,6 +8039,10 @@
     {
       "description": "Visibility-bucketed relational 1-2 hop entity and causal light-graph read queries with SQL-pushed ACL and bi-temporal `as_of` filtering.",
       "name": "graph"
+    },
+    {
+      "description": "Visibility-bucketed Dream consolidation: same-bucket redundant L1 deduplication, time-decay weight refresh, and L2_observation synthesis.",
+      "name": "dream"
     },
     {
       "description": "Thin Mem0 v1 / SDK v3 compatibility router delegating exclusively to `MemoHubEngine`.",

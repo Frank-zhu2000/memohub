@@ -18,7 +18,7 @@
 - **THEN** 所有新增 Python 薄壳文件 MUST 零命中 `memohub.core`/`memohub.storage`/DB 驱动导入且零 `.repo` 访问
 
 ### Requirement: REST API、Mem0 兼容层与 OpenAPI 快照同步
-系统 SHALL 提供完整类型化的 `/v1/*` REST API（含健康检查、核心读写、画像、`mem://` URI、治理/ACL/擦除、Personal `.md` 同步、结构化槽位、业务事件，以及空间配置 `PATCH /v1/spaces/{space_id}/config` 与审批队列 `/v1/spaces/{space_id}/reviews*` 端点）及 `/compat/mem0/*` 兼容端点。`/v1/*` 路由 MUST 声明 `BearerAuth` 安全方案与 `401` 响应，所有 2xx 响应 MUST 具备类型化 JSON Schema，OpenAPI 标签集合 MUST 纳入 `reviews`，且仓库检入的 `docs/openapi.json` MUST 与实时 `app.openapi()` 字节级一致。
+系统 SHALL 提供完整类型化的 `/v1/*` REST API（含健康检查、核心读写、画像、`mem://` URI、治理/ACL/擦除、Personal `.md` 同步、结构化槽位、业务事件、空间配置与审批队列，以及轻图查询 `GET /v1/spaces/{space_id}/graph`）及 `/compat/mem0/*` 兼容端点。`/v1/*` 路由 MUST 声明 `BearerAuth` 安全方案与 `401` 响应，所有 2xx 响应 MUST 具备类型化 JSON Schema，OpenAPI 标签集合 MUST 纳入 `graph`，且 `docs/openapi.json` MUST 与实时 `app.openapi()` 字节级一致。
 
 #### Scenario: OpenAPI 快照与实时应用严格同步
 - **WHEN** 运行 `test_openapi_schema_completeness_and_checked_in_snapshot_sync`
@@ -27,6 +27,10 @@
 #### Scenario: 新增审批与空间配置端点满足 OpenAPI 完整性与快照同步门禁
 - **WHEN** 校验 OpenAPI Schema 中的 `reviews` 标签与新增路径
 - **THEN** `docs/openapi.json` MUST 包含 `PATCH /v1/spaces/{space_id}/config`、`GET/POST /v1/spaces/{space_id}/reviews`、`GET /v1/spaces/{space_id}/reviews/{review_id}` 及 `:approve`/`:reject`/`:retract`/`:cancel` 路径与完整响应 Schema
+
+#### Scenario: 新增轻图查询端点与 graph 标签满足 OpenAPI 同步门禁
+- **WHEN** 校验 OpenAPI Schema 中的 `graph` 标签与 `GET /v1/spaces/{space_id}/graph` 路径
+- **THEN** `docs/openapi.json` MUST 包含 `graph` 标签、`GET /v1/spaces/{space_id}/graph` 及 `GraphQueryResponse`/`EntityRecord`/`MemoryLink` 类型化响应 Schema，并与实时 `app.openapi()` 字节级一致
 
 ### Requirement: MCP 工具薄壳与 SKILL.md 参数零漂移
 `src/memohub/mcp_server/server.py` SHALL 通过纯 HTTP 转发注册 9 个 MCP 工具：`memory_profile`、`memory_recall`、`memory_retain`、`memory_browse`、`memory_forget`、`memory_slot_get`、`memory_slot_set`、`memory_review_list`、`memory_review_decide`，继续严格遵守零 `memohub.core`/`memohub.storage`/驱动导入与零 `.repo` 访问的 AST 边界；`packages/agent-plugin/skills/memohub-memory/SKILL.md` MUST 为全部 9 个工具提供对应小节并以反引号记录所有输入参数名。

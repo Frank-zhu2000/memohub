@@ -5647,11 +5647,26 @@ async def assert_v10_subject_keys_and_cold_archive_contract(
         await repo.mark_source_archived(bob, missing_blob, placeholder="[ARCHIVED]")
     assert (
         await repo.mark_source_archived(
-            owner_u, missing_blob, placeholder="[ARCHIVED:src_v10_concurrently_erased]"
+            owner_u,
+            missing_blob.model_copy(update={"key_id": "skey_never_persisted_on_erased_src"}),
+            placeholder="[ARCHIVED:src_v10_concurrently_erased]",
+            new_subject_key=SubjectKeyRecord(
+                id="skey_never_persisted_on_erased_src",
+                tenant_id="tenant_v10_archive",
+                subject_id_hash=alice_hash,
+                key_version=99,
+                kms_provider="local",
+                kek_id="master-v1",
+                wrapped_dek="bmV2ZXI=",
+                dek_nonce="bm9uY2U=",
+            ),
         )
         is False
     )
     assert await repo.get_cold_archive_blobs(owner_u, ["src_v10_concurrently_erased"]) == {}
+    assert (
+        await repo.get_subject_key_by_id(owner_u, "skey_never_persisted_on_erased_src") is None
+    )
 
     blob_alice_team = ColdArchiveBlob(
         source_id="src_v10_old_conv",
@@ -5783,6 +5798,61 @@ async def assert_v10_subject_keys_and_cold_archive_contract(
     assert bob_erased["destroyed_keys"] == 1
     assert await repo.get_active_subject_key(bob, "bob") is None
     assert await repo.get_cold_archive_blobs(bob, ["src_v10_new_tool"]) == {}
+
+    # 6. Atomic new_subject_key persistence inside mark_source_archived auto-increments key_version
+    src_bob_atomic = MemorySource(
+        id="src_v10_bob_atomic",
+        tenant_id="tenant_v10_archive",
+        space_id="team:archive_eng",
+        subject_id="bob",
+        content="Bob atomic key rotation archive content",
+        content_hash=hashlib.md5(b"Bob atomic key rotation archive content").hexdigest(),
+        visibility=Visibility.TEAM,
+        extract_status=ExtractStatus.DONE,
+    )
+    await repo.save_source(bob, src_bob_atomic)
+    atomic_key = SubjectKeyRecord(
+        id="skey_bob_atomic_v2",
+        tenant_id="tenant_v10_archive",
+        subject_id_hash=bob_hash,
+        key_version=1,
+        kms_provider="local",
+        kek_id="master-v1",
+        wrapped_dek="YXRvbWljX2Rlaw==",
+        dek_nonce="YXRvbWljX25vbmNl",
+    )
+    atomic_blob = ColdArchiveBlob(
+        source_id="src_v10_bob_atomic",
+        tenant_id="tenant_v10_archive",
+        space_id="team:archive_eng",
+        subject_id="bob",
+        object_key=f"memohub/tenant_v10_archive/team%3Aarchive_eng/{bob_hash}/src_v10_bob_atomic.mha1",
+        archive_uri=(
+            f"s3://memohub-test/memohub/tenant_v10_archive/team%3Aarchive_eng/"
+            f"{bob_hash}/src_v10_bob_atomic.mha1"
+        ),
+        key_id="skey_bob_atomic_v2",
+        ciphertext_sha256="7" * 64,
+        plaintext_sha256="8" * 64,
+        plaintext_bytes=len(src_bob_atomic.content.encode("utf-8")),
+        ciphertext_bytes=len(src_bob_atomic.content.encode("utf-8")) + 32,
+    )
+    assert (
+        await repo.mark_source_archived(
+            admin,
+            atomic_blob,
+            placeholder="[ARCHIVED:src_v10_bob_atomic]",
+            new_subject_key=atomic_key,
+        )
+        is True
+    )
+    bob_v2 = await repo.get_active_subject_key(bob, "bob")
+    assert bob_v2 is not None
+    assert bob_v2.id == "skey_bob_atomic_v2"
+    assert bob_v2.key_version == 2
+    bob_cleanup = await repo.cascade_erase_subject(bob, "team:archive_eng", "bob")
+    assert bob_cleanup["archive_blobs"] == 1
+    assert bob_cleanup["destroyed_keys"] == 1
 
 
 async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:

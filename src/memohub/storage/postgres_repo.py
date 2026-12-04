@@ -5338,9 +5338,22 @@ class PostgresRepository(StorageRepository):
         blob: ColdArchiveBlob,
         *,
         placeholder: str,
+        new_subject_key: SubjectKeyRecord | None = None,
     ) -> bool:
         if blob.tenant_id != ctx.tenant_id:
             raise PermissionError("Cross-tenant archive write denied")
+        if new_subject_key is not None:
+            if new_subject_key.tenant_id != ctx.tenant_id:
+                raise PermissionError("Cross-tenant subject key creation denied")
+            expected_hash = compute_subject_key_hash(ctx.tenant_id, blob.subject_id)
+            if new_subject_key.subject_id_hash != expected_hash:
+                raise InvalidInputError(
+                    "new_subject_key subject_id_hash does not match ColdArchiveBlob subject_id"
+                )
+            if new_subject_key.id != blob.key_id:
+                raise InvalidInputError(
+                    "new_subject_key.id does not match ColdArchiveBlob.key_id"
+                )
         async with self._tenant_tx(ctx.tenant_id) as cur:
             await cur.execute(
                 "SELECT kind, owner_id FROM spaces WHERE tenant_id = %s AND id = %s LIMIT 1",
@@ -5366,6 +5379,55 @@ class PostgresRepository(StorageRepository):
                 raise InvalidInputError(
                     "ColdArchiveBlob subject_id does not match memory_sources.subject_id"
                 )
+
+            if new_subject_key is not None:
+                lock_key = f"subject_key:{ctx.tenant_id}:{new_subject_key.subject_id_hash}"
+                await cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (lock_key,),
+                )
+                await cur.execute(
+                    """
+                    SELECT COALESCE(MAX(key_version), 0) AS max_ver
+                    FROM subject_keys
+                    WHERE tenant_id = %s AND subject_id_hash = %s
+                    """,
+                    (ctx.tenant_id, new_subject_key.subject_id_hash),
+                )
+                ver_row = await cur.fetchone()
+                max_ver = int(ver_row["max_ver"]) if ver_row is not None else 0
+                assigned_version = (
+                    max_ver + 1 if max_ver > 0 else max(1, int(new_subject_key.key_version))
+                )
+                try:
+                    await cur.execute(
+                        """
+                        INSERT INTO subject_keys (
+                            id, tenant_id, subject_id_hash, key_version,
+                            kms_provider, kek_id, wrapped_dek, dek_nonce,
+                            status, created_at, destroyed_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            new_subject_key.id,
+                            ctx.tenant_id,
+                            new_subject_key.subject_id_hash,
+                            assigned_version,
+                            new_subject_key.kms_provider,
+                            new_subject_key.kek_id,
+                            new_subject_key.wrapped_dek,
+                            new_subject_key.dek_nonce,
+                            new_subject_key.status.value,
+                            _ensure_utc(new_subject_key.created_at),
+                            _ensure_utc(new_subject_key.destroyed_at),
+                        ),
+                    )
+                except psycopg.errors.InsufficientPrivilege as exc:
+                    raise PermissionError("Cross-tenant subject key write denied") from exc
+                except psycopg.errors.UniqueViolation as exc:
+                    raise ConflictError(
+                        f"Subject key {new_subject_key.id!r} already exists"
+                    ) from exc
 
             try:
                 await cur.execute(

@@ -101,6 +101,7 @@ from memohub.models import (
     SpaceConfigUpdateRequest,
     SpaceKind,
     SpaceRecord,
+    SubjectKeyRecord,
     SubjectKeyStatus,
     UriNode,
     UriTier,
@@ -1066,8 +1067,9 @@ class MemoHubEngine:
                     skipped_count += 1
                     continue
 
-                async with self.worker.subject_sync_guard(
-                    ctx.tenant_id, space_id, src.subject_id
+                async with (
+                    self.worker.subject_sync_guard(ctx.tenant_id, space_id, src.subject_id),
+                    self.lock.acquire(f"subject:{ctx.tenant_id}:{src.subject_id}"),
                 ):
                     if src.subject_id in initial_epochs and self.worker.has_subject_epoch_changed(
                         ctx.tenant_id,
@@ -1081,12 +1083,13 @@ class MemoHubEngine:
                     )
                     subject_hash = compute_subject_key_hash(ctx.tenant_id, src.subject_id)
                     key_rec = await self.repo.get_active_subject_key(ctx, src.subject_id)
+                    pending_new_key: SubjectKeyRecord | None = None
                     if key_rec is None:
-                        new_key, dek = await self.kms.create_wrapped_subject_key(
+                        key_rec, dek = await self.kms.create_wrapped_subject_key(
                             tenant_id=ctx.tenant_id,
                             subject_id=src.subject_id,
                         )
-                        key_rec = await self.repo.create_subject_key(ctx, new_key)
+                        pending_new_key = key_rec
                     else:
                         dek = await self.kms.unwrap_dek(
                             key_rec,
@@ -1132,7 +1135,10 @@ class MemoHubEngine:
                             committed = False
                         else:
                             committed = await self.repo.mark_source_archived(
-                                ctx, blob, placeholder=placeholder
+                                ctx,
+                                blob,
+                                placeholder=placeholder,
+                                new_subject_key=pending_new_key,
                             )
                     except Exception:
                         try:
@@ -2679,64 +2685,65 @@ class MemoHubEngine:
             self.projector._safe_personal_dir(subject_id)
 
         async def _erase_all() -> dict[str, int]:
-            has_personal_in_tenant = False
-            if should_erase_md:
-                candidates = (
-                    (space_id,)
-                    if space_id is not None
-                    else (f"personal:{subject_id}", "personal")
-                )
-                for sp_id in candidates:
-                    sp = await self.repo.get_space(ctx, sp_id)
-                    if sp is not None:
-                        if sp.kind == SpaceKind.PERSONAL and sp.owner_id == subject_id:
+            async with self.lock.acquire(f"subject:{ctx.tenant_id}:{subject_id}"):
+                has_personal_in_tenant = False
+                if should_erase_md:
+                    candidates = (
+                        (space_id,)
+                        if space_id is not None
+                        else (f"personal:{subject_id}", "personal")
+                    )
+                    for sp_id in candidates:
+                        sp = await self.repo.get_space(ctx, sp_id)
+                        if sp is not None:
+                            if sp.kind == SpaceKind.PERSONAL and sp.owner_id == subject_id:
+                                has_personal_in_tenant = True
+                                break
+                            continue
+                        if (
+                            await self.repo.get_profile(ctx, sp_id, subject_id) is not None
+                            or bool(await self.repo.list_by_uri(ctx, sp_id, "mem://"))
+                            or bool(await self.repo.list_slots(ctx, sp_id, subject_id=subject_id))
+                        ):
                             has_personal_in_tenant = True
                             break
-                        continue
-                    if (
-                        await self.repo.get_profile(ctx, sp_id, subject_id) is not None
-                        or bool(await self.repo.list_by_uri(ctx, sp_id, "mem://"))
-                        or bool(await self.repo.list_slots(ctx, sp_id, subject_id=subject_id))
-                    ):
-                        has_personal_in_tenant = True
-                        break
 
-            blobs_to_delete = await self.repo.list_subject_archive_blobs(
-                ctx, space_id, subject_id
-            )
-            counts = await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
-            await self.cache.invalidate_subject(ctx.tenant_id, space_id, subject_id)
-            deleted_s3 = (
-                await self.archive.delete_objects([b.object_key for b in blobs_to_delete])
-                if blobs_to_delete
-                else 0
-            )
-            if (
-                should_erase_md
-                and not has_personal_in_tenant
-                and space_id is not None
-                and _is_canonical_personal_space(space_id, subject_id)
-                and (
-                    counts["items"]
-                    + counts["sources"]
-                    + counts["profiles"]
-                    + counts.get("slots", 0)
-                    + counts.get("reviews", 0)
-                    + counts.get("entities", 0)
-                    + counts.get("memory_links", 0)
-                    + counts.get("archive_blobs", 0)
+                blobs_to_delete = await self.repo.list_subject_archive_blobs(
+                    ctx, space_id, subject_id
                 )
-                > 0
-            ):
-                has_personal_in_tenant = True
+                counts = await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
+                await self.cache.invalidate_subject(ctx.tenant_id, space_id, subject_id)
+                deleted_s3 = (
+                    await self.archive.delete_objects([b.object_key for b in blobs_to_delete])
+                    if blobs_to_delete
+                    else 0
+                )
+                if (
+                    should_erase_md
+                    and not has_personal_in_tenant
+                    and space_id is not None
+                    and _is_canonical_personal_space(space_id, subject_id)
+                    and (
+                        counts["items"]
+                        + counts["sources"]
+                        + counts["profiles"]
+                        + counts.get("slots", 0)
+                        + counts.get("reviews", 0)
+                        + counts.get("entities", 0)
+                        + counts.get("memory_links", 0)
+                        + counts.get("archive_blobs", 0)
+                    )
+                    > 0
+                ):
+                    has_personal_in_tenant = True
 
-            counts["md_files"] = (
-                self.projector.erase_personal_projection(subject_id)
-                if (should_erase_md and has_personal_in_tenant)
-                else 0
-            )
-            counts["archived_objects_deleted"] = deleted_s3
-            return counts
+                counts["md_files"] = (
+                    self.projector.erase_personal_projection(subject_id)
+                    if (should_erase_md and has_personal_in_tenant)
+                    else 0
+                )
+                counts["archived_objects_deleted"] = deleted_s3
+                return counts
 
         return await self.worker.erase_subject_guarded(
             ctx.tenant_id,

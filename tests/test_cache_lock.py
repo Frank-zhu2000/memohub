@@ -230,12 +230,31 @@ def test_build_cache_and_lock_rejects_missing_or_invalid_redis_url_fast(bad_url:
 
 
 def test_validate_redis_url_redacts_password_in_error_messages() -> None:
-    """Validation errors MUST never echo embedded Redis passwords."""
+    """Validation errors MUST never echo embedded Redis passwords or schemeless raw secrets."""
+    from memohub.core.cache_lock import _redact_url_credentials
+
     secret = "redis-ultra-secret-pw-991"
     with pytest.raises(ConfigurationError) as exc_info:
         validate_redis_url(f"http://default:{secret}@127.0.0.1:6379/0")
     assert secret not in str(exc_info.value)
     assert "***" in str(exc_info.value)
+
+    raw_secret = "my-raw-redis-secret"
+    with pytest.raises(ConfigurationError) as raw_exc:
+        validate_redis_url(raw_secret)
+    assert raw_secret not in str(raw_exc.value)
+    assert "[REDACTED_URL]" in str(raw_exc.value)
+    assert _redact_url_credentials(raw_secret) == "[REDACTED_URL]"
+
+    colonless_secret = "my-secret"
+    assert (
+        _redact_url_credentials(f"redis://{colonless_secret}@127.0.0.1:6379/0")
+        == "redis://***@127.0.0.1:6379/0"
+    )
+    with pytest.raises(ConfigurationError) as colonless_exc:
+        validate_redis_url(f"http://{colonless_secret}@127.0.0.1:6379/0")
+    assert colonless_secret not in str(colonless_exc.value)
+    assert "http://***@127.0.0.1:6379/0" in str(colonless_exc.value)
 
     for valid_url in (
         "redis://127.0.0.1:6379/0",

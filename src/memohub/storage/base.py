@@ -876,8 +876,9 @@ class StorageRepository(ABC):
         blob: ColdArchiveBlob,
         *,
         placeholder: str,
+        new_subject_key: SubjectKeyRecord | None = None,
     ) -> bool:
-        """Atomically record cold_archive_blobs & replace source content keeping content_hash."""
+        """Atomically record optional subject key, cold_archive_blobs & source placeholder."""
 
     @abstractmethod
     async def get_cold_archive_blobs(

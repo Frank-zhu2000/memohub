@@ -36,7 +36,7 @@ from memohub.core.kms import (
 )
 from memohub.core.uri_projector import UriProjector
 from memohub.eval_runner import _count_erasure_residue
-from memohub.exceptions import CryptoShreddedError
+from memohub.exceptions import ArchiveIntegrityError, CryptoShreddedError
 from memohub.models import (
     AclGrantRequest,
     AclPermission,
@@ -1287,9 +1287,284 @@ async def test_concurrent_erasure_during_archive_rolls_back_s3_object_zero_orpha
         )
         assert any(m == "PUT" for m, _ in s3_calls)
         assert any(m == "DELETE" for m, _ in s3_calls)
+        residue, details = _count_erasure_residue(
+            repo, tmp_path / "md_race", tenant_id="t_race", subject_id="alice", space_id=None
+        )
+        assert residue == 0, details
     finally:
         await engine.stop()
         await engine.aclose()
+        await repo.close()
+
+
+@pytest.mark.asyncio
+async def test_archive_put_failure_and_mid_kms_erasure_leave_zero_stranded_subject_keys(
+    tmp_path: Path,
+) -> None:
+    """S3 PUT error or mid-wrap_dek erasure MUST leave zero active subject_keys in DB."""
+    repo = SqliteRepository(str(tmp_path / "stranded_key.db"), embedding_dim=16)
+    await repo.init_schema()
+    export_dir = tmp_path / "md_stranded"
+    export_dir.mkdir()
+    alice = RequestContext(
+        tenant_id="t_strand", user_id="alice", agent_id="claude", roles=["owner"]
+    )
+    space_id = "personal:alice"
+
+    # Case A: S3 PUT fails with HTTP 500 -> ArchiveIntegrityError raised, 0 subject_keys persisted
+    async def _fail_s3_handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(500, text="S3 Unavailable")
+
+    cfg = Settings(
+        _env_file=None,
+        mode="personal",
+        embedding_dim=16,
+        buffer_turns=20,
+        enable_archive=True,
+        kms_provider="local",
+        kms_master_key=_TEST_MASTER_HEX,
+        archive_s3_endpoint=_TEST_S3_ENDPOINT,
+        archive_s3_bucket=_TEST_S3_BUCKET,
+        archive_s3_access_key=_TEST_S3_ACCESS_KEY,
+        archive_s3_secret_key=_TEST_S3_SECRET_KEY,
+        enable_md_projection=False,
+    )
+    failing_engine = MemoHubEngine(
+        cfg=cfg,
+        repo=repo,
+        guard=WriteGuard(block_prompt_injection=True),
+        router=FakeModelRouter(dim=16),
+        projector=UriProjector(str(export_dir), enable_local_md=False),
+        kms=LocalMasterKeyProvider(_TEST_MASTER_HEX),
+        archive=S3CompatibleArchiveBackend(
+            endpoint=_TEST_S3_ENDPOINT,
+            bucket=_TEST_S3_BUCKET,
+            access_key=_TEST_S3_ACCESS_KEY,
+            secret_key=_TEST_S3_SECRET_KEY,
+            region=_TEST_S3_REGION,
+            path_style=True,
+            transport=httpx.MockTransport(_fail_s3_handler),
+        ),
+    )
+
+    try:
+        await failing_engine.start()
+        await failing_engine.retain(
+            alice,
+            space_id,
+            RetainRequest(content="Source whose S3 PUT fails", visibility=Visibility.PRIVATE),
+        )
+        await failing_engine.flush_buffer(alice, space_id, "alice")
+
+        with pytest.raises(ArchiveIntegrityError):
+            await failing_engine.archive_space_sources(
+                alice, space_id, ArchiveRequest(older_than_days=0)
+            )
+        assert await repo.get_active_subject_key(alice, "alice") is None
+        await failing_engine.erase_subject(alice, space_id, "alice")
+        res_a, det_a = _count_erasure_residue(
+            repo, export_dir, tenant_id="t_strand", subject_id="alice", space_id=None
+        )
+        assert res_a == 0, det_a
+    finally:
+        await failing_engine.stop()
+        await failing_engine.aclose()
+
+    # Case B: Erasure completes while wrap_dek is awaiting HTTP KMS I/O -> 0 S3 & 0 subject_keys
+    s3_store, _s3_calls, s3_transport = _make_inmemory_s3_transport()
+
+    class _ErasureMidWrapKms(LocalMasterKeyProvider):
+        async def wrap_dek(
+            self,
+            dek: bytes,
+            *,
+            tenant_id: str,
+            subject_id_hash: str,
+            key_id: str,
+        ) -> tuple[str, str]:
+            # Simulate concurrent replica erasure completing mid-KMS HTTP await
+            await repo.cascade_erase_subject(alice, space_id, "alice")
+            return await super().wrap_dek(
+                dek, tenant_id=tenant_id, subject_id_hash=subject_id_hash, key_id=key_id
+            )
+
+    mid_kms_engine = MemoHubEngine(
+        cfg=cfg,
+        repo=repo,
+        guard=WriteGuard(block_prompt_injection=True),
+        router=FakeModelRouter(dim=16),
+        projector=UriProjector(str(export_dir), enable_local_md=False),
+        kms=_ErasureMidWrapKms(_TEST_MASTER_HEX),
+        archive=S3CompatibleArchiveBackend(
+            endpoint=_TEST_S3_ENDPOINT,
+            bucket=_TEST_S3_BUCKET,
+            access_key=_TEST_S3_ACCESS_KEY,
+            secret_key=_TEST_S3_SECRET_KEY,
+            region=_TEST_S3_REGION,
+            path_style=True,
+            transport=s3_transport,
+        ),
+    )
+
+    try:
+        await mid_kms_engine.start()
+        await mid_kms_engine.retain(
+            alice,
+            space_id,
+            RetainRequest(content="Source erased mid-KMS wrap_dek", visibility=Visibility.PRIVATE),
+        )
+        await mid_kms_engine.flush_buffer(alice, space_id, "alice")
+
+        resp = await mid_kms_engine.archive_space_sources(
+            alice, space_id, ArchiveRequest(older_than_days=0)
+        )
+        assert resp.scanned_sources == 1
+        assert resp.archived_count == 0
+        assert resp.skipped_count == 1
+        assert s3_store == {}
+        assert await repo.get_active_subject_key(alice, "alice") is None
+        res_b, det_b = _count_erasure_residue(
+            repo, export_dir, tenant_id="t_strand", subject_id="alice", space_id=None
+        )
+        assert res_b == 0, det_b
+    finally:
+        await mid_kms_engine.stop()
+        await mid_kms_engine.aclose()
+        await repo.close()
+
+
+@pytest.mark.asyncio
+async def test_two_replica_concurrent_archive_and_erase_serialize_zero_orphans_zero_residue(
+    tmp_path: Path,
+) -> None:
+    """Two replicas sharing Redis lock serialize archive_space_sources vs erase_subject."""
+    repo = SqliteRepository(str(tmp_path / "two_replica_race.db"), embedding_dim=16)
+    await repo.init_schema()
+    export_dir = tmp_path / "md_two_replica"
+    export_dir.mkdir()
+    fake_redis = FakeAsyncRedis()
+
+    put_entered = asyncio.Event()
+    put_release = asyncio.Event()
+    shared_s3_store: dict[str, bytes] = {}
+    s3_prefix = f"/{_TEST_S3_BUCKET}/"
+
+    async def _shared_s3_handler(request: httpx.Request) -> httpx.Response:
+        _verify_aws_sigv4(
+            request,
+            access_key=_TEST_S3_ACCESS_KEY,
+            secret_key=_TEST_S3_SECRET_KEY,
+            region=_TEST_S3_REGION,
+        )
+        key = request.url.path[len(s3_prefix) :]
+        if request.method == "PUT":
+            if not put_entered.is_set():
+                put_entered.set()
+                await put_release.wait()
+            shared_s3_store[key] = bytes(request.content)
+            return httpx.Response(200)
+        if request.method == "GET":
+            if key not in shared_s3_store:
+                return httpx.Response(404)
+            return httpx.Response(200, content=shared_s3_store[key])
+        if request.method == "DELETE":
+            if key not in shared_s3_store:
+                return httpx.Response(404)
+            del shared_s3_store[key]
+            return httpx.Response(204)
+        return httpx.Response(405)
+
+    def _make_replica() -> MemoHubEngine:
+        cfg = Settings(
+            _env_file=None,
+            mode="personal",
+            embedding_dim=16,
+            buffer_turns=20,
+            enable_redis=True,
+            redis_url="redis://127.0.0.1:6379/0",
+            enable_archive=True,
+            kms_provider="local",
+            kms_master_key=_TEST_MASTER_HEX,
+            archive_s3_endpoint=_TEST_S3_ENDPOINT,
+            archive_s3_bucket=_TEST_S3_BUCKET,
+            archive_s3_access_key=_TEST_S3_ACCESS_KEY,
+            archive_s3_secret_key=_TEST_S3_SECRET_KEY,
+            enable_md_projection=False,
+        )
+        c, lk = build_cache_and_lock(cfg, redis_client=fake_redis)
+        return MemoHubEngine(
+            cfg=cfg,
+            repo=repo,
+            guard=WriteGuard(block_prompt_injection=True),
+            router=FakeModelRouter(dim=16),
+            projector=UriProjector(str(export_dir), enable_local_md=False),
+            cache=c,
+            lock=lk,
+            kms=LocalMasterKeyProvider(_TEST_MASTER_HEX),
+            archive=S3CompatibleArchiveBackend(
+                endpoint=_TEST_S3_ENDPOINT,
+                bucket=_TEST_S3_BUCKET,
+                access_key=_TEST_S3_ACCESS_KEY,
+                secret_key=_TEST_S3_SECRET_KEY,
+                region=_TEST_S3_REGION,
+                path_style=True,
+                transport=httpx.MockTransport(_shared_s3_handler),
+            ),
+        )
+
+    replica1 = _make_replica()
+    replica2 = _make_replica()
+    alice = RequestContext(
+        tenant_id="t_rep2", user_id="alice", agent_id="claude", roles=["owner"]
+    )
+    space_id = "personal:alice"
+
+    try:
+        await replica1.start()
+        await replica2.start()
+
+        # Seed source for Alice and flush
+        await replica1.retain(
+            alice,
+            space_id,
+            RetainRequest(
+                content="Two-replica concurrent archive vs erase test source",
+                visibility=Visibility.PRIVATE,
+            ),
+        )
+        await replica1.flush_buffer(alice, space_id, "alice")
+
+        # Replica 1 starts archiving and pauses mid-PUT holding subject:t_rep2:alice
+        t_arch = asyncio.create_task(
+            replica1.archive_space_sources(alice, space_id, ArchiveRequest(older_than_days=0))
+        )
+        await put_entered.wait()
+
+        # Replica 2 starts erase_subject concurrently -> MUST block on subject:t_rep2:alice lock!
+        t_erase = asyncio.create_task(replica2.erase_subject(alice, space_id, "alice"))
+        await asyncio.sleep(0.05)
+        assert not t_erase.done(), "Replica 2 erase MUST wait on subject distributed lock"
+
+        # Release Replica 1 PUT -> commits blob, releases lock -> Replica 2 sees blob & deletes S3!
+        put_release.set()
+        arch_res, erase_res = await asyncio.gather(t_arch, t_erase)
+        assert arch_res.archived_count == 1
+        assert erase_res["archive_blobs"] == 1
+        assert erase_res["archived_objects_deleted"] == 1
+        assert erase_res["destroyed_keys"] == 1
+        assert shared_s3_store == {}, (
+            f"Expected 0 orphan S3 objects across replicas, got {list(shared_s3_store)}"
+        )
+        res, details = _count_erasure_residue(
+            repo, export_dir, tenant_id="t_rep2", subject_id="alice", space_id=None
+        )
+        assert res == 0, details
+    finally:
+        await replica1.stop()
+        await replica2.stop()
+        await replica1.aclose()
+        await replica2.aclose()
         await repo.close()
 
 

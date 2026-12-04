@@ -90,17 +90,45 @@ def redact_dsn(dsn: str) -> str:
     return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
 
 
-def _extract_url_password(url: str) -> str:
-    """Extract embedded password (userinfo or ?password=) from a Redis/service URL."""
+def redact_redis_url(url: str) -> str:
+    """Mask embedded credentials, colon-less userinfo, or schemeless raw secrets in Redis URL."""
     cleaned = url.strip()
-    if not cleaned or "://" not in cleaned:
+    if not cleaned:
         return ""
+    if "://" not in cleaned:
+        return "[REDACTED_URL]"
     try:
         parts = urlsplit(cleaned)
     except ValueError:
+        return "[REDACTED_URL]"
+
+    netloc = parts.netloc
+    if "@" in netloc:
+        userinfo, hostport = netloc.rsplit("@", 1)
+        if ":" in userinfo:
+            username, _password = userinfo.split(":", 1)
+            netloc = f"{username}:***@{hostport}"
+        else:
+            netloc = f"***@{hostport}"
+    query = _QUERY_PASSWORD_RE.sub(r"\1\2***", parts.query) if parts.query else parts.query
+    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+
+
+def _extract_url_password(url: str) -> str:
+    """Extract embedded password, colon-less Redis secret, or schemeless raw secret from URL."""
+    cleaned = url.strip()
+    if not cleaned:
         return ""
+    if "://" not in cleaned:
+        return cleaned
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return cleaned
     if parts.password:
         return parts.password
+    if parts.scheme.lower() in {"redis", "rediss"} and parts.username:
+        return parts.username
     if parts.query:
         query_params = parse_qs(parts.query, keep_blank_values=False)
         for key, values in query_params.items():
@@ -226,7 +254,7 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
     rerank_url_ok = bool(cfg.rerank_base_url.strip())
     redis_enabled = bool(cfg.enable_redis)
     redis_configured = _is_valid_redis_url(cfg.redis_url)
-    redis_url_redacted = redact_dsn(cfg.redis_url) if cfg.redis_url.strip() else ""
+    redis_url_redacted = redact_redis_url(cfg.redis_url) if cfg.redis_url.strip() else ""
     kms_provider = cfg.kms_provider
     if kms_provider == "local":
         kms_configured = bool(cfg.kms_master_key.strip())
@@ -415,7 +443,7 @@ def _sanitize_error_text(text: str, cfg: Settings) -> str:
     if cfg.postgres_dsn:
         sanitized = sanitized.replace(cfg.postgres_dsn, redact_dsn(cfg.postgres_dsn))
     if cfg.redis_url:
-        sanitized = sanitized.replace(cfg.redis_url, redact_dsn(cfg.redis_url))
+        sanitized = sanitized.replace(cfg.redis_url, redact_redis_url(cfg.redis_url))
     redis_pw = _extract_url_password(cfg.redis_url)
     for secret in (
         cfg.api_key,
@@ -1027,7 +1055,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
             raw_err = str(exc)
             raw_redis = os.getenv("MEMOHUB_REDIS_URL", "")
             if raw_redis:
-                raw_err = raw_err.replace(raw_redis, redact_dsn(raw_redis))
+                raw_err = raw_err.replace(raw_redis, redact_redis_url(raw_redis))
             detail = redact_secrets(raw_err, _env_fallback_secrets())
         print(f"Error: {detail}", file=sys.stderr)
         return 2

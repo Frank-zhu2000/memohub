@@ -446,3 +446,61 @@ def test_cli_doctor_json_and_human_redact_redis_archive_and_kms_secrets(
     for secret in (redis_pw, kms_key, kms_token, s3_ak, s3_sk):
         assert secret not in (eval_cap.out + eval_cap.err)
     assert "redis://:***@redis.internal:6379/0" in eval_cap.err
+
+
+def test_cli_redacts_malformed_schemeless_and_colonless_redis_urls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Schemeless raw secrets and colon-less redis://secret@host MUST NEVER leak in CLI/doctor."""
+    raw_secret = "my-raw-redis-secret"
+    colonless_secret = "my-secret"
+    colonless_url = f"redis://{colonless_secret}@127.0.0.1:6379/0"
+
+    assert cli.redact_redis_url(raw_secret) == "[REDACTED_URL]"
+    assert cli.redact_redis_url(colonless_url) == "redis://***@127.0.0.1:6379/0"
+    assert cli.redact_redis_url("redis://:pw@127.0.0.1:6379/0") == "redis://:***@127.0.0.1:6379/0"
+    assert (
+        cli.redact_dsn("postgresql://memohub@127.0.0.1:5432/memohub")
+        == "postgresql://memohub@127.0.0.1:5432/memohub"
+    )
+
+    for bad_url, secret_token, expected_redacted in (
+        (raw_secret, raw_secret, "[REDACTED_URL]"),
+        (colonless_url, colonless_secret, "redis://***@127.0.0.1:6379/0"),
+    ):
+        _isolate_enterprise_env(
+            monkeypatch,
+            tmp_path,
+            MEMOHUB_ENABLE_REDIS="true",
+            MEMOHUB_REDIS_URL=bad_url,
+        )
+        assert cli.main(["doctor", "--json"]) == 0
+        doc_cap = capsys.readouterr()
+        assert secret_token not in (doc_cap.out + doc_cap.err)
+        report = json.loads(doc_cap.out)
+        assert report["redis_url_redacted"] == expected_redacted
+
+        assert cli.main(["doctor"]) == 0
+        human_cap = capsys.readouterr()
+        assert secret_token not in (human_cap.out + human_cap.err)
+        assert expected_redacted in human_cap.out
+
+        cfg = Settings(_env_file=None, enable_redis=True, redis_url=bad_url)
+        sanitized = cli._sanitize_error_text(
+            f"Redis init failed url={bad_url} token={secret_token}", cfg
+        )
+        assert secret_token not in sanitized
+        assert expected_redacted in sanitized
+
+        def _boom_malformed(raw_val: str = bad_url, tok: str = secret_token) -> Settings:
+            raise ValueError(f"Settings boom url={raw_val} secret={tok}")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(cli, "Settings", _boom_malformed)
+            assert cli.main(["eval"]) == 2
+        ev_cap = capsys.readouterr()
+        assert secret_token not in (ev_cap.out + ev_cap.err)
+        assert expected_redacted in ev_cap.err
+

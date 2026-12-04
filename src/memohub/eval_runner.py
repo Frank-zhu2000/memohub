@@ -1093,7 +1093,7 @@ def _count_erasure_residue(
     subject_id: str,
     space_id: str | None,
 ) -> tuple[int, list[str]]:
-    """Inspect all 11 SQLite tables and local Markdown projection for post-erasure residue."""
+    """Inspect all 13 SQLite tables and local Markdown projection for post-erasure residue."""
     conn = repo._conn
     if conn is None:
         return 1, ["SQLite connection unavailable during residue check"]

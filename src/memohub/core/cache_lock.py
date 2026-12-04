@@ -40,10 +40,12 @@ def _encode_key_part(value: str) -> str:
 
 
 def _redact_url_credentials(raw_url: str) -> str:
-    """Mask userinfo and query passwords in a URL before surfacing it in diagnostics or errors."""
+    """Mask userinfo, query passwords, and schemeless raw secrets before surfacing in errors."""
     cleaned = raw_url.strip()
     if not cleaned:
         return ""
+    if "://" not in cleaned:
+        return "[REDACTED_URL]"
     try:
         parts = urlsplit(cleaned)
     except ValueError:
@@ -55,6 +57,8 @@ def _redact_url_credentials(raw_url: str) -> str:
         if ":" in userinfo:
             username, _password = userinfo.split(":", 1)
             netloc = f"{username}:***@{hostport}"
+        else:
+            netloc = f"***@{hostport}"
     query = _QUERY_PASSWORD_RE.sub(r"\1\2***", parts.query) if parts.query else parts.query
     return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
 

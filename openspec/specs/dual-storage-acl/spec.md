@@ -7,15 +7,15 @@
 ## Requirements
 
 ### Requirement: 同核双模存储与多文件顺序迁移
-系统 SHALL 通过统一的 `StorageRepository` 抽象接口同时支持 Personal 模式（`SQLite + sqlite-vec + jieba FTS5`）与 Team/Infra 模式（`PostgreSQL 16 + pgvector + GIN FTS`），并在初始化时按文件名顺序执行 `migrations/{sqlite,postgres}/*.sql`（包含 `001_init.sql`、`002_v02_slots.sql`、`003_v02_review_queue.sql` 与 `004_v03_light_graph.sql`）。中文全文检索 MUST 统一在 Python 层通过 `jieba` 生成空格分隔的 `fts_tokens`，禁止强绑自定义编译的 `pg_jieba`。
+系统 SHALL 通过统一的 `StorageRepository` 抽象接口同时支持 Personal 模式（`SQLite + sqlite-vec + jieba FTS5`）与 Team/Infra 模式（`PostgreSQL 16 + pgvector + GIN FTS`），并在初始化时按文件名顺序执行 `migrations/{sqlite,postgres}/*.sql`（包含 `001_init.sql`、`002_v02_slots.sql`、`003_v02_review_queue.sql`、`004_v03_light_graph.sql` 与 `005_v10_enterprise_tiering.sql`）。中文全文检索 MUST 统一在 Python 层通过 `jieba` 生成空格分隔的 `fts_tokens`，禁止强绑自定义编译的 `pg_jieba`。
 
 #### Scenario: SQLite 与 PostgreSQL 启动迁移双库同构
 - **WHEN** `SqliteRepository.init_schema()` 或 `PostgresRepository.init_schema()` 被调用
-- **THEN** 系统 MUST 顺序执行所有迁移文件，创建核心 7 表、`memory_slots`、`review_queue` 与轻图 2 表（`entities`、`memory_links`）及对应索引
+- **THEN** 系统 MUST 顺序执行所有迁移文件，创建核心 7 表、`memory_slots`、`review_queue`、轻图 2 表（`entities`、`memory_links`）及企业冷热分层 2 表（`subject_keys`、`cold_archive_blobs`）与对应索引
 
 #### Scenario: 双模延迟加载依赖隔离
-- **WHEN** 系统在 Personal 模式下运行（未安装 `psycopg`/`pgvector`）或在 Team 模式下运行（未安装 `sqlite-vec`）
-- **THEN** 应用与 CLI MUST 正常启动并仅加载当前模式所需的存储后端驱动
+- **WHEN** 系统在 Personal 模式下运行（未安装 `psycopg`/`pgvector`/`redis`）或在 Team 模式下运行（未安装 `sqlite-vec`）
+- **THEN** 应用与 CLI MUST 正常启动并仅加载当前模式与已启用特性所需的存储后端驱动
 
 #### Scenario: SQLite 与 PostgreSQL 顺序执行至 003_v02_review_queue 迁移
 - **WHEN** 双库初始化运行全部迁移脚本
@@ -24,6 +24,10 @@
 #### Scenario: SQLite 与 PostgreSQL 顺序执行至 004_v03_light_graph 迁移
 - **WHEN** 双库初始化运行全部迁移脚本至 `004_v03_light_graph.sql`
 - **THEN** PostgreSQL MUST 为 `entities` 与 `memory_links` 开启 `ENABLE ROW LEVEL SECURITY` 与 `FORCE ROW LEVEL SECURITY`（策略名 `entities_tenant_isolation`、`memory_links_tenant_isolation`），并建立规范化实体唯一索引与边邻接索引
+
+#### Scenario: SQLite 与 PostgreSQL 顺序执行至 005_v10_enterprise_tiering 迁移
+- **WHEN** 双库初始化运行全部迁移脚本至 `005_v10_enterprise_tiering.sql`
+- **THEN** PostgreSQL MUST 为 `subject_keys` 与 `cold_archive_blobs` 开启 `ENABLE ROW LEVEL SECURITY` 与 `FORCE ROW LEVEL SECURITY`（策略名 `subject_keys_tenant_isolation`、`cold_archive_blobs_tenant_isolation`），并建立 `(tenant_id, subject_id_hash, status)` 与 `(tenant_id, space_id, subject_id)` 对称索引
 
 ### Requirement: 租户隔离与 PostgreSQL FORCE RLS 双保险
 系统 MUST 在所有读写查询的 SQL `WHERE` 子句中强制绑定 `tenant_id = ctx.tenant_id`，且 PostgreSQL 所有业务表 MUST 开启 `ENABLE ROW LEVEL SECURITY` 与 `FORCE ROW LEVEL SECURITY`（基于 `current_setting('app.tenant_id', true)`），每次事务访问前 MUST 执行 `SELECT set_config('app.tenant_id', %s, true)`。
@@ -48,7 +52,7 @@
 - **THEN** 系统 MUST 拒绝匹配兄弟前缀，不返回 `finance2` 下的受限记录
 
 ### Requirement: 主体级联擦除零残留（cascade_erase_subject）
-系统 SHALL 提供 `cascade_erase_subject(ctx, space_id, subject_id)`，在校验擦除权限（个人空间仅本人可擦除；跨空间仅本人或同租户 `admin` 且不越权擦除他人个人空间）后，于单事务内彻底清除该主体在 `memory_items`（含以被擦除记忆作为 `parent_memory_id`/`parent_memory_ids` 血缘来源的衍生 `L2_observation`）、`memory_sources`、`memory_vec`/向量列、`memory_fts`、`memory_provenance`、`memory_revisions`、`user_profiles`、`memory_slots`、`review_queue`、`memory_links` 与孤立 `entities` 中的全部记录，且不误伤对照主体数据。
+系统 SHALL 提供 `cascade_erase_subject(ctx, space_id, subject_id)`，校验擦除权限后在单事务内彻底清除该主体在 `memory_items`（含衍生 `L2_observation`）、`memory_sources`、`cold_archive_blobs`、向量/FTS、`memory_provenance`、`memory_revisions`、`user_profiles`、`memory_slots`、`review_queue`、`memory_links` 与孤立 `entities` 的全部记录；若租户级擦除或该主体剩余冷归档为 0，MUST 覆写销毁其活跃 `subject_keys`；引擎层同步清理 S3 对象、Redis 缓存与 Personal `.md` 投影。
 
 #### Scenario: 级联擦除后全表与本地投影残留严格为 0
 - **WHEN** 合法调用者对包含事实、原始源、画像与槽位的主体执行 `cascade_erase_subject`
@@ -65,6 +69,10 @@
 #### Scenario: 级联擦除同步清除引用被擦除主体的衍生 L2_observation
 - **WHEN** 团队共享 `L2_observation` 引用了 Alice 与 Bob 的父事实，随后对 Alice 执行 `cascade_erase_subject`
 - **THEN** 该衍生 `L2_observation` 及关联索引、边与溯源 MUST 一并清零，且 Bob 自身的活跃 L1 事实保持完整
+
+#### Scenario: 级联擦除同步清除冷归档对象、Redis 缓存并覆写销毁主体 DEK 实现 13 表零残留
+- **WHEN** 主体 Alice 拥有已归档至 S3 的 L0 源、活跃 `subject_keys`、Redis 画像缓存及全套记忆数据，合法调用者对其执行 `erase_subject`
+- **THEN** `cold_archive_blobs` 记录与 S3 密文对象 MUST 被彻底删除、Redis 缓存键被清除、`subject_keys` 活跃 `wrapped_dek` 被覆写为空并标记 `destroyed`，全部 13 张表活跃主体残留 MUST 严格为 `0`，且同空间对照主体 Bob 的归档对象与密钥完好无损
 
 ### Requirement: 空间配置持久化与审批人 SQL 权限校验
 `StorageRepository` SHALL 提供对称的 `update_space_config(ctx, space_id, config_patch)` 与 `review_queue` CRUD/原子状态流转方法；所有审批队列查询与操作 MUST 在 SQL `WHERE` 层强制施加 `tenant_id` 隔离、PG `FORCE RLS` 与最小权限校验。

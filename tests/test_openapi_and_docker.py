@@ -78,6 +78,9 @@ _EXPECTED_CORE_PATHS = {
     "/v1/memories/{memory_id}/revisions",
     "/v1/memories/{memory_id}:invalidate",
     "/v1/subjects/{subject_id}/erasure",
+    "/v1/erasure-requests",
+    "/v1/erasure-requests/{request_id}",
+    "/v1/erasure-requests/{request_id}:verify",
 }
 
 _EXPECTED_MEM0_PATHS = {
@@ -116,6 +119,14 @@ _EXPECTED_RESPONSE_SCHEMAS = {
     "ReflectResponse",
     "ArchiveRequest",
     "ArchiveResponse",
+    "ErasureImpactPreview",
+    "PostScanVerificationResult",
+    "DeletionCertificate",
+    "ErasureRequestRecord",
+    "ErasureExecuteRequest",
+    "ErasureExecuteResponse",
+    "ErasureRequestListResponse",
+    "CertificateVerifyResponse",
     "ErrorResponse",
     "ConflictErrorResponse",
     "WriteBlockedErrorResponse",
@@ -228,6 +239,12 @@ def test_openapi_schema_completeness_and_checked_in_snapshot_sync() -> None:
     assert "503" in paths["/v1/spaces/{space_id}/reflect"]["post"]["responses"]
     assert "503" in paths["/v1/spaces/{space_id}/archive"]["post"]["responses"]
     assert "403" in paths["/v1/spaces/{space_id}/archive"]["post"]["responses"]
+    assert "post" in paths["/v1/subjects/{subject_id}/erasure"]
+    assert "delete" in paths["/v1/subjects/{subject_id}/erasure"]
+    assert "503" in paths["/v1/subjects/{subject_id}/erasure"]["post"]["responses"]
+    assert "403" in paths["/v1/subjects/{subject_id}/erasure"]["post"]["responses"]
+    assert "404" in paths["/v1/erasure-requests/{request_id}"]["get"]["responses"]
+    assert "404" in paths["/v1/erasure-requests/{request_id}:verify"]["post"]["responses"]
     assert "503" in paths["/compat/mem0/v1/memories/search"]["post"]["responses"]
     assert "503" in paths["/compat/mem0/v3/memories/search"]["post"]["responses"]
 

@@ -8,7 +8,7 @@
 ## 2. 签名证书引擎、缓存键计数与 MemoHubEngine 闭环（TDD）
 
 - [x] 2.1 先编写 `tests/test_v10_crypto_erasure_cert.py` 单元测试（覆盖 `resolve_erasure_signing_key` 在 Team 缺密钥抛 `ConfigurationError`、`HMAC-SHA256` 签发与常量时间验签、任意字段篡改检出 `tampered=True`、零明文 `subject_id` 检查），再实现 `src/memohub/core/erasure.py` 并在 `src/memohub/core/cache_lock.py` 新增 `count_subject_keys(tenant_id, space_id, subject_id)`。
-- [ ] 2.2 在 `src/memohub/core/engine.py` 实现 `preview_erasure`、`execute_erasure`（含独立回扫校验器与 `DeletionCertificate` 签发落库）、`get_erasure_request`、`list_erasure_requests` 与 `verify_erasure_certificate`，并在 `src/memohub/api/app.py` 注册 `POST /v1/subjects/{subject_id}/erasure`、`GET /v1/erasure-requests`、`GET /v1/erasure-requests/{request_id}`、`POST /v1/erasure-requests/{request_id}:verify` 及扩展 `DELETE /v1/subjects/{subject_id}/erasure?dry_run=...`，导出同步 `docs/openapi.json`。
+- [x] 2.2 在 `src/memohub/core/engine.py` 实现 `preview_erasure`、`execute_erasure`（含独立回扫校验器与 `DeletionCertificate` 签发落库）、`get_erasure_request`、`list_erasure_requests` 与 `verify_erasure_certificate`，并在 `src/memohub/api/app.py` 注册 `POST /v1/subjects/{subject_id}/erasure`、`GET /v1/erasure-requests`、`GET /v1/erasure-requests/{request_id}`、`POST /v1/erasure-requests/{request_id}:verify` 及扩展 `DELETE /v1/subjects/{subject_id}/erasure?dry_run=...`，导出同步 `docs/openapi.json`。
 
 ## 3. MCP 第 11 工具、CLI 脱敏与全链路回归门禁（TDD）
 

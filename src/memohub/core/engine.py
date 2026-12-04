@@ -34,6 +34,11 @@ from memohub.core.cold_archive import (
     encrypt_archive_payload,
 )
 from memohub.core.dream_worker import DreamWorker
+from memohub.core.erasure import (
+    build_and_sign_deletion_certificate,
+    resolve_erasure_signing_key,
+    verify_deletion_certificate,
+)
 from memohub.core.guard import WriteGuard
 from memohub.core.kms import KmsProvider, build_kms_provider
 from memohub.core.llm_router import ModelRouter
@@ -63,10 +68,15 @@ from memohub.models import (
     BusinessEventKind,
     BusinessEventRequest,
     BusinessEventResponse,
+    CertificateVerifyResponse,
     ColdArchiveBlob,
     DreamRequest,
     DreamResponse,
     EntityRecord,
+    ErasureExecuteRequest,
+    ErasureExecuteResponse,
+    ErasureImpactPreview,
+    ErasureRequestRecord,
     ExtractStatus,
     FactType,
     GraphNodeSummary,
@@ -80,6 +90,7 @@ from memohub.models import (
     MemorySlot,
     MemorySource,
     MemoryStatus,
+    PostScanVerificationResult,
     ProfileUpdateRequest,
     RecallFilters,
     RecallRequest,
@@ -2663,6 +2674,373 @@ class MemoHubEngine:
                 synced_files=[str(p) for p in synced_paths],
             )
 
+    def _should_erase_personal_md(
+        self, ctx: RequestContext, space_id: str | None, subject_id: str
+    ) -> bool:
+        effective_space = space_id if (space_id is not None and space_id != "") else None
+        return (
+            ctx.user_id == subject_id
+            and self.cfg.mode == "personal"
+            and self.projector.enable_local_md
+            and (
+                effective_space is None
+                or _is_canonical_personal_space(effective_space, subject_id)
+            )
+        )
+
+    def _count_personal_md_files(
+        self, ctx: RequestContext, space_id: str | None, subject_id: str
+    ) -> int:
+        """Read-only count of existing Personal .md projection files without creating dirs."""
+        if not self._should_erase_personal_md(ctx, space_id, subject_id):
+            return 0
+        personal_dir = self.projector._safe_personal_dir(subject_id)
+        if not personal_dir.exists():
+            return 0
+        if personal_dir.is_file():
+            return 1
+        return sum(1 for p in personal_dir.rglob("*") if p.is_file())
+
+    async def _has_personal_md_in_tenant(
+        self,
+        ctx: RequestContext,
+        space_id: str | None,
+        subject_id: str,
+        *,
+        db_counts: dict[str, int] | None = None,
+    ) -> bool:
+        candidates = (
+            (space_id,) if space_id is not None else (f"personal:{subject_id}", "personal")
+        )
+        for sp_id in candidates:
+            sp = await self.repo.get_space(ctx, sp_id)
+            if sp is not None:
+                if sp.kind == SpaceKind.PERSONAL and sp.owner_id == subject_id:
+                    return True
+                continue
+            if (
+                await self.repo.get_profile(ctx, sp_id, subject_id) is not None
+                or bool(await self.repo.list_by_uri(ctx, sp_id, "mem://"))
+                or bool(await self.repo.list_slots(ctx, sp_id, subject_id=subject_id))
+            ):
+                return True
+        if (
+            db_counts is not None
+            and space_id is not None
+            and _is_canonical_personal_space(space_id, subject_id)
+            and (
+                db_counts.get("items", 0)
+                + db_counts.get("sources", 0)
+                + db_counts.get("profiles", 0)
+                + db_counts.get("slots", 0)
+                + db_counts.get("reviews", 0)
+                + db_counts.get("entities", 0)
+                + db_counts.get("memory_links", 0)
+                + db_counts.get("archive_blobs", 0)
+            )
+            > 0
+        ):
+            return True
+        return False
+
+    async def _perform_erasure_unlocked(
+        self,
+        ctx: RequestContext,
+        space_id: str | None,
+        subject_id: str,
+        *,
+        should_erase_md: bool,
+    ) -> tuple[dict[str, int], list[ColdArchiveBlob], bool]:
+        has_personal_in_tenant = (
+            await self._has_personal_md_in_tenant(ctx, space_id, subject_id)
+            if should_erase_md
+            else False
+        )
+        blobs_to_delete = await self.repo.list_subject_archive_blobs(
+            ctx, space_id, subject_id
+        )
+        counts = await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
+        await self.cache.invalidate_subject(ctx.tenant_id, space_id, subject_id)
+        deleted_s3 = (
+            await self.archive.delete_objects([b.object_key for b in blobs_to_delete])
+            if blobs_to_delete
+            else 0
+        )
+        if (
+            should_erase_md
+            and not has_personal_in_tenant
+            and space_id is not None
+            and _is_canonical_personal_space(space_id, subject_id)
+            and (
+                counts["items"]
+                + counts["sources"]
+                + counts["profiles"]
+                + counts.get("slots", 0)
+                + counts.get("reviews", 0)
+                + counts.get("entities", 0)
+                + counts.get("memory_links", 0)
+                + counts.get("archive_blobs", 0)
+            )
+            > 0
+        ):
+            has_personal_in_tenant = True
+
+        counts["md_files"] = (
+            self.projector.erase_personal_projection(subject_id)
+            if (should_erase_md and has_personal_in_tenant)
+            else 0
+        )
+        counts["archived_objects_deleted"] = deleted_s3
+        return counts, blobs_to_delete, has_personal_in_tenant
+
+    async def preview_erasure(
+        self, ctx: RequestContext, space_id: str | None, subject_id: str
+    ) -> ErasureImpactPreview:
+        """Read-only zero-side-effect preview of records/objects affected by subject erasure."""
+        validated_subject = _validate_subject_id(subject_id)
+        target_space_id = space_id if (space_id is not None and space_id != "") else None
+        db_counts = await self.repo.preview_subject_erasure(
+            ctx, target_space_id, validated_subject
+        )
+        normalized_db_counts = {str(k): int(v) for k, v in db_counts.items()}
+
+        should_erase_md = self._should_erase_personal_md(
+            ctx, target_space_id, validated_subject
+        )
+        if should_erase_md:
+            self.projector._safe_personal_dir(validated_subject)
+            has_personal = await self._has_personal_md_in_tenant(
+                ctx, target_space_id, validated_subject, db_counts=normalized_db_counts
+            )
+            md_files = (
+                self._count_personal_md_files(ctx, target_space_id, validated_subject)
+                if has_personal
+                else 0
+            )
+        else:
+            md_files = 0
+
+        redis_keys = await self.cache.count_subject_keys(
+            ctx.tenant_id, target_space_id, validated_subject
+        )
+        s3_archive_objects = int(normalized_db_counts.get("archive_blobs", 0))
+        active_subject_keys = int(normalized_db_counts.get("active_keys", 0))
+        db_unique_rows = sum(
+            v
+            for k, v in normalized_db_counts.items()
+            if k not in {"items", "derived_observations"}
+        ) + max(
+            normalized_db_counts.get("items", 0),
+            normalized_db_counts.get("derived_observations", 0),
+        )
+        total_affected = db_unique_rows + redis_keys + md_files
+
+        return ErasureImpactPreview(
+            space_id=target_space_id,
+            subject_id_hash=compute_subject_key_hash(ctx.tenant_id, validated_subject),
+            db_counts=normalized_db_counts,
+            redis_cache_keys=redis_keys,
+            s3_archive_objects=s3_archive_objects,
+            active_subject_keys=active_subject_keys,
+            md_files=md_files,
+            total_affected=total_affected,
+        )
+
+    async def execute_erasure(
+        self,
+        ctx: RequestContext,
+        subject_id: str,
+        req: ErasureExecuteRequest,
+    ) -> ErasureExecuteResponse:
+        """Preview (dry_run=True) or execute full RTBF erasure with post-scan & HMAC cert."""
+        validated_subject = _validate_subject_id(subject_id)
+        target_space_id = (
+            req.space_id if (req.space_id is not None and req.space_id != "") else None
+        )
+        space_rec = (
+            await self.repo.get_space(ctx, target_space_id)
+            if target_space_id is not None
+            else None
+        )
+        space_row = (
+            {"kind": space_rec.kind.value, "owner_id": space_rec.owner_id}
+            if space_rec is not None
+            else None
+        )
+        if not eval_subject_erase_access(ctx, target_space_id, validated_subject, space_row):
+            raise PermissionError(
+                "Only the subject owner or an authorized tenant admin "
+                "may execute subject erasure"
+            )
+
+        if req.dry_run:
+            preview = await self.preview_erasure(ctx, target_space_id, validated_subject)
+            return ErasureExecuteResponse(
+                dry_run=True,
+                subject_id_hash=preview.subject_id_hash,
+                space_id=target_space_id,
+                preview=preview,
+            )
+
+        # Pre-flight signing key gate BEFORE ANY DB/S3/Redis/MD/DEK mutation (Team -> 503)
+        resolve_erasure_signing_key(self.cfg)
+
+        should_erase_md = self._should_erase_personal_md(
+            ctx, target_space_id, validated_subject
+        )
+        if should_erase_md:
+            self.projector._safe_personal_dir(validated_subject)
+
+        async def _execute_all() -> ErasureExecuteResponse:
+            async with self.lock.acquire(f"subject:{ctx.tenant_id}:{validated_subject}"):
+                pre_active_key_ids = await self.repo.list_active_subject_key_ids(
+                    ctx, validated_subject
+                )
+                counts, pre_blobs, has_personal_in_tenant = (
+                    await self._perform_erasure_unlocked(
+                        ctx,
+                        target_space_id,
+                        validated_subject,
+                        should_erase_md=should_erase_md,
+                    )
+                )
+                post_active_key_ids = set(
+                    await self.repo.list_active_subject_key_ids(ctx, validated_subject)
+                )
+                destroyed_key_ids = sorted(
+                    kid for kid in pre_active_key_ids if kid not in post_active_key_ids
+                )
+
+                # Independent Post-Scan Zero-Residue Verifier (fresh read-only tx + stores)
+                raw_db_residue = await self.repo.verify_subject_erasure_residue(
+                    ctx, target_space_id, validated_subject
+                )
+                db_residue = {str(k): int(v) for k, v in raw_db_residue.items()}
+                active_keys_residue = int(db_residue.get("active_subject_keys", 0))
+                redis_residue = await self.cache.count_subject_keys(
+                    ctx.tenant_id, target_space_id, validated_subject
+                )
+                s3_residue = 0
+                if self.archive.enabled and pre_blobs:
+                    for object_key in dict.fromkeys(
+                        b.object_key for b in pre_blobs if b.object_key
+                    ):
+                        if await self.archive.head_object(object_key):
+                            s3_residue += 1
+                md_residue = (
+                    self._count_personal_md_files(ctx, target_space_id, validated_subject)
+                    if (should_erase_md and has_personal_in_tenant)
+                    else 0
+                )
+                db_non_key_residue = sum(
+                    v
+                    for k, v in db_residue.items()
+                    if k not in {"active_subject_keys", "items", "derived_observations"}
+                ) + max(
+                    db_residue.get("items", 0),
+                    db_residue.get("derived_observations", 0),
+                )
+                total_residue = (
+                    db_non_key_residue
+                    + active_keys_residue
+                    + redis_residue
+                    + s3_residue
+                    + md_residue
+                )
+                post_scan = PostScanVerificationResult(
+                    db_residue=db_residue,
+                    active_subject_keys_residue=active_keys_residue,
+                    redis_cache_keys_residue=redis_residue,
+                    s3_archive_objects_residue=s3_residue,
+                    md_files_residue=md_residue,
+                    total_residue=total_residue,
+                    verified_zero=(total_residue == 0),
+                    scanned_at=utc_now(),
+                )
+
+                request_id = f"erase_{uuid.uuid4().hex[:16]}"
+                subject_id_hash = compute_subject_key_hash(ctx.tenant_id, validated_subject)
+                audit_requested_by = (
+                    f"self:{subject_id_hash}"
+                    if ctx.user_id == validated_subject
+                    else ctx.user_id
+                )
+                issued_at = utc_now()
+                cert, canonical_payload = build_and_sign_deletion_certificate(
+                    request_id=request_id,
+                    tenant_id=ctx.tenant_id,
+                    space_id=target_space_id,
+                    subject_id_hash=subject_id_hash,
+                    requested_by=audit_requested_by,
+                    reason=req.reason,
+                    erased_counts=counts,
+                    destroyed_key_ids=destroyed_key_ids,
+                    post_scan=post_scan,
+                    cfg=self.cfg,
+                    issued_at=issued_at,
+                )
+                record = ErasureRequestRecord(
+                    id=cert.request_id,
+                    tenant_id=cert.tenant_id,
+                    space_id=cert.space_id or "",
+                    subject_id_hash=cert.subject_id_hash,
+                    requested_by=cert.requested_by,
+                    reason=cert.reason,
+                    status=cert.status,
+                    erased_counts=dict(cert.erased_counts),
+                    post_scan=cert.post_scan,
+                    destroyed_key_ids=list(cert.destroyed_key_ids),
+                    certificate=canonical_payload,
+                    certificate_sha256=cert.certificate_sha256,
+                    signature_algorithm=cert.signature_algorithm,
+                    signing_key_id=cert.signing_key_id,
+                    signature=cert.signature,
+                    created_at=issued_at,
+                    completed_at=issued_at,
+                )
+                saved_record = await self.repo.save_erasure_request(ctx, record)
+                return ErasureExecuteResponse(
+                    dry_run=False,
+                    subject_id_hash=subject_id_hash,
+                    space_id=target_space_id,
+                    request_id=saved_record.id,
+                    erased=dict(cert.erased_counts),
+                    post_scan=post_scan,
+                    certificate=cert,
+                )
+
+        return await self.worker.erase_subject_guarded(
+            ctx.tenant_id,
+            target_space_id,
+            validated_subject,
+            _execute_all,
+        )
+
+    async def get_erasure_request(
+        self, ctx: RequestContext, request_id: str
+    ) -> ErasureRequestRecord | None:
+        """Fetch a single erasure request record if visible to caller."""
+        return await self.repo.get_erasure_request(ctx, request_id)
+
+    async def list_erasure_requests(
+        self,
+        ctx: RequestContext,
+        *,
+        space_id: str | None = None,
+        limit: int = 50,
+    ) -> list[ErasureRequestRecord]:
+        """List caller-visible erasure request audit records."""
+        return await self.repo.list_erasure_requests(ctx, space_id=space_id, limit=limit)
+
+    async def verify_erasure_certificate(
+        self, ctx: RequestContext, request_id: str
+    ) -> CertificateVerifyResponse | None:
+        """Fetch and verify HMAC-SHA256 integrity of a persisted deletion certificate."""
+        record = await self.repo.get_erasure_request(ctx, request_id)
+        if record is None:
+            return None
+        return verify_deletion_certificate(record, self.cfg)
+
     async def erase_subject(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
@@ -2675,74 +3053,15 @@ class MemoHubEngine:
         if not eval_subject_erase_access(ctx, space_id, subject_id, space_row):
             return await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
 
-        should_erase_md = (
-            ctx.user_id == subject_id
-            and self.cfg.mode == "personal"
-            and self.projector.enable_local_md
-            and (space_id is None or _is_canonical_personal_space(space_id, subject_id))
-        )
+        should_erase_md = self._should_erase_personal_md(ctx, space_id, subject_id)
         if should_erase_md:
             self.projector._safe_personal_dir(subject_id)
 
         async def _erase_all() -> dict[str, int]:
             async with self.lock.acquire(f"subject:{ctx.tenant_id}:{subject_id}"):
-                has_personal_in_tenant = False
-                if should_erase_md:
-                    candidates = (
-                        (space_id,)
-                        if space_id is not None
-                        else (f"personal:{subject_id}", "personal")
-                    )
-                    for sp_id in candidates:
-                        sp = await self.repo.get_space(ctx, sp_id)
-                        if sp is not None:
-                            if sp.kind == SpaceKind.PERSONAL and sp.owner_id == subject_id:
-                                has_personal_in_tenant = True
-                                break
-                            continue
-                        if (
-                            await self.repo.get_profile(ctx, sp_id, subject_id) is not None
-                            or bool(await self.repo.list_by_uri(ctx, sp_id, "mem://"))
-                            or bool(await self.repo.list_slots(ctx, sp_id, subject_id=subject_id))
-                        ):
-                            has_personal_in_tenant = True
-                            break
-
-                blobs_to_delete = await self.repo.list_subject_archive_blobs(
-                    ctx, space_id, subject_id
+                counts, _, _ = await self._perform_erasure_unlocked(
+                    ctx, space_id, subject_id, should_erase_md=should_erase_md
                 )
-                counts = await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
-                await self.cache.invalidate_subject(ctx.tenant_id, space_id, subject_id)
-                deleted_s3 = (
-                    await self.archive.delete_objects([b.object_key for b in blobs_to_delete])
-                    if blobs_to_delete
-                    else 0
-                )
-                if (
-                    should_erase_md
-                    and not has_personal_in_tenant
-                    and space_id is not None
-                    and _is_canonical_personal_space(space_id, subject_id)
-                    and (
-                        counts["items"]
-                        + counts["sources"]
-                        + counts["profiles"]
-                        + counts.get("slots", 0)
-                        + counts.get("reviews", 0)
-                        + counts.get("entities", 0)
-                        + counts.get("memory_links", 0)
-                        + counts.get("archive_blobs", 0)
-                    )
-                    > 0
-                ):
-                    has_personal_in_tenant = True
-
-                counts["md_files"] = (
-                    self.projector.erase_personal_projection(subject_id)
-                    if (should_erase_md and has_personal_in_tenant)
-                    else 0
-                )
-                counts["archived_objects_deleted"] = deleted_s3
                 return counts
 
         return await self.worker.erase_subject_guarded(

@@ -8,6 +8,7 @@ import importlib
 import importlib.util
 import ipaddress
 import json
+import math
 import os
 import platform
 import re
@@ -19,7 +20,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
 
 import httpx
 import uvicorn
@@ -38,6 +39,8 @@ from memohub.proxy.app import (
 _LIBPQ_PASSWORD_RE = re.compile(
     r"(?i)(\bpassword\s*=\s*)(?:'(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\"|\S+)"
 )
+_QUERY_PASSWORD_RE = re.compile(r"(?i)(^|&)(password=)[^&]*")
+_ALLOWED_REDIS_SCHEMES = frozenset({"redis", "rediss", "unix"})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MCP_STARTUP_TIMEOUT_S = 2.0
 _MCP_STARTUP_POLL_S = 0.02
@@ -54,22 +57,97 @@ def _configure_utf8_stdio() -> None:
 
 
 def redact_dsn(dsn: str) -> str:
-    """Mask userinfo or keyword password in a PostgreSQL DSN without touching host/path."""
+    """Mask userinfo or keyword/query password in a Postgres DSN or Redis URL."""
     raw = dsn.strip()
     if not raw:
         return dsn
     if "://" not in raw:
         return _LIBPQ_PASSWORD_RE.sub(r"\1***", dsn)
 
-    parts = urlsplit(raw)
-    if "@" not in parts.netloc:
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
         return dsn
-    userinfo, hostport = parts.netloc.rsplit("@", 1)
-    if ":" not in userinfo:
+
+    netloc = parts.netloc
+    changed = False
+    if "@" in netloc:
+        userinfo, hostport = netloc.rsplit("@", 1)
+        if ":" in userinfo:
+            username, _password = userinfo.split(":", 1)
+            netloc = f"{username}:***@{hostport}"
+            changed = True
+
+    query = parts.query
+    if query:
+        redacted_query = _QUERY_PASSWORD_RE.sub(r"\1\2***", query)
+        if redacted_query != query:
+            query = redacted_query
+            changed = True
+
+    if not changed:
         return dsn
-    username, _password = userinfo.split(":", 1)
-    redacted_netloc = f"{username}:***@{hostport}"
-    return urlunsplit((parts.scheme, redacted_netloc, parts.path, parts.query, parts.fragment))
+    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+
+
+def _extract_url_password(url: str) -> str:
+    """Extract embedded password (userinfo or ?password=) from a Redis/service URL."""
+    cleaned = url.strip()
+    if not cleaned or "://" not in cleaned:
+        return ""
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return ""
+    if parts.password:
+        return parts.password
+    if parts.query:
+        query_params = parse_qs(parts.query, keep_blank_values=False)
+        for key, values in query_params.items():
+            if key.lower() == "password" and values:
+                return values[0]
+    return ""
+
+
+def _env_fallback_secrets() -> tuple[str, ...]:
+    """Collect configured secret env vars for safe redaction when Settings is unavailable."""
+    return (
+        os.getenv("MEMOHUB_PROXY_API_KEY", ""),
+        os.getenv("MEMOHUB_API_KEY", ""),
+        os.getenv("MEMOHUB_WEBHOOK_SIGNING_SECRET", ""),
+        os.getenv("MEMOHUB_LLM_API_KEY", ""),
+        os.getenv("MEMOHUB_EMBEDDING_API_KEY", ""),
+        os.getenv("MEMOHUB_JUDGE_API_KEY", ""),
+        os.getenv("MEMOHUB_RERANK_API_KEY", ""),
+        os.getenv("MEMOHUB_KMS_MASTER_KEY", ""),
+        os.getenv("MEMOHUB_KMS_HTTP_TOKEN", ""),
+        os.getenv("MEMOHUB_ARCHIVE_S3_ACCESS_KEY", ""),
+        os.getenv("MEMOHUB_ARCHIVE_S3_SECRET_KEY", ""),
+        _extract_url_password(os.getenv("MEMOHUB_REDIS_URL", "")),
+    )
+
+
+def _is_valid_redis_url(url: str) -> bool:
+    """Validate Redis connection URL scheme and endpoint without importing redis."""
+    cleaned = url.strip()
+    if not cleaned:
+        return False
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return False
+    scheme = parts.scheme.lower()
+    if scheme not in _ALLOWED_REDIS_SCHEMES:
+        return False
+    if scheme == "unix":
+        return bool(parts.path.strip())
+    if not parts.hostname:
+        return False
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    return port is None or (1 <= port <= 65535)
 
 
 def _check_sqlite_vec() -> tuple[bool, str | None]:
@@ -132,6 +210,7 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
     jieba_ok = importlib.util.find_spec("jieba") is not None
     psycopg_ok = importlib.util.find_spec("psycopg") is not None
     pgvector_ok = importlib.util.find_spec("pgvector") is not None
+    redis_ok = importlib.util.find_spec("redis") is not None
     mcp_ok = importlib.util.find_spec("mcp") is not None
     docker_ok = shutil.which("docker") is not None
 
@@ -145,6 +224,21 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
     rerank_key_ok = bool(cfg.rerank_api_key.strip())
     rerank_model_ok = bool(cfg.rerank_model.strip())
     rerank_url_ok = bool(cfg.rerank_base_url.strip())
+    redis_enabled = bool(cfg.enable_redis)
+    redis_configured = _is_valid_redis_url(cfg.redis_url)
+    redis_url_redacted = redact_dsn(cfg.redis_url) if cfg.redis_url.strip() else ""
+    kms_provider = cfg.kms_provider
+    if kms_provider == "local":
+        kms_configured = bool(cfg.kms_master_key.strip())
+    else:
+        kms_configured = bool(cfg.kms_http_url.strip() and cfg.kms_http_token.strip())
+    archive_enabled = bool(cfg.enable_archive)
+    archive_configured = bool(
+        cfg.archive_s3_endpoint.strip()
+        and cfg.archive_s3_bucket.strip()
+        and cfg.archive_s3_access_key.strip()
+        and cfg.archive_s3_secret_key.strip()
+    )
     pg_dsn_ok = bool(cfg.postgres_dsn.strip())
     sqlite_path_ok = bool(cfg.sqlite_path.strip())
 
@@ -168,6 +262,30 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
         if not team_key_ok:
             warnings.append("MEMOHUB_API_KEY is not set; team Bearer auth is disabled.")
 
+    if redis_enabled:
+        if not redis_ok:
+            missing.append("redis")
+        if not redis_configured:
+            missing.append("MEMOHUB_REDIS_URL")
+
+    if archive_enabled:
+        if not cfg.archive_s3_endpoint.strip():
+            missing.append("MEMOHUB_ARCHIVE_S3_ENDPOINT")
+        if not cfg.archive_s3_bucket.strip():
+            missing.append("MEMOHUB_ARCHIVE_S3_BUCKET")
+        if not cfg.archive_s3_access_key.strip():
+            missing.append("MEMOHUB_ARCHIVE_S3_ACCESS_KEY")
+        if not cfg.archive_s3_secret_key.strip():
+            missing.append("MEMOHUB_ARCHIVE_S3_SECRET_KEY")
+        if kms_provider == "local":
+            if not cfg.kms_master_key.strip():
+                missing.append("MEMOHUB_KMS_MASTER_KEY")
+        else:
+            if not cfg.kms_http_url.strip():
+                missing.append("MEMOHUB_KMS_HTTP_URL")
+            if not cfg.kms_http_token.strip():
+                missing.append("MEMOHUB_KMS_HTTP_TOKEN")
+
     if not llm_ok:
         missing.append("MEMOHUB_LLM_API_KEY")
     if not emb_ok:
@@ -186,6 +304,7 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
         "jieba_installed": jieba_ok,
         "psycopg_installed": psycopg_ok,
         "pgvector_installed": pgvector_ok,
+        "redis_installed": redis_ok,
         "mcp_installed": mcp_ok,
         "docker_available": docker_ok,
         "llm_api_key_configured": llm_ok,
@@ -198,6 +317,13 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
         "rerank_api_key_configured": rerank_key_ok,
         "rerank_model_configured": rerank_model_ok,
         "rerank_base_url_configured": rerank_url_ok,
+        "redis_enabled": redis_enabled,
+        "redis_configured": redis_configured,
+        "redis_url_redacted": redis_url_redacted,
+        "archive_enabled": archive_enabled,
+        "archive_configured": archive_configured,
+        "kms_provider": kms_provider,
+        "kms_configured": kms_configured,
         "dream_background_enabled": bool(cfg.dream_interval_s > 0.0),
         "dream_interval_s": float(cfg.dream_interval_s),
         "offload_threshold_chars": int(cfg.offload_threshold_chars),
@@ -286,17 +412,26 @@ def _print_startup_banner(
 
 def _sanitize_error_text(text: str, cfg: Settings) -> str:
     sanitized = text
+    if cfg.postgres_dsn:
+        sanitized = sanitized.replace(cfg.postgres_dsn, redact_dsn(cfg.postgres_dsn))
+    if cfg.redis_url:
+        sanitized = sanitized.replace(cfg.redis_url, redact_dsn(cfg.redis_url))
+    redis_pw = _extract_url_password(cfg.redis_url)
     for secret in (
         cfg.api_key,
+        cfg.webhook_signing_secret,
         cfg.llm_api_key,
         cfg.embedding_api_key,
         cfg.judge_api_key,
         cfg.rerank_api_key,
+        cfg.kms_master_key,
+        cfg.kms_http_token,
+        cfg.archive_s3_access_key,
+        cfg.archive_s3_secret_key,
+        redis_pw,
     ):
         if secret:
             sanitized = sanitized.replace(secret, "[REDACTED]")
-    if cfg.postgres_dsn:
-        sanitized = sanitized.replace(cfg.postgres_dsn, redact_dsn(cfg.postgres_dsn))
     return sanitized
 
 
@@ -409,6 +544,19 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         f"(interval_s={report['dream_interval_s']})"
     )
     print(f"  Offload limit:  {report['offload_threshold_chars']} chars")
+    print(
+        "  Redis:          "
+        f"enabled={report['redis_enabled']}, "
+        f"configured={report['redis_configured']}, "
+        f"installed={report['redis_installed']}, "
+        f"url={report['redis_url_redacted'] or '(unset)'}"
+    )
+    print(
+        "  Cold archive:   "
+        f"enabled={report['archive_enabled']}, "
+        f"configured={report['archive_configured']}, "
+        f"kms={report['kms_provider']} (configured={report['kms_configured']})"
+    )
     print(f"  SQLite path:    {report['sqlite_path']}")
     print(f"  MD export dir:  {report['md_export_dir']} (enabled={report['enable_md_projection']})")
     print(f"  Postgres DSN:   {report['postgres_dsn_redacted']}")
@@ -490,17 +638,7 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
     try:
         cfg = build_proxy_config_from_args(args)
     except (ConfigurationError, ValueError) as exc:
-        sanitized = redact_secrets(
-            str(exc),
-            (
-                os.getenv("MEMOHUB_PROXY_API_KEY", ""),
-                os.getenv("MEMOHUB_API_KEY", ""),
-                os.getenv("MEMOHUB_LLM_API_KEY", ""),
-                os.getenv("MEMOHUB_EMBEDDING_API_KEY", ""),
-                os.getenv("MEMOHUB_JUDGE_API_KEY", ""),
-                os.getenv("MEMOHUB_RERANK_API_KEY", ""),
-            ),
-        )
+        sanitized = redact_secrets(str(exc), _env_fallback_secrets())
         print(f"Error: {sanitized}", file=sys.stderr)
         return 2
 
@@ -597,11 +735,17 @@ def _cmd_dream(args: argparse.Namespace) -> int:
     secrets = (
         effective_api_key,
         cfg.api_key,
+        cfg.webhook_signing_secret,
         cfg.llm_api_key,
         cfg.embedding_api_key,
         cfg.judge_api_key,
         cfg.rerank_api_key,
-        os.getenv("MEMOHUB_API_KEY", ""),
+        cfg.kms_master_key,
+        cfg.kms_http_token,
+        cfg.archive_s3_access_key,
+        cfg.archive_s3_secret_key,
+        _extract_url_password(cfg.redis_url),
+        *_env_fallback_secrets(),
     )
 
     parts = urlsplit(base_url)
@@ -704,6 +848,138 @@ def _cmd_dream(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_archive(args: argparse.Namespace) -> int:
+    space_id = (args.space or "").strip()
+    if not space_id:
+        print("Error: --space must be a non-empty space_id.", file=sys.stderr)
+        return 2
+    if args.older_than_days < 0 or args.older_than_days > 3650:
+        print("Error: --older-than-days must be between 0 and 3650.", file=sys.stderr)
+        return 2
+    if args.limit < 1 or args.limit > 1000:
+        print("Error: --limit must be between 1 and 1000.", file=sys.stderr)
+        return 2
+    if not math.isfinite(args.timeout) or args.timeout <= 0.0:
+        print("Error: --timeout must be a positive finite number.", file=sys.stderr)
+        return 2
+
+    cfg = Settings()
+    default_base_url = (
+        os.getenv("MEMOHUB_URL") or f"http://{_loopback_connect_host(cfg.host)}:{cfg.port}"
+    )
+    base_url = (args.base_url if args.base_url is not None else default_base_url).strip().rstrip(
+        "/"
+    )
+    effective_api_key = (args.api_key if args.api_key is not None else cfg.api_key).strip()
+    extra_secrets = (
+        effective_api_key,
+        *_env_fallback_secrets(),
+    )
+
+    def _redact_all(raw: str) -> str:
+        return redact_secrets(_sanitize_error_text(redact_dsn(raw), cfg), extra_secrets)
+
+    try:
+        parts = urlsplit(base_url)
+    except ValueError:
+        safe_url = _redact_all(base_url)
+        print(
+            f"Error: invalid --base-url {safe_url!r}; expected http:// or https:// URL.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
+        safe_url = _redact_all(base_url)
+        print(
+            f"Error: invalid --base-url {safe_url!r}; expected http:// or https:// URL.",
+            file=sys.stderr,
+        )
+        return 2
+    if "@" in parts.netloc:
+        print(
+            "Error: --base-url must not contain embedded userinfo credentials.",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        port = parts.port
+    except ValueError:
+        print("Error: --base-url contains an invalid port.", file=sys.stderr)
+        return 2
+    if port is not None and not (1 <= port <= 65535):
+        print("Error: --base-url port must be between 1 and 65535.", file=sys.stderr)
+        return 2
+
+    tenant_id = (args.tenant_id or os.getenv("MEMOHUB_TENANT_ID") or "local").strip() or "local"
+    user_id = (args.user_id or os.getenv("MEMOHUB_USER_ID") or "owner").strip() or "owner"
+    agent_id = (
+        args.agent_id or os.getenv("MEMOHUB_AGENT_ID") or "cli-archive"
+    ).strip() or "cli-archive"
+
+    headers: dict[str, str] = {
+        "X-Tenant-Id": tenant_id,
+        "X-User-Id": user_id,
+        "X-Agent-Id": agent_id,
+    }
+    if args.roles and args.roles.strip():
+        headers["X-Roles"] = args.roles.strip()
+    if effective_api_key:
+        headers["Authorization"] = f"Bearer {effective_api_key}"
+
+    body: dict[str, Any] = {
+        "older_than_days": int(args.older_than_days),
+        "include_offloaded": bool(args.include_offloaded),
+        "limit": int(args.limit),
+    }
+
+    url = f"{base_url}/v1/spaces/{quote(space_id, safe='')}/archive"
+    try:
+        with _create_http_client(url, timeout=float(args.timeout)) as client:
+            resp = client.post(url, headers=headers, json=body)
+    except (httpx.HTTPError, ValueError) as exc:
+        detail = _redact_all(str(exc) or type(exc).__name__)
+        print(f"Error: Archive request failed: {detail}", file=sys.stderr)
+        return 1
+
+    if resp.is_error:
+        raw_detail: Any = resp.text[:300]
+        try:
+            err_json = resp.json()
+            if isinstance(err_json, dict) and "detail" in err_json:
+                raw_detail = err_json["detail"]
+        except ValueError:
+            pass
+        detail_str = (
+            raw_detail
+            if isinstance(raw_detail, str)
+            else json.dumps(raw_detail, ensure_ascii=False)
+        )
+        safe_detail = _redact_all(detail_str)
+        print(f"Error: HTTP {resp.status_code}: {safe_detail}", file=sys.stderr)
+        return 1
+
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        safe_detail = _redact_all(str(exc))
+        print(f"Error: invalid JSON response from server: {safe_detail}", file=sys.stderr)
+        return 1
+
+    if args.as_json:
+        print(_redact_all(json.dumps(data, ensure_ascii=False, indent=2)))
+        return 0
+
+    safe_space = _redact_all(str(data.get("space_id", space_id)))
+    print(f"MemoHub Cold Archive (space={safe_space})")
+    print(f"  Archive enabled: {data.get('archive_enabled', False)}")
+    print(f"  Scanned sources: {data.get('scanned_sources', 0)}")
+    print(f"  Archived count:  {data.get('archived_count', 0)}")
+    print(f"  Skipped count:   {data.get('skipped_count', 0)}")
+    print(f"  Archived bytes:  {data.get('archived_bytes', 0)}")
+    return 0
+
+
 def _cmd_openapi(args: argparse.Namespace) -> int:
     output = Path(args.output) if args.output else None
     payload = export_openapi_schema(output, indent=args.indent)
@@ -748,16 +1024,11 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         if cfg is not None:
             detail = _sanitize_error_text(str(exc), cfg)
         else:
-            detail = redact_secrets(
-                str(exc),
-                (
-                    os.getenv("MEMOHUB_API_KEY", ""),
-                    os.getenv("MEMOHUB_LLM_API_KEY", ""),
-                    os.getenv("MEMOHUB_EMBEDDING_API_KEY", ""),
-                    os.getenv("MEMOHUB_JUDGE_API_KEY", ""),
-                    os.getenv("MEMOHUB_RERANK_API_KEY", ""),
-                ),
-            )
+            raw_err = str(exc)
+            raw_redis = os.getenv("MEMOHUB_REDIS_URL", "")
+            if raw_redis:
+                raw_err = raw_err.replace(raw_redis, redact_dsn(raw_redis))
+            detail = redact_secrets(raw_err, _env_fallback_secrets())
         print(f"Error: {detail}", file=sys.stderr)
         return 2
 
@@ -838,6 +1109,44 @@ def build_parser() -> argparse.ArgumentParser:
     dream_parser.add_argument("--dry-run", action="store_true", default=False)
     dream_parser.add_argument("--json", action="store_true", default=False, dest="as_json")
 
+    archive_parser = subparsers.add_parser(
+        "archive",
+        help="Trigger encrypted S3/MinIO cold archive via REST API (pure HTTP thin shell)",
+    )
+    archive_parser.add_argument(
+        "--space", required=True, help="Target space_id (e.g. team:eng)"
+    )
+    archive_parser.add_argument(
+        "--older-than-days",
+        type=int,
+        default=0,
+        help="Archive sources at least N days old (0 archives all eligible done sources)",
+    )
+    archive_parser.add_argument(
+        "--include-offloaded",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include symbolically offloaded oversized logs/tool outputs (default: true)",
+    )
+    archive_parser.add_argument(
+        "--limit",
+        type=int,
+        default=100,
+        help="Maximum number of sources to archive in one batch (1-1000)",
+    )
+    archive_parser.add_argument("--base-url", default=None, help="MemoHub API base URL")
+    archive_parser.add_argument("--api-key", default=None, help="Optional Team Bearer API key")
+    archive_parser.add_argument("--tenant-id", default=None, help="Tenant identifier header")
+    archive_parser.add_argument("--user-id", default=None, help="User identifier header")
+    archive_parser.add_argument("--agent-id", default=None, help="Agent identifier header")
+    archive_parser.add_argument(
+        "--roles", default=None, help="Optional comma-separated roles header"
+    )
+    archive_parser.add_argument(
+        "--timeout", type=float, default=60.0, help="HTTP request timeout in seconds"
+    )
+    archive_parser.add_argument("--json", action="store_true", default=False, dest="as_json")
+
     doctor_parser = subparsers.add_parser(
         "doctor",
         help="Inspect runtime dependencies, UTF-8 settings, and API key readiness",
@@ -888,6 +1197,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_proxy(args)
     if args.command == "dream":
         return _cmd_dream(args)
+    if args.command == "archive":
+        return _cmd_archive(args)
     if args.command == "doctor":
         return _cmd_doctor(args)
     if args.command == "openapi":

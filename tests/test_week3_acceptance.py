@@ -1113,6 +1113,7 @@ def test_week3_thin_shell_architecture_boundary_ast_gate() -> None:
         "memohub.storage",
         "sqlite3",
         "psycopg",
+        "redis",
         "jieba",
         "sqlite_vec",
     )

@@ -356,10 +356,13 @@ def test_docker_compose_uses_named_volume_only_and_team_stack() -> None:
         assert required_var in env_example_text, f"Missing {required_var} in .env.example"
 
     # Strictly zero host bind mounts anywhere
+    allowed_named_volumes = {"memohub_pgdata", "memohub_redisdata", "memohub_miniodata"}
     for svc_name, svc in services.items():
         for vol in svc.get("volumes", []):
             src_part = vol.split(":", 1)[0] if isinstance(vol, str) else vol.get("source", "")
-            assert src_part == "memohub_pgdata", f"Host/unexpected volume in {svc_name}: {vol}"
+            assert src_part in allowed_named_volumes and src_part in top_volumes, (
+                f"Host/unexpected volume in {svc_name}: {vol}"
+            )
     assert not re.search(r"(?im)(?:^\s*-\s*['\"]?(?:\.|[/\\]|[a-z]:[/\\]|/users))", raw)
 
 

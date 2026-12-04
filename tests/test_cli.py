@@ -549,6 +549,7 @@ def test_cli_openapi_exports_valid_utf8_json_and_entry_point(
         "sqlite3",
         "sqlite_vec",
         "psycopg",
+        "redis",
         "jieba",
     )
     for node in ast.walk(tree):

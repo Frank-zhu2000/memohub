@@ -712,3 +712,116 @@ class ArchiveResponse(BaseModel):
     archived_count: int = 0
     skipped_count: int = 0
     archived_bytes: int = 0
+
+
+class ErasureStatus(StrEnum):
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class ErasureImpactPreview(BaseModel):
+    """Read-only zero-side-effect preview of records/objects affected by subject erasure."""
+
+    space_id: str | None = None
+    subject_id_hash: str
+    db_counts: dict[str, int] = Field(default_factory=dict)
+    redis_cache_keys: int = 0
+    s3_archive_objects: int = 0
+    active_subject_keys: int = 0
+    md_files: int = 0
+    total_affected: int = 0
+
+
+class PostScanVerificationResult(BaseModel):
+    """Independent post-erasure zero-residue scan report across all storage layers."""
+
+    db_residue: dict[str, int] = Field(default_factory=dict)
+    active_subject_keys_residue: int = 0
+    redis_cache_keys_residue: int = 0
+    s3_archive_objects_residue: int = 0
+    md_files_residue: int = 0
+    total_residue: int = 0
+    verified_zero: bool = False
+    scanned_at: datetime = Field(default_factory=utc_now)
+
+
+class DeletionCertificate(BaseModel):
+    """Tamper-evident HMAC-SHA256 signed Right-to-be-Forgotten compliance certificate (zero PII)."""
+
+    request_id: str
+    tenant_id: str
+    space_id: str | None = None
+    subject_id_hash: str
+    requested_by: str
+    reason: str = ""
+    status: ErasureStatus = ErasureStatus.COMPLETED
+    erased_counts: dict[str, int] = Field(default_factory=dict)
+    destroyed_key_ids: list[str] = Field(default_factory=list)
+    key_destroyed: bool = False
+    post_scan: PostScanVerificationResult
+    issued_at: datetime = Field(default_factory=utc_now)
+    certificate_sha256: str = ""
+    signature_algorithm: str = "hmac-sha256"
+    signing_key_id: str = "erasure-hmac-v1"
+    signature: str = ""
+
+
+class ErasureRequestRecord(BaseModel):
+    """Persisted immutable audit row in erasure_requests (zero plaintext subject_id)."""
+
+    id: str = Field(default_factory=lambda: f"erase_{uuid.uuid4().hex[:16]}")
+    tenant_id: str
+    space_id: str = ""
+    subject_id_hash: str
+    requested_by: str
+    reason: str = ""
+    status: ErasureStatus = ErasureStatus.COMPLETED
+    erased_counts: dict[str, int] = Field(default_factory=dict)
+    post_scan: PostScanVerificationResult
+    destroyed_key_ids: list[str] = Field(default_factory=list)
+    certificate: dict[str, Any] = Field(default_factory=dict)
+    certificate_sha256: str
+    signature_algorithm: str = "hmac-sha256"
+    signing_key_id: str = "erasure-hmac-v1"
+    signature: str
+    created_at: datetime = Field(default_factory=utc_now)
+    completed_at: datetime = Field(default_factory=utc_now)
+
+
+class ErasureExecuteRequest(BaseModel):
+    """Request body for POST /v1/subjects/{subject_id}/erasure."""
+
+    space_id: str | None = None
+    dry_run: bool = False
+    reason: str = Field(default="", max_length=500)
+
+
+class ErasureExecuteResponse(BaseModel):
+    """Response returned by POST /v1/subjects/{subject_id}/erasure."""
+
+    dry_run: bool
+    subject_id_hash: str
+    space_id: str | None = None
+    preview: ErasureImpactPreview | None = None
+    request_id: str | None = None
+    erased: dict[str, int] | None = None
+    post_scan: PostScanVerificationResult | None = None
+    certificate: DeletionCertificate | None = None
+
+
+class ErasureRequestListResponse(BaseModel):
+    """List response for GET /v1/erasure-requests."""
+
+    requests: list[ErasureRequestRecord] = Field(default_factory=list)
+
+
+class CertificateVerifyResponse(BaseModel):
+    """Verification result returned by POST /v1/erasure-requests/{request_id}:verify."""
+
+    request_id: str
+    valid: bool
+    tampered: bool
+    verified_zero_residue: bool
+    signature_algorithm: str
+    signing_key_id: str
+    reason: str = ""

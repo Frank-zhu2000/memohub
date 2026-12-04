@@ -95,5 +95,8 @@ class Settings(BaseSettings):
     archive_after_days: int = Field(default=30, ge=0)
     archive_timeout_s: float = Field(default=30.0, gt=0.0)
 
+    # Enterprise Right-to-be-Forgotten Deletion Certificate Signing (v1.0-M2)
+    erasure_cert_signing_key: str = ""
+
 
 settings = Settings()

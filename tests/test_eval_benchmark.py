@@ -1,4 +1,4 @@
-"""TDD tests: 64-question bilingual Q1-Q8 benchmark, Q1-Q5 compat, 9-table erasure & judge hook."""
+"""TDD tests: 96-question bilingual Q1-Q12 benchmark, Q1-Q8/Q1-Q5 compat, 11-table erasure."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from memohub.exceptions import ConfigurationError
 REPO_ROOT = Path(__file__).resolve().parent.parent
 Q1_Q5_DATASET = REPO_ROOT / "evals" / "q1_q5_benchmark.json"
 Q1_Q8_DATASET = REPO_ROOT / "evals" / "q1_q8_benchmark.json"
+Q1_Q12_DATASET = REPO_ROOT / "evals" / "q1_q12_benchmark.json"
 Q1_Q5_CATEGORIES = (
     "Q1_preference",
     "Q2_update",
@@ -28,6 +29,13 @@ Q1_Q8_CATEGORIES = (
     "Q6_slots_and_events",
     "Q7_review_and_retract",
     "Q8_proxy_and_fail_open",
+)
+Q1_Q12_CATEGORIES = (
+    *Q1_Q8_CATEGORIES,
+    "Q9_light_graph_and_rerank",
+    "Q10_dream_consolidation",
+    "Q11_reflect_drilldown",
+    "Q12_tool_log_offload_and_mermaid",
 )
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _ASCII_WORD_RE = re.compile(r"[A-Za-z]{2,}")
@@ -118,10 +126,9 @@ def test_benchmark_dataset_schema_and_q1_q5_backward_compatibility() -> None:
 
 
 def test_benchmark_dataset_schema_and_q1_q8_coverage() -> None:
-    """Verify evals/q1_q8_benchmark.json has exact 64 unique bilingual cases across Q1-Q8."""
-    from memohub.eval_runner import DEFAULT_DATASET_PATH, load_benchmark_dataset
+    """Verify evals/q1_q8_benchmark.json stays untouched with 64 unique bilingual cases."""
+    from memohub.eval_runner import load_benchmark_dataset
 
-    assert DEFAULT_DATASET_PATH == Path("evals/q1_q8_benchmark.json")
     assert Q1_Q8_DATASET.is_file(), f"Missing benchmark dataset at {Q1_Q8_DATASET}"
     raw = json.loads(Q1_Q8_DATASET.read_text(encoding="utf-8"))
     assert raw.get("version") == "2.0.0"
@@ -151,6 +158,45 @@ def test_benchmark_dataset_schema_and_q1_q8_coverage() -> None:
         assert _ASCII_WORD_RE.search(blob), f"Category {cat} missing English text"
 
 
+def test_benchmark_dataset_schema_and_q1_q12_coverage() -> None:
+    """Verify default evals/q1_q12_benchmark.json has exact 96 bilingual cases across Q1-Q12."""
+    from memohub.eval_runner import DEFAULT_DATASET_PATH, load_benchmark_dataset
+
+    assert DEFAULT_DATASET_PATH == Path("evals/q1_q12_benchmark.json")
+    assert Q1_Q12_DATASET.is_file(), f"Missing benchmark dataset at {Q1_Q12_DATASET}"
+    raw = json.loads(Q1_Q12_DATASET.read_text(encoding="utf-8"))
+    assert raw.get("version") == "3.0.0"
+    assert isinstance(raw.get("description"), str) and raw["description"]
+
+    cases = load_benchmark_dataset(Q1_Q12_DATASET)
+    assert len(cases) == 96
+
+    ids = [case["id"] for case in cases]
+    assert len(ids) == len(set(ids)), "Duplicate case IDs detected in Q1-Q12 dataset"
+
+    # First 64 cases MUST match evals/q1_q8_benchmark.json verbatim
+    q1_q8_cases = load_benchmark_dataset(Q1_Q8_DATASET)
+    assert cases[:64] == q1_q8_cases
+
+    by_category: dict[str, list[dict]] = {cat: [] for cat in Q1_Q12_CATEGORIES}
+    for case in cases:
+        cat = case["category"]
+        assert cat in by_category, f"Unexpected category {cat!r} in case {case['id']}"
+        by_category[cat].append(case)
+
+    for cat in Q1_Q12_CATEGORIES:
+        cat_cases = by_category[cat]
+        assert len(cat_cases) == 8, f"Expected 8 cases for {cat}, got {len(cat_cases)}"
+        blob = json.dumps(cat_cases, ensure_ascii=False)
+        assert _CJK_RE.search(blob), f"Category {cat} missing Chinese text"
+        assert _ASCII_WORD_RE.search(blob), f"Category {cat} missing English text"
+
+    for v03_cat in Q1_Q12_CATEGORIES[8:]:
+        langs = [c.get("language") for c in by_category[v03_cat]]
+        assert langs.count("zh") == 4, f"Expected 4 zh cases for {v03_cat}, got {langs}"
+        assert langs.count("en") == 4, f"Expected 4 en cases for {v03_cat}, got {langs}"
+
+
 async def test_eval_runner_passes_all_40_q1_q5_cases_compat(tmp_path: Path) -> None:
     """Execute 40-case Q1-Q5 dataset explicitly for full backward compatibility."""
     from memohub.eval_runner import render_eval_markdown, run_benchmark
@@ -171,8 +217,29 @@ async def test_eval_runner_passes_all_40_q1_q5_cases_compat(tmp_path: Path) -> N
         assert cat in md
 
 
-async def test_eval_runner_passes_all_64_cases_and_hard_gates(tmp_path: Path) -> None:
-    """Execute default run_benchmark() offline in a Chinese temp directory and assert all gates."""
+async def test_eval_runner_passes_all_64_q1_q8_cases_compat(tmp_path: Path) -> None:
+    """Execute 64-case Q1-Q8 dataset explicitly for full backward compatibility."""
+    from memohub.eval_runner import render_eval_markdown, run_benchmark
+
+    summary = await run_benchmark(Q1_Q8_DATASET, live=False, work_dir=tmp_path / "q1_q8_work")
+    assert summary.mode == "offline"
+    assert summary.dataset_version == "2.0.0"
+    assert summary.total_cases == 64
+    assert summary.passed_cases == 64
+    assert summary.pass_rate == 1.0
+    assert summary.acl_leakage_count == 0
+    assert summary.erasure_residue_count == 0
+    assert summary.gates_passed is True
+    assert summary.judge_enabled is False
+
+    md = render_eval_markdown(summary)
+    assert "# MemoHub Q1–Q8 Benchmark Evaluation Report" in md
+    for cat in Q1_Q8_CATEGORIES:
+        assert cat in md
+
+
+async def test_eval_runner_passes_all_96_cases_and_hard_gates(tmp_path: Path) -> None:
+    """Execute default 96-case run_benchmark() offline in a Chinese temp directory."""
     from memohub.eval_runner import render_eval_markdown, run_benchmark
 
     chinese_work_dir = tmp_path / "中文评测工作区"
@@ -180,9 +247,9 @@ async def test_eval_runner_passes_all_64_cases_and_hard_gates(tmp_path: Path) ->
 
     summary = await run_benchmark(live=False, work_dir=chinese_work_dir)
     assert summary.mode == "offline"
-    assert summary.dataset_version == "2.0.0"
-    assert summary.total_cases == 64
-    assert summary.passed_cases == 64
+    assert summary.dataset_version == "3.0.0"
+    assert summary.total_cases == 96
+    assert summary.passed_cases == 96
     assert summary.pass_rate == 1.0
     assert summary.acl_leakage_count == 0
     assert summary.erasure_residue_count == 0
@@ -193,20 +260,21 @@ async def test_eval_runner_passes_all_64_cases_and_hard_gates(tmp_path: Path) ->
     assert summary.judge_model is None
     assert summary.judge_mean_score is None
     assert summary.judge_pass_rate is None
-    assert len(summary.results) == 64
+    assert len(summary.results) == 96
     assert all(r.passed for r in summary.results)
     assert all(r.observed_output.strip() for r in summary.results)
     assert all(len(r.judge_criteria) >= 1 for r in summary.results)
 
-    for cat in Q1_Q8_CATEGORIES:
+    for cat in Q1_Q12_CATEGORIES:
         cat_stats = summary.category_breakdown[cat]
         assert cat_stats["total"] == 8
         assert cat_stats["passed"] == 8
         assert cat_stats["pass_rate"] == 1.0
 
     md = render_eval_markdown(summary)
-    assert "# MemoHub Q1–Q8 Benchmark Evaluation Report" in md
-    for cat in Q1_Q8_CATEGORIES:
+    assert "# MemoHub Q1–Q12 Benchmark Evaluation Report" in md
+    assert "11 Tables + MD" in md
+    for cat in Q1_Q12_CATEGORIES:
         assert cat in md
     assert "PASS" in md
 
@@ -233,7 +301,7 @@ def test_cli_memohub_eval_json_and_markdown_output(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Invoke `memohub eval --json --output` for Q1-Q8, Q1-Q5 compat, and gate failures."""
+    """Invoke `memohub eval --json --output` for Q1-Q12, Q1-Q8/Q1-Q5 compat, and gate failures."""
     report_path = tmp_path / "中文报告" / "eval.md"
     rc = cli.main(
         [
@@ -248,8 +316,8 @@ def test_cli_memohub_eval_json_and_markdown_output(
     stdout = capsys.readouterr().out
     payload = json.loads(stdout)
     assert payload["mode"] == "offline"
-    assert payload["total_cases"] == 64
-    assert payload["passed_cases"] == 64
+    assert payload["total_cases"] == 96
+    assert payload["passed_cases"] == 96
     assert payload["pass_rate"] == 1.0
     assert payload["acl_leakage_count"] == 0
     assert payload["erasure_residue_count"] == 0
@@ -259,9 +327,17 @@ def test_cli_memohub_eval_json_and_markdown_output(
 
     assert report_path.is_file()
     report_md = report_path.read_text(encoding="utf-8")
-    for cat in Q1_Q8_CATEGORIES:
+    for cat in Q1_Q12_CATEGORIES:
         assert cat in report_md
-    assert "64 / 64" in report_md or "64/64" in report_md
+    assert "96 / 96" in report_md or "96/96" in report_md
+
+    # Verify explicit 64-case Q1-Q8 backward compatibility via CLI
+    rc_q1_q8 = cli.main(["eval", "--dataset", str(Q1_Q8_DATASET), "--json"])
+    assert rc_q1_q8 == 0
+    q1_q8_payload = json.loads(capsys.readouterr().out)
+    assert q1_q8_payload["total_cases"] == 64
+    assert q1_q8_payload["passed_cases"] == 64
+    assert q1_q8_payload["gates_passed"] is True
 
     # Verify explicit 40-case Q1-Q5 backward compatibility via CLI
     rc_q1_q5 = cli.main(["eval", "--dataset", str(Q1_Q5_DATASET), "--json"])
@@ -316,8 +392,14 @@ def test_cli_memohub_eval_json_and_markdown_output(
     assert fail_payload["gates_passed"] is False
     assert fail_payload["passed_cases"] == 0
 
-    # Verify default Markdown stdout (Q1-Q8) and Q1-Q5 Markdown title compatibility
-    rc_md_q8 = cli.main(["eval"])
+    # Verify default Markdown stdout (Q1-Q12), Q1-Q8, and Q1-Q5 Markdown title compatibility
+    rc_md_q12 = cli.main(["eval"])
+    assert rc_md_q12 == 0
+    md_stdout_q12 = capsys.readouterr().out
+    assert "# MemoHub Q1–Q12 Benchmark Evaluation Report" in md_stdout_q12
+    assert "**PASS**" in md_stdout_q12
+
+    rc_md_q8 = cli.main(["eval", "--dataset", str(Q1_Q8_DATASET)])
     assert rc_md_q8 == 0
     md_stdout_q8 = capsys.readouterr().out
     assert "# MemoHub Q1–Q8 Benchmark Evaluation Report" in md_stdout_q8
@@ -368,11 +450,11 @@ async def test_eval_runner_default_dataset_resolves_outside_repo_root(
 
     resolved = resolve_dataset_path(DEFAULT_DATASET_PATH)
     assert resolved.is_file()
-    assert len(load_benchmark_dataset(DEFAULT_DATASET_PATH)) == 64
+    assert len(load_benchmark_dataset(DEFAULT_DATASET_PATH)) == 96
 
     summary = await run_benchmark(work_dir=outside_dir / "work")
-    assert summary.total_cases == 64
-    assert summary.passed_cases == 64
+    assert summary.total_cases == 96
+    assert summary.passed_cases == 96
     assert summary.gates_passed is True
 
 
@@ -725,7 +807,7 @@ async def test_count_erasure_residue_detects_memory_slots_and_review_queue(
         )
         assert res_after_alice == 0, details_after_alice
 
-        # After erasing Carol as well, tenant-wide check MUST be 0 across all 9 tables
+        # After erasing Carol as well, tenant-wide check MUST be 0 across all 11 tables
         await repo.cascade_erase_subject(carol, None, "carol")
         res_after_all, details_after_all = _count_erasure_residue(
             repo,
@@ -735,6 +817,240 @@ async def test_count_erasure_residue_detects_memory_slots_and_review_queue(
             space_id=None,
         )
         assert res_after_all == 0, details_after_all
+    finally:
+        await repo.close()
+
+
+async def test_count_erasure_residue_11_tables_detects_entities_links_refs_and_observations(
+    tmp_path: Path,
+) -> None:
+    """_count_erasure_residue MUST detect injected residue in entities, memory_links,
+    personal/{user}/refs/, and personal/{user}/observations/ while sparing peer shared entities."""
+    from memohub.eval_runner import _count_erasure_residue
+    from memohub.models import (
+        EntityRecord,
+        LinkType,
+        MemoryItem,
+        MemoryLink,
+        RequestContext,
+        SpaceKind,
+        SpaceRecord,
+        Visibility,
+    )
+    from memohub.storage.sqlite_repo import SqliteRepository
+
+    db_path = tmp_path / "erasure_11tables.db"
+    export_dir = tmp_path / "md_export_11"
+    repo = SqliteRepository(str(db_path), embedding_dim=16)
+    await repo.init_schema()
+    alice = RequestContext(tenant_id="t_11tab", user_id="alice", agent_id="claude", roles=["owner"])
+    bob = RequestContext(tenant_id="t_11tab", user_id="bob", agent_id="codex", roles=["member"])
+
+    try:
+        await repo.ensure_space(
+            alice,
+            SpaceRecord(
+                id="personal:alice",
+                tenant_id="t_11tab",
+                kind=SpaceKind.PERSONAL,
+                owner_id="alice",
+                default_visibility=Visibility.PRIVATE,
+            ),
+        )
+        await repo.ensure_space(
+            alice,
+            SpaceRecord(
+                id="team:eng",
+                tenant_id="t_11tab",
+                kind=SpaceKind.TEAM,
+                owner_id="alice",
+                default_visibility=Visibility.TEAM,
+            ),
+        )
+
+        # Clean baseline -> 0 residue
+        base_res, base_details = _count_erasure_residue(
+            repo,
+            export_dir,
+            tenant_id="t_11tab",
+            subject_id="alice",
+            space_id="personal:alice",
+        )
+        assert base_res == 0, base_details
+
+        # 1. Inject leftover private entity -> MUST be detected (residue > 0)
+        priv_ent = await repo.upsert_entity(
+            alice,
+            EntityRecord(
+                id="ent_alice_priv",
+                tenant_id="t_11tab",
+                space_id="personal:alice",
+                visibility=Visibility.PRIVATE,
+                owner_scope="user:alice",
+                user_id="alice",
+                name="AlicePrivateEntity",
+                canonical_name="aliceprivateentity",
+            ),
+        )
+        ent_res, ent_details = _count_erasure_residue(
+            repo,
+            export_dir,
+            tenant_id="t_11tab",
+            subject_id="alice",
+            space_id="personal:alice",
+        )
+        assert ent_res >= 1
+        assert any("entities" in msg for msg in ent_details)
+
+        # 2. Inject leftover dangling memory_link referencing private entity -> MUST be detected
+        await repo.upsert_memory_link(
+            alice,
+            MemoryLink(
+                id="lnk_alice_orphan",
+                tenant_id="t_11tab",
+                space_id="personal:alice",
+                from_memory_id="mem_erased_1",
+                to_memory_id="mem_erased_2",
+                link_type=LinkType.ENTITY_COOCCURRENCE,
+                entity_id=priv_ent.id,
+            ),
+        )
+        lnk_res, lnk_details = _count_erasure_residue(
+            repo,
+            export_dir,
+            tenant_id="t_11tab",
+            subject_id="alice",
+            space_id="personal:alice",
+        )
+        assert lnk_res >= 2
+        assert any("memory_links" in msg for msg in lnk_details)
+        assert any("entities" in msg for msg in lnk_details)
+
+        # Clean DB rows for personal:alice via cascade_erase_subject -> back to 0
+        await repo.cascade_erase_subject(alice, "personal:alice", "alice")
+        clean_res, clean_details = _count_erasure_residue(
+            repo,
+            export_dir,
+            tenant_id="t_11tab",
+            subject_id="alice",
+            space_id="personal:alice",
+        )
+        assert clean_res == 0, clean_details
+
+        # 3. Inject leftover personal/alice/refs/*.md -> MUST be detected
+        refs_file = export_dir / "personal" / "alice" / "refs" / "src_leftover.md"
+        refs_file.parent.mkdir(parents=True, exist_ok=True)
+        refs_file.write_text("# leftover ref\n", encoding="utf-8")
+        refs_res, refs_details = _count_erasure_residue(
+            repo,
+            export_dir,
+            tenant_id="t_11tab",
+            subject_id="alice",
+            space_id="personal:alice",
+        )
+        assert refs_res >= 1
+        assert any("refs/src_leftover.md" in msg for msg in refs_details)
+        refs_file.unlink()
+        refs_file.parent.rmdir()
+
+        # 4. Inject leftover personal/alice/observations/*.md -> MUST be detected
+        obs_file = export_dir / "personal" / "alice" / "observations" / "obs_leftover.md"
+        obs_file.parent.mkdir(parents=True, exist_ok=True)
+        obs_file.write_text("# leftover observation\n", encoding="utf-8")
+        obs_res, obs_details = _count_erasure_residue(
+            repo,
+            export_dir,
+            tenant_id="t_11tab",
+            subject_id="alice",
+            space_id="personal:alice",
+        )
+        assert obs_res >= 1
+        assert any("observations/obs_leftover.md" in msg for msg in obs_details)
+        obs_file.unlink()
+        obs_file.parent.rmdir()
+        (export_dir / "personal" / "alice").rmdir()
+
+        # 5. Shared team entity originally created by Alice but still referenced by Bob's live
+        # memories & links MUST NOT be flagged as residue after Alice is erased from team:eng,
+        # whereas an orphaned Alice team entity IS flagged!
+        shared_ent = await repo.upsert_entity(
+            alice,
+            EntityRecord(
+                id="ent_shared_team",
+                tenant_id="t_11tab",
+                space_id="team:eng",
+                visibility=Visibility.TEAM,
+                owner_scope="team",
+                user_id="alice",
+                name="SharedTeamPlatform",
+                canonical_name="sharedteamplatform",
+            ),
+        )
+        orphan_team_ent = await repo.upsert_entity(
+            alice,
+            EntityRecord(
+                id="ent_alice_orphan_team",
+                tenant_id="t_11tab",
+                space_id="team:eng",
+                visibility=Visibility.TEAM,
+                owner_scope="team",
+                user_id="alice",
+                name="AliceOrphanTeamEntity",
+                canonical_name="aliceorphanteamentity",
+            ),
+        )
+        vec = [1.0] + [0.0] * 15
+        for mid in ("bob_m1", "bob_m2"):
+            await repo.upsert_memory(
+                bob,
+                MemoryItem(
+                    id=mid,
+                    tenant_id="t_11tab",
+                    space_id="team:eng",
+                    user_id="bob",
+                    visibility=Visibility.TEAM,
+                    uri_path=f"mem://team/eng/{mid}.md",
+                    text=f"Bob owns SharedTeamPlatform component {mid}",
+                    content_hash=f"h_{mid}",
+                    attrs={"entity_ids": [shared_ent.id]},
+                ),
+                vec,
+            )
+        await repo.upsert_memory_link(
+            bob,
+            MemoryLink(
+                id="lnk_bob_shared",
+                tenant_id="t_11tab",
+                space_id="team:eng",
+                from_memory_id="bob_m1",
+                to_memory_id="bob_m2",
+                link_type=LinkType.ENTITY_COOCCURRENCE,
+                entity_id=shared_ent.id,
+            ),
+        )
+
+        # Before erasing Alice: orphan_team_ent triggers 1 entity residue (shared_ent spared)
+        team_res_before, team_details_before = _count_erasure_residue(
+            repo,
+            export_dir,
+            tenant_id="t_11tab",
+            subject_id="alice",
+            space_id="team:eng",
+        )
+        assert team_res_before == 1, team_details_before
+        assert any("entities" in msg for msg in team_details_before)
+        assert orphan_team_ent.id == "ent_alice_orphan_team"
+
+        # After erasing Alice from team:eng -> 0 residue while Bob's shared entity & link remain!
+        await repo.cascade_erase_subject(alice, "team:eng", "alice")
+        team_res_after, team_details_after = _count_erasure_residue(
+            repo,
+            export_dir,
+            tenant_id="t_11tab",
+            subject_id="alice",
+            space_id="team:eng",
+        )
+        assert team_res_after == 0, team_details_after
     finally:
         await repo.close()
 

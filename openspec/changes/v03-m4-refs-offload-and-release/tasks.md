@@ -14,7 +14,7 @@
 
 ## 4. 全量门禁与 OpenSpec 校验
 
-- [ ] 4.1 执行全量代码检查、全量测试、96/64/40 题三套评测回归、`uv sync --frozen` 与 OpenSpec 严格校验，确保零告警零回归：`$env:PYTHONUTF8=1; uv run ruff check src tests plugins/claude-code/scripts plugins/cursor/scripts plugins/codex/scripts`、`$env:PYTHONUTF8=1; uv run pytest -v -W error`、`$env:PYTHONUTF8=1; uv run memohub eval --json`（96/96 PASS）、`--dataset evals/q1_q8_benchmark.json`（64/64 PASS）、`--dataset evals/q1_q5_benchmark.json`（40/40 PASS）与 `openspec validate --all --strict`（全绿零警告）。
+- [x] 4.1 执行全量代码检查、全量测试、96/64/40 题三套评测回归、`uv sync --frozen` 与 OpenSpec 严格校验，确保零告警零回归：`$env:PYTHONUTF8=1; uv run ruff check src tests plugins/claude-code/scripts plugins/cursor/scripts plugins/codex/scripts`、`$env:PYTHONUTF8=1; uv run pytest -v -W error`、`$env:PYTHONUTF8=1; uv run memohub eval --json`（96/96 PASS）、`--dataset evals/q1_q8_benchmark.json`（64/64 PASS）、`--dataset evals/q1_q5_benchmark.json`（40/40 PASS）与 `openspec validate --all --strict`（全绿零警告）。
 
 ## Workflow follow-up
 

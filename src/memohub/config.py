@@ -41,6 +41,12 @@ class Settings(BaseSettings):
     embedding_dim: int = 1024
     embedding_timeout_s: float = Field(default=30.0, gt=0.0)
 
+    # Optional Independent Fixed Judge (--live --judge; never falls back to llm_*)
+    judge_base_url: str = ""
+    judge_api_key: str = ""
+    judge_model: str = ""
+    judge_timeout_s: float = Field(default=60.0, gt=0.0)
+
     # Pipeline tuning
     buffer_turns: int = 5
     buffer_flush_interval_s: float = 30.0

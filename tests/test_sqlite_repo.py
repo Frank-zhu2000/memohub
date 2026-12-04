@@ -11,9 +11,12 @@ from memohub.exceptions import EmbeddingDimensionError
 from memohub.models import (
     AclEntry,
     AclPermission,
+    EntityRecord,
     ExtractStatus,
     FactType,
+    LinkType,
     MemoryItem,
+    MemoryLink,
     MemorySource,
     RequestContext,
     SpaceKind,
@@ -32,28 +35,27 @@ async def test_sqlite_contract_bitemporal_acl_and_erasure(tmp_path: Path) -> Non
     try:
         await run_storage_contract_suite(repo, dim=16)
 
-        # Verify SQLite vec0, FTS5, slots, and revisions have strictly 0 residue for erased tenant
+        # Verify all 11 SQLite tables have strictly 0 residue for erased tenants
         assert repo._conn is not None
-        vec_cnt = repo._conn.execute(
-            "SELECT COUNT(*) FROM memory_vec WHERE tenant_id = ? AND space_id = ?",
-            ("tenant_erase", "personal:charlie"),
-        ).fetchone()[0]
-        fts_cnt = repo._conn.execute(
-            "SELECT COUNT(*) FROM memory_fts WHERE tenant_id = ? AND space_id = ?",
-            ("tenant_erase", "personal:charlie"),
-        ).fetchone()[0]
-        slot_cnt = repo._conn.execute(
-            "SELECT COUNT(*) FROM memory_slots WHERE tenant_id = ?",
-            ("tenant_erase",),
-        ).fetchone()[0]
-        rev_cnt = repo._conn.execute(
-            "SELECT COUNT(*) FROM memory_revisions WHERE tenant_id = ?",
-            ("tenant_erase",),
-        ).fetchone()[0]
-        assert vec_cnt == 0
-        assert fts_cnt == 0
-        assert slot_cnt == 0
-        assert rev_cnt == 0
+        for erased_tenant in ("tenant_erase", "tenant_graph_erase"):
+            for table in (
+                "memory_items",
+                "memory_sources",
+                "memory_vec",
+                "memory_fts",
+                "memory_provenance",
+                "memory_revisions",
+                "user_profiles",
+                "memory_slots",
+                "review_queue",
+                "entities",
+                "memory_links",
+            ):
+                cnt = repo._conn.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE tenant_id = ?",
+                    (erased_tenant,),
+                ).fetchone()[0]
+                assert cnt == 0, f"Expected 0 rows in {table} for {erased_tenant}, got {cnt}"
     finally:
         await repo.close()
 
@@ -408,3 +410,170 @@ async def test_sqlite_vec_in_pushdown_over_4096_filtered_items(tmp_path: Path) -
         assert [m.id for m in hits] == ["bob_target"]
     finally:
         await repo.close()
+
+
+async def test_sqlite_light_graph_persistence_and_zero_residue(tmp_path: Path) -> None:
+    db_file = tmp_path / "轻图目录" / "memohub.db"
+    ctx = RequestContext(tenant_id="t_persist", user_id="alice", agent_id="claude", roles=["owner"])
+    repo1 = SqliteRepository(str(db_file), embedding_dim=16)
+    await repo1.init_schema()
+    try:
+        await repo1.ensure_space(
+            ctx,
+            SpaceRecord(
+                id="personal:alice",
+                tenant_id="t_persist",
+                kind=SpaceKind.PERSONAL,
+                owner_id="alice",
+            ),
+        )
+        ent = await repo1.upsert_entity(
+            ctx,
+            EntityRecord(
+                id="ent_p1",
+                tenant_id="t_persist",
+                space_id="personal:alice",
+                visibility=Visibility.PRIVATE,
+                user_id="alice",
+                name="SQLite-Vec",
+                canonical_name="sqlite-vec",
+            ),
+        )
+        m1 = MemoryItem(
+            id="mp_1",
+            tenant_id="t_persist",
+            space_id="personal:alice",
+            user_id="alice",
+            visibility=Visibility.PRIVATE,
+            uri_path="mem://personal/alice/m1.md",
+            text="使用 sqlite-vec 存储本地向量",
+            content_hash="hp_m1",
+            attrs={"entity_ids": [ent.id]},
+        )
+        m2 = MemoryItem(
+            id="mp_2",
+            tenant_id="t_persist",
+            space_id="personal:alice",
+            user_id="alice",
+            visibility=Visibility.PRIVATE,
+            uri_path="mem://personal/alice/m2.md",
+            text="使用 FTS5 进行中文全文检索",
+            content_hash="hp_m2",
+            attrs={"entity_ids": [ent.id]},
+        )
+        await repo1.upsert_memory(ctx, m1, deterministic_embed(m1.text, 16))
+        await repo1.upsert_memory(ctx, m2, deterministic_embed(m2.text, 16))
+        await repo1.upsert_memory_link(
+            ctx,
+            MemoryLink(
+                id="lp_1",
+                tenant_id="t_persist",
+                space_id="personal:alice",
+                from_memory_id="mp_1",
+                to_memory_id="mp_2",
+                link_type=LinkType.ENTITY_COOCCURRENCE,
+                entity_id=ent.id,
+                weight=0.85,
+            ),
+        )
+    finally:
+        await repo1.close()
+
+    repo2 = SqliteRepository(str(db_file), embedding_dim=16)
+    await repo2.init_schema()
+    try:
+        ents, links, nodes = await repo2.query_graph(
+            ctx, "personal:alice", entity_name="sqlite-vec", hops=1
+        )
+        assert [e.id for e in ents] == ["ent_p1"]
+        assert [lnk.id for lnk in links] == ["lp_1"]
+        assert {n.id for n in nodes} == {"mp_1", "mp_2"}
+
+        erased = await repo2.cascade_erase_subject(ctx, "personal:alice", "alice")
+        assert erased["items"] == 2
+        assert erased["memory_links"] == 1
+        assert erased["entities"] == 1
+
+        assert repo2._conn is not None
+        assert (
+            repo2._conn.execute(
+                "SELECT COUNT(*) FROM entities WHERE tenant_id = 't_persist'"
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            repo2._conn.execute(
+                "SELECT COUNT(*) FROM memory_links WHERE tenant_id = 't_persist'"
+            ).fetchone()[0]
+            == 0
+        )
+
+        # Verify canonical owner_scope cannot be spoofed and restricted entity write checks URI ACL
+        admin_ctx = RequestContext(
+            tenant_id="t_persist", user_id="boss", agent_id="claude", roles=["admin"]
+        )
+        member_ctx = RequestContext(
+            tenant_id="t_persist", user_id="dave", agent_id="claude", roles=["member"]
+        )
+        await repo2.ensure_space(
+            admin_ctx,
+            SpaceRecord(
+                id="team:uri_guard",
+                tenant_id="t_persist",
+                kind=SpaceKind.TEAM,
+                owner_id="boss",
+            ),
+        )
+        await repo2.grant_acl(
+            admin_ctx,
+            AclEntry(
+                id="acl_dave_pub_write",
+                tenant_id="t_persist",
+                space_id="team:uri_guard",
+                resource_uri_prefix="mem://team/uri_guard/public/",
+                principal_id="dave",
+                permission=AclPermission.WRITE,
+            ),
+        )
+        spoofed = await repo2.upsert_entity(
+            member_ctx,
+            EntityRecord(
+                tenant_id="t_persist",
+                space_id="team:uri_guard",
+                visibility=Visibility.PRIVATE,
+                owner_scope="user:victim",
+                user_id="dave",
+                name="OwnPrivate",
+                canonical_name="ownprivate",
+            ),
+        )
+        assert spoofed.owner_scope == "user:dave"
+
+        ok_rest = await repo2.upsert_entity(
+            member_ctx,
+            EntityRecord(
+                tenant_id="t_persist",
+                space_id="team:uri_guard",
+                visibility=Visibility.RESTRICTED,
+                user_id="dave",
+                uri_path="mem://team/uri_guard/public/item.md",
+                name="PublicBucketEnt",
+                canonical_name="publicbucketent",
+            ),
+        )
+        assert ok_rest.uri_path == "mem://team/uri_guard/public"
+        with pytest.raises(PermissionError):
+            await repo2.upsert_entity(
+                member_ctx,
+                EntityRecord(
+                    tenant_id="t_persist",
+                    space_id="team:uri_guard",
+                    visibility=Visibility.RESTRICTED,
+                    user_id="dave",
+                    uri_path="mem://team/uri_guard/secret/item.md",
+                    name="SecretBucketEnt",
+                    canonical_name="secretbucketent",
+                ),
+            )
+    finally:
+        await repo2.close()

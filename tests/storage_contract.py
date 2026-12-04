@@ -11,10 +11,13 @@ from memohub.exceptions import ConflictError
 from memohub.models import (
     AclEntry,
     AclPermission,
+    EntityRecord,
     ExtractStatus,
     FactType,
+    LinkType,
     MemoryItem,
     MemoryLayer,
+    MemoryLink,
     MemorySlot,
     MemorySource,
     MemoryStatus,
@@ -559,6 +562,8 @@ async def assert_zero_cascade_erasure_residue(repo: StorageRepository, dim: int)
     assert admin_erased["sources"] == 1
     assert admin_erased["profiles"] == 1
     assert admin_erased["slots"] == 2
+    assert admin_erased["memory_links"] == 0
+    assert admin_erased["entities"] == 0
     assert await repo.list_by_uri(boss_admin, "team:erase_shared", "mem://") == []
     assert await repo.get_profile(boss_admin, "team:erase_shared", "charlie") is None
     assert await repo.list_slots(boss_admin, "team:erase_shared", subject_id="charlie") == []
@@ -2525,6 +2530,1114 @@ async def assert_review_queue_and_config_contract(repo: StorageRepository, dim: 
     assert len(org_revs) == 3
 
 
+async def assert_light_graph_and_erasure_contract(
+    repo: StorageRepository, dim: int
+) -> None:
+    t1 = datetime(2026, 4, 1, 10, 0, tzinfo=UTC)
+    t_mid = datetime(2026, 4, 5, 10, 0, tzinfo=UTC)
+    t2 = datetime(2026, 4, 10, 10, 0, tzinfo=UTC)
+    t3 = datetime(2026, 4, 15, 10, 0, tzinfo=UTC)
+    t4 = datetime(2026, 4, 20, 10, 0, tzinfo=UTC)
+
+    owner = RequestContext(
+        tenant_id="tenant_graph", user_id="lead", agent_id="agent_lead", roles=["member"]
+    )
+    admin = RequestContext(
+        tenant_id="tenant_graph", user_id="boss", agent_id="agent_admin", roles=["admin"]
+    )
+    alice = RequestContext(
+        tenant_id="tenant_graph", user_id="alice", agent_id="agent_alice", roles=["member"]
+    )
+    bob = RequestContext(
+        tenant_id="tenant_graph", user_id="bob", agent_id="agent_bob", roles=["member"]
+    )
+    carol = RequestContext(
+        tenant_id="tenant_graph", user_id="carol", agent_id="agent_carol", roles=["member"]
+    )
+    other_tenant_admin = RequestContext(
+        tenant_id="tenant_graph_other", user_id="boss", agent_id="agent_admin", roles=["admin"]
+    )
+
+    await repo.ensure_space(
+        owner,
+        SpaceRecord(
+            id="team:graph",
+            tenant_id="tenant_graph",
+            kind=SpaceKind.TEAM,
+            owner_id="lead",
+        ),
+    )
+    await repo.grant_acl(
+        owner,
+        AclEntry(
+            id="acl_graph_alice_write",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            resource_uri_prefix="mem://team/graph/",
+            principal_id="alice",
+            permission=AclPermission.WRITE,
+        ),
+    )
+    await repo.grant_acl(
+        owner,
+        AclEntry(
+            id="acl_graph_bob_read",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            resource_uri_prefix="mem://team/graph/core/",
+            principal_id="bob",
+            permission=AclPermission.READ,
+        ),
+    )
+    await repo.grant_acl(
+        owner,
+        AclEntry(
+            id="acl_graph_bob_fin",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            resource_uri_prefix="mem://team/graph/finance/",
+            principal_id="bob",
+            permission=AclPermission.READ,
+        ),
+    )
+    await repo.grant_acl(
+        owner,
+        AclEntry(
+            id="acl_graph_carol_fin_trap",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            resource_uri_prefix="mem://team/graph/fin",
+            principal_id="carol",
+            permission=AclPermission.READ,
+        ),
+    )
+
+    # 1. Entity upsert authz guards & validation
+    with pytest.raises(PermissionError):
+        await repo.upsert_entity(
+            other_tenant_admin,
+            EntityRecord(
+                tenant_id="tenant_graph",
+                space_id="team:graph",
+                visibility=Visibility.TEAM,
+                user_id="boss",
+                name="CrossTenant",
+                canonical_name="crosstenant",
+            ),
+        )
+    with pytest.raises(PermissionError):
+        await repo.upsert_entity(
+            bob,
+            EntityRecord(
+                tenant_id="tenant_graph",
+                space_id="team:graph",
+                visibility=Visibility.PRIVATE,
+                user_id="alice",
+                name="StolenPrivate",
+                canonical_name="stolenprivate",
+            ),
+        )
+    with pytest.raises(PermissionError):
+        await repo.upsert_entity(
+            bob,
+            EntityRecord(
+                tenant_id="tenant_graph",
+                space_id="team:graph",
+                visibility=Visibility.AGENT,
+                user_id="bob",
+                agent_id="agent_alice",
+                name="StolenAgent",
+                canonical_name="stolenagent",
+            ),
+        )
+    with pytest.raises(PermissionError):
+        await repo.upsert_entity(
+            bob,  # READ-only in team:graph -> cannot write shared team entity
+            EntityRecord(
+                tenant_id="tenant_graph",
+                space_id="team:graph",
+                visibility=Visibility.TEAM,
+                user_id="bob",
+                name="UnauthorizedTeamEntity",
+                canonical_name="unauthorizedteamentity",
+            ),
+        )
+    with pytest.raises(ValueError):
+        await repo.upsert_entity(
+            alice,
+            EntityRecord(
+                tenant_id="tenant_graph",
+                space_id="team:graph",
+                visibility=Visibility.TEAM,
+                user_id="alice",
+                name="...---!!!",
+                canonical_name="",
+            ),
+        )
+
+    # 2. Entity upsert idempotency (mention_count bumps, id preserved) & visibility buckets
+    e_team_1 = await repo.upsert_entity(
+        alice,
+        EntityRecord(
+            id="ent_team_memohub",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            visibility=Visibility.TEAM,
+            user_id="alice",
+            agent_id="agent_alice",
+            uri_path="mem://team/graph/core/seed.md",
+            name="  MemoHub  ",
+            canonical_name="",
+            entity_type="project",
+            created_at=t1,
+            updated_at=t1,
+        ),
+    )
+    assert e_team_1.id == "ent_team_memohub"
+    assert e_team_1.canonical_name == "memohub"
+    assert e_team_1.owner_scope == "team"
+    assert e_team_1.mention_count == 1
+
+    e_team_2 = await repo.upsert_entity(
+        admin,
+        EntityRecord(
+            id="ent_team_memohub_dup",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            visibility=Visibility.TEAM,
+            user_id="boss",
+            agent_id="agent_admin",
+            uri_path="mem://team/graph/core/h1.md",
+            name="MEMOHUB",
+            canonical_name="memohub",
+            entity_type="project",
+            created_at=t2,
+            updated_at=t2,
+        ),
+    )
+    assert e_team_2.id == e_team_1.id
+    assert e_team_2.mention_count == 2
+
+    e_priv_alice = await repo.upsert_entity(
+        alice,
+        EntityRecord(
+            id="ent_priv_aurora_alice",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            visibility=Visibility.PRIVATE,
+            user_id="alice",
+            agent_id="agent_alice",
+            uri_path="mem://team/graph/private/aurora.md",
+            name="ProjectAuroraSecret",
+            canonical_name="projectaurorasecret",
+            entity_type="project",
+            created_at=t1,
+            updated_at=t1,
+        ),
+    )
+    assert e_priv_alice.owner_scope == "user:alice"
+
+    # Bob can write his OWN private entity with same canonical name into his own bucket
+    e_priv_bob = await repo.upsert_entity(
+        bob,
+        EntityRecord(
+            id="ent_priv_aurora_bob",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            visibility=Visibility.PRIVATE,
+            user_id="bob",
+            agent_id="agent_bob",
+            uri_path="mem://team/graph/private/bob_aurora.md",
+            name="ProjectAuroraSecret",
+            canonical_name="projectaurorasecret",
+            entity_type="project",
+            created_at=t1,
+            updated_at=t1,
+        ),
+    )
+    assert e_priv_bob.id != e_priv_alice.id
+    assert e_priv_bob.owner_scope == "user:bob"
+
+    e_restricted_fin = await repo.upsert_entity(
+        admin,
+        EntityRecord(
+            id="ent_rest_ledger",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            visibility=Visibility.RESTRICTED,
+            user_id="boss",
+            agent_id="agent_admin",
+            uri_path="mem://team/graph/finance/q4.md",
+            name="LedgerVault",
+            canonical_name="ledgervault",
+            entity_type="service",
+            created_at=t1,
+            updated_at=t1,
+        ),
+    )
+    assert e_restricted_fin.uri_path == "mem://team/graph/finance"
+    assert e_restricted_fin.owner_scope == "uri:mem://team/graph/finance"
+
+    e_restricted_legal = await repo.upsert_entity(
+        admin,
+        EntityRecord(
+            id="ent_rest_ledger_legal",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            visibility=Visibility.RESTRICTED,
+            user_id="boss",
+            agent_id="agent_admin",
+            uri_path="mem://team/graph/legal/nda.md",
+            name="LedgerVault",
+            canonical_name="ledgervault",
+            entity_type="service",
+            created_at=t1,
+            updated_at=t1,
+        ),
+    )
+    assert e_restricted_legal.id != e_restricted_fin.id
+    assert e_restricted_legal.owner_scope == "uri:mem://team/graph/legal"
+
+    e_agent_alice = await repo.upsert_entity(
+        alice,
+        EntityRecord(
+            id="ent_agent_tool",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            visibility=Visibility.AGENT,
+            user_id="alice",
+            agent_id="agent_alice",
+            uri_path="mem://team/graph/agent/state.md",
+            name="AgentScratchToken",
+            canonical_name="agentscratchtoken",
+            created_at=t1,
+            updated_at=t1,
+        ),
+    )
+    assert e_agent_alice.owner_scope == "agent:agent_alice"
+
+    # 3. Seed memories across visibility buckets, time windows, URIs, and FactTypes
+    async def _put_mem(
+        actor: RequestContext,
+        mid: str,
+        *,
+        user_id: str,
+        agent_id: str,
+        visibility: Visibility,
+        uri_path: str,
+        text: str,
+        fact_type: FactType = FactType.WORLD,
+        confidence: float = 0.9,
+        valid_from: datetime = t1,
+        recorded_at: datetime = t1,
+        attrs: dict[str, object] | None = None,
+    ) -> MemoryItem:
+        item = MemoryItem(
+            id=mid,
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            user_id=user_id,
+            agent_id=agent_id,
+            visibility=visibility,
+            uri_path=uri_path,
+            fact_type=fact_type,
+            text=text,
+            content_hash=f"h_{mid}",
+            attrs=dict(attrs or {}),
+            valid_from=valid_from,
+            recorded_at=recorded_at,
+            mentioned_at=recorded_at,
+            confidence=confidence,
+        )
+        return await repo.upsert_memory(actor, item, deterministic_embed(text, dim))
+
+    await _put_mem(
+        alice,
+        "g_seed",
+        user_id="alice",
+        agent_id="agent_alice",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/graph/core/seed.md",
+        text="MemoHub 轻图核心种子记忆",
+        fact_type=FactType.WORLD,
+        confidence=0.90,
+        valid_from=t1,
+        recorded_at=t1,
+        attrs={"entity_ids": [e_team_1.id]},
+    )
+    await _put_mem(
+        alice,
+        "g_hop1_team",
+        user_id="alice",
+        agent_id="agent_alice",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/graph/core/h1.md",
+        text="MemoHub 一跳团队发布流程",
+        fact_type=FactType.PROCEDURE,
+        confidence=0.85,
+        valid_from=t1,
+        recorded_at=t2,
+        attrs={"entity_ids": [e_team_1.id]},
+    )
+    await _put_mem(
+        alice,
+        "g_hop2_team",
+        user_id="alice",
+        agent_id="agent_alice",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/graph/core/h2.md",
+        text="MemoHub 二跳团队复盘经验",
+        fact_type=FactType.EXPERIENCE,
+        confidence=0.75,
+        valid_from=t1,
+        recorded_at=t3,
+    )
+    await _put_mem(
+        alice,
+        "g_hop1_sibling_uri",
+        user_id="alice",
+        agent_id="agent_alice",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/graph/core_extra/sib.md",
+        text="MemoHub 兄弟目录前缀测试记忆",
+        fact_type=FactType.PROCEDURE,
+        confidence=0.95,
+        valid_from=t1,
+        recorded_at=t4,
+    )
+    await _put_mem(
+        alice,
+        "g_priv_bridge",
+        user_id="alice",
+        agent_id="agent_alice",
+        visibility=Visibility.PRIVATE,
+        uri_path="mem://team/graph/private/aurora.md",
+        text="Alice 私有秘密 ProjectAuroraSecret",
+        fact_type=FactType.WORLD,
+        confidence=0.95,
+        valid_from=t1,
+        recorded_at=t2,
+        # Intentionally also list e_team_1.id to verify cross-bucket isolation
+        attrs={"entity_ids": [e_priv_alice.id, e_team_1.id]},
+    )
+    await _put_mem(
+        alice,
+        "g_team_behind_priv",
+        user_id="alice",
+        agent_id="agent_alice",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/graph/core/behind_priv.md",
+        text="通过私有桥接才可达的团队节点",
+        fact_type=FactType.WORLD,
+        confidence=0.95,
+        valid_from=t1,
+        recorded_at=t3,
+    )
+    await _put_mem(
+        alice,
+        "g_old_bridge",
+        user_id="alice",
+        agent_id="agent_alice",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/graph/core/old_bridge.md",
+        text="已失效的历史桥接记忆",
+        fact_type=FactType.WORLD,
+        confidence=0.88,
+        valid_from=t1,
+        recorded_at=t1,
+        attrs={"entity_ids": [e_team_1.id]},
+    )
+    assert await repo.invalidate_memory(alice, "g_old_bridge", valid_to=t2, reason="superseded")
+    await _put_mem(
+        alice,
+        "g_team_behind_old",
+        user_id="alice",
+        agent_id="agent_alice",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/graph/core/behind_old.md",
+        text="通过历史旧桥接可达的团队节点",
+        fact_type=FactType.WORLD,
+        confidence=0.88,
+        valid_from=t1,
+        recorded_at=t1,
+    )
+    await _put_mem(
+        admin,
+        "g_fin_anchor",
+        user_id="boss",
+        agent_id="agent_admin",
+        visibility=Visibility.RESTRICTED,
+        uri_path="mem://team/graph/finance/q4.md",
+        text="LedgerVault 财务 Q4 核算记录",
+        valid_from=t1,
+        recorded_at=t2,
+        attrs={"entity_ids": [e_restricted_fin.id]},
+    )
+    await _put_mem(
+        admin,
+        "g_legal_cross_bucket",
+        user_id="boss",
+        agent_id="agent_admin",
+        visibility=Visibility.RESTRICTED,
+        uri_path="mem://team/graph/legal/nda.md",
+        text="法务目录受限记录",
+        valid_from=t1,
+        recorded_at=t3,
+        attrs={"entity_ids": [e_restricted_fin.id, e_restricted_legal.id]},
+    )
+
+    # 4. Link upsert idempotency, weight MAX/GREATEST, non-null entity_id="", self-loop guard
+    with pytest.raises(PermissionError):
+        await repo.upsert_memory_link(
+            other_tenant_admin,
+            MemoryLink(
+                tenant_id="tenant_graph",
+                space_id="team:graph",
+                from_memory_id="g_seed",
+                to_memory_id="g_hop1_team",
+                link_type=LinkType.CAUSAL,
+            ),
+        )
+    with pytest.raises(ValueError):
+        await repo.upsert_memory_link(
+            alice,
+            MemoryLink(
+                tenant_id="tenant_graph",
+                space_id="team:graph",
+                from_memory_id="g_seed",
+                to_memory_id="g_seed",
+                link_type=LinkType.RELATED,
+            ),
+        )
+
+    lnk_causal_1 = await repo.upsert_memory_link(
+        alice,
+        MemoryLink(
+            id="lnk_seed_h1_causal",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            from_memory_id="g_seed",
+            to_memory_id="g_hop1_team",
+            link_type=LinkType.CAUSAL,
+            entity_id="",
+            weight=0.6,
+            created_at=t1,
+        ),
+    )
+    assert lnk_causal_1.id == "lnk_seed_h1_causal"
+    assert lnk_causal_1.entity_id == ""
+    assert lnk_causal_1.weight == pytest.approx(0.6)
+
+    # Higher weight updates in place; lower weight preserves max; id preserved
+    lnk_causal_2 = await repo.upsert_memory_link(
+        alice,
+        MemoryLink(
+            id="lnk_seed_h1_causal_dup",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            from_memory_id="g_seed",
+            to_memory_id="g_hop1_team",
+            link_type=LinkType.CAUSAL,
+            entity_id="",
+            weight=0.9,
+            created_at=t2,
+        ),
+    )
+    assert lnk_causal_2.id == lnk_causal_1.id
+    assert lnk_causal_2.weight == pytest.approx(0.9)
+
+    lnk_causal_3 = await repo.upsert_memory_link(
+        alice,
+        MemoryLink(
+            id="lnk_seed_h1_causal_low",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            from_memory_id="g_seed",
+            to_memory_id="g_hop1_team",
+            link_type=LinkType.CAUSAL,
+            entity_id="",
+            weight=0.4,
+            created_at=t3,
+        ),
+    )
+    assert lnk_causal_3.id == lnk_causal_1.id
+    assert lnk_causal_3.weight == pytest.approx(0.9)
+
+    # Distinct link_type / entity_id creates separate edge
+    lnk_cooc = await repo.upsert_memory_link(
+        alice,
+        MemoryLink(
+            id="lnk_seed_h1_cooc",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            from_memory_id="g_seed",
+            to_memory_id="g_hop1_team",
+            link_type=LinkType.ENTITY_COOCCURRENCE,
+            entity_id=e_team_1.id,
+            weight=0.7,
+            created_at=t2,
+        ),
+    )
+    assert lnk_cooc.id == "lnk_seed_h1_cooc"
+
+    # Build remaining graph edges (including reverse direction to test bidirectional traversal)
+    await repo.upsert_memory_link(
+        alice,
+        MemoryLink(
+            id="lnk_h2_to_h1",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            from_memory_id="g_hop2_team",
+            to_memory_id="g_hop1_team",
+            link_type=LinkType.RELATED,
+            weight=0.7,
+            created_at=t3,
+        ),
+    )
+    await repo.upsert_memory_link(
+        alice,
+        MemoryLink(
+            id="lnk_seed_sib",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            from_memory_id="g_seed",
+            to_memory_id="g_hop1_sibling_uri",
+            link_type=LinkType.RELATED,
+            weight=0.5,
+            created_at=t4,
+        ),
+    )
+    await repo.upsert_memory_link(
+        alice,
+        MemoryLink(
+            id="lnk_seed_priv",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            from_memory_id="g_seed",
+            to_memory_id="g_priv_bridge",
+            link_type=LinkType.RELATED,
+            weight=0.95,
+            created_at=t2,
+        ),
+    )
+    await repo.upsert_memory_link(
+        alice,
+        MemoryLink(
+            id="lnk_priv_to_team",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            from_memory_id="g_priv_bridge",
+            to_memory_id="g_team_behind_priv",
+            link_type=LinkType.CAUSAL,
+            weight=0.95,
+            created_at=t3,
+        ),
+    )
+    await repo.upsert_memory_link(
+        alice,
+        MemoryLink(
+            id="lnk_seed_old",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            from_memory_id="g_seed",
+            to_memory_id="g_old_bridge",
+            link_type=LinkType.SUPERSEDES,
+            weight=0.8,
+            created_at=t2,
+        ),
+    )
+    await repo.upsert_memory_link(
+        alice,
+        MemoryLink(
+            id="lnk_old_to_team",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            from_memory_id="g_old_bridge",
+            to_memory_id="g_team_behind_old",
+            link_type=LinkType.CAUSAL,
+            weight=0.85,
+            created_at=t1,
+        ),
+    )
+
+    # 5. find_recent_memories_for_entity: attrs anchor, links, bucket isolation, private ACL
+    # Single-memory attrs anchor (no link yet) for Alice's private entity
+    assert await repo.find_recent_memories_for_entity(
+        alice, "team:graph", e_priv_alice.id
+    ) == ["g_priv_bridge"]
+    # Admin, space owner, bob, and other-tenant admin see ZERO for Alice's private entity
+    for unauthorized_actor in (admin, owner, bob, other_tenant_admin):
+        assert (
+            await repo.find_recent_memories_for_entity(
+                unauthorized_actor, "team:graph", e_priv_alice.id
+            )
+            == []
+        )
+
+    # Team entity finds active team memories ordered by recorded_at DESC,
+    # excludes invalidated g_old_bridge AND excludes Alice's private g_priv_bridge!
+    team_recent = await repo.find_recent_memories_for_entity(alice, "team:graph", e_team_1.id)
+    assert team_recent == ["g_hop1_team", "g_seed"]
+    assert await repo.find_recent_memories_for_entity(
+        alice, "team:graph", e_team_1.id, exclude_memory_id="g_hop1_team", limit=5
+    ) == ["g_seed"]
+    assert await repo.find_recent_memories_for_entity(
+        bob, "team:graph", e_team_1.id, limit=1
+    ) == ["g_hop1_team"]
+
+    # Restricted entity bucket isolation: finance bucket returns ONLY g_fin_anchor
+    # (never g_legal_cross_bucket); Bob with finance/ grant sees it; Carol with /fin trap gets []
+    assert await repo.find_recent_memories_for_entity(
+        admin, "team:graph", e_restricted_fin.id
+    ) == ["g_fin_anchor"]
+    assert await repo.find_recent_memories_for_entity(
+        bob, "team:graph", e_restricted_fin.id
+    ) == ["g_fin_anchor"]
+    assert (
+        await repo.find_recent_memories_for_entity(carol, "team:graph", e_restricted_fin.id) == []
+    )
+
+    # 6. expand_graph_neighbors: validation, per-hop ACL, zero bridge leak, as_of, filters, URI
+    with pytest.raises(ValueError):
+        await repo.expand_graph_neighbors(bob, "team:graph", ["g_seed"], hops=-1)
+    with pytest.raises(ValueError):
+        await repo.expand_graph_neighbors(bob, "team:graph", ["g_seed"], hops=3)
+    assert await repo.expand_graph_neighbors(bob, "team:graph", ["g_seed"], hops=0) == []
+    assert await repo.expand_graph_neighbors(bob, "team:graph", [], hops=1) == []
+    assert await repo.expand_graph_neighbors(bob, "team:graph", ["g_seed"], hops=1, limit=0) == []
+
+    # Bob (hops=2, as_of=None): sees hop-1 g_hop1_team (w=0.9), g_hop1_sibling_uri (w=0.5),
+    # and hop-2 g_hop2_team (w=min(0.9, 0.7)=0.7);
+    # ZERO g_priv_bridge, ZERO g_team_behind_priv, ZERO g_old_bridge, ZERO g_team_behind_old!
+    bob_hop2 = await repo.expand_graph_neighbors(bob, "team:graph", ["g_seed"], hops=2)
+    assert [(m.id, hop, round(w, 4)) for m, hop, w in bob_hop2] == [
+        ("g_hop1_team", 1, 0.9),
+        ("g_hop1_sibling_uri", 1, 0.5),
+        ("g_hop2_team", 2, 0.7),
+    ]
+
+    # Admin (hops=2, as_of=None): ALSO strictly blocked from Alice's private bridge & beyond!
+    admin_hop2 = await repo.expand_graph_neighbors(admin, "team:graph", ["g_seed"], hops=2)
+    assert {m.id for m, _, _ in admin_hop2} == {
+        "g_hop1_team",
+        "g_hop1_sibling_uri",
+        "g_hop2_team",
+    }
+
+    # Alice (owner of g_priv_bridge, hops=2): CAN traverse her private bridge to g_team_behind_priv
+    alice_hop2 = await repo.expand_graph_neighbors(alice, "team:graph", ["g_seed"], hops=2)
+    alice_map = {m.id: (hop, round(w, 4)) for m, hop, w in alice_hop2}
+    assert alice_map["g_priv_bridge"] == (1, 0.95)
+    assert alice_map["g_team_behind_priv"] == (2, 0.95)
+    assert "g_old_bridge" not in alice_map
+    assert "g_team_behind_old" not in alice_map
+
+    # Unauthorized seed MUST NOT expand (Bob passing Alice's private memory as seed -> [])
+    assert await repo.expand_graph_neighbors(bob, "team:graph", ["g_priv_bridge"], hops=2) == []
+    # Cross-tenant MUST return []
+    assert (
+        await repo.expand_graph_neighbors(other_tenant_admin, "team:graph", ["g_seed"], hops=2)
+        == []
+    )
+
+    # Historical as_of=t_mid (t1 <= t_mid < t2): g_old_bridge IS valid and bridges to
+    # g_team_behind_old; Alice's g_priv_bridge is STILL strictly blocked for Bob!
+    bob_past_hop2 = await repo.expand_graph_neighbors(
+        bob, "team:graph", ["g_seed"], hops=2, as_of=t_mid
+    )
+    bob_past_map = {m.id: (hop, round(w, 4)) for m, hop, w in bob_past_hop2}
+    assert bob_past_map["g_old_bridge"] == (1, 0.8)
+    assert bob_past_map["g_team_behind_old"] == (2, 0.8)
+    assert "g_priv_bridge" not in bob_past_map
+    assert "g_team_behind_priv" not in bob_past_map
+
+    # Boundary-safe uri_prefix & RecallFilters pushdown
+    bob_core_only = await repo.expand_graph_neighbors(
+        bob,
+        "team:graph",
+        ["g_seed"],
+        hops=2,
+        uri_prefix="mem://team/graph/core",
+    )
+    assert [m.id for m, _, _ in bob_core_only] == ["g_hop1_team", "g_hop2_team"]
+
+    bob_proc_only = await repo.expand_graph_neighbors(
+        bob,
+        "team:graph",
+        ["g_seed"],
+        hops=2,
+        uri_prefix="mem://team/graph/core",
+        filters=RecallFilters(fact_types=[FactType.PROCEDURE], min_confidence=0.8),
+    )
+    assert [m.id for m, _, _ in bob_proc_only] == ["g_hop1_team"]
+
+    assert (
+        await repo.expand_graph_neighbors(
+            bob, "team:graph", ["g_seed"], hops=2, filters=RecallFilters(fact_types=[])
+        )
+        == []
+    )
+
+    # 7. query_graph: validation, SQL ACL on entities, entity/memory/space queries, as_of
+    with pytest.raises(ValueError):
+        await repo.query_graph(bob, "team:graph", hops=-1)
+    with pytest.raises(ValueError):
+        await repo.query_graph(bob, "team:graph", hops=3)
+    with pytest.raises(ValueError):
+        await repo.query_graph(bob, "team:graph", limit=0)
+
+    # Private entity ProjectAuroraSecret: Alice sees hers (never Bob's), Bob sees ONLY his,
+    # Admin/Owner/Carol/Other-tenant see ZERO
+    a_ents, a_links, a_nodes = await repo.query_graph(
+        alice, "team:graph", entity_name="ProjectAuroraSecret", hops=1
+    )
+    a_ent_ids = {e.id for e in a_ents}
+    assert e_priv_alice.id in a_ent_ids
+    assert e_priv_bob.id not in a_ent_ids
+    assert "g_priv_bridge" in {n.id for n in a_nodes}
+    assert any(
+        lnk.from_memory_id == "g_priv_bridge" or lnk.to_memory_id == "g_priv_bridge"
+        for lnk in a_links
+    )
+
+    b_priv_ents, _, b_priv_nodes = await repo.query_graph(
+        bob, "team:graph", entity_name="ProjectAuroraSecret", hops=1
+    )
+    assert [e.id for e in b_priv_ents] == [e_priv_bob.id]
+    assert b_priv_nodes == []
+
+    for blocked_actor in (admin, owner, carol, other_tenant_admin):
+        ents_blk, links_blk, nodes_blk = await repo.query_graph(
+            blocked_actor, "team:graph", entity_name="ProjectAuroraSecret", hops=2
+        )
+        assert ents_blk == []
+        assert links_blk == []
+        assert nodes_blk == []
+
+    # Restricted entity query: Bob (grant on finance/) sees ONLY e_restricted_fin;
+    # Carol (grant on /fin boundary trap) sees ZERO; Admin sees both finance & legal
+    bob_rest_ents, _, bob_rest_nodes = await repo.query_graph(
+        bob, "team:graph", entity_name="LedgerVault", hops=1
+    )
+    assert [e.id for e in bob_rest_ents] == [e_restricted_fin.id]
+    assert [n.id for n in bob_rest_nodes] == ["g_fin_anchor"]
+    assert await repo.query_graph(carol, "team:graph", entity_name="LedgerVault") == ([], [], [])
+    admin_rest_ents, _, _ = await repo.query_graph(admin, "team:graph", entity_name="LedgerVault")
+    assert {e.id for e in admin_rest_ents} == {e_restricted_fin.id, e_restricted_legal.id}
+
+    # Agent entity query: visible to alice(agent_alice), invisible to admin & alice(other_agent)
+    assert [
+        e.id
+        for e in (await repo.query_graph(alice, "team:graph", entity_name="AgentScratchToken"))[0]
+    ] == [e_agent_alice.id]
+    assert (
+        await repo.query_graph(admin, "team:graph", entity_name="AgentScratchToken")
+        == ([], [], [])
+    )
+    alice_other_agent = alice.model_copy(update={"agent_id": "agent_other"})
+    assert (
+        await repo.query_graph(alice_other_agent, "team:graph", entity_name="AgentScratchToken")
+        == ([], [], [])
+    )
+
+    # Team entity + hops=1 & entity_name + memory_id intersection
+    q_ents, q_links, q_nodes = await repo.query_graph(
+        bob, "team:graph", entity_name="  MemoHub  ", hops=1
+    )
+    assert any(e.id == e_team_1.id for e in q_ents)
+    assert {"g_seed", "g_hop1_team", "g_hop2_team"}.issubset({n.id for n in q_nodes})
+    assert "g_priv_bridge" not in {n.id for n in q_nodes}
+    assert "g_old_bridge" not in {n.id for n in q_nodes}
+    assert all(
+        lnk.from_memory_id in {n.id for n in q_nodes}
+        and lnk.to_memory_id in {n.id for n in q_nodes}
+        for lnk in q_links
+    )
+
+    # Intersecting entity_name + non-matching memory_id returns empty
+    assert (
+        await repo.query_graph(
+            bob, "team:graph", entity_name="MemoHub", memory_id="g_hop2_team", hops=1
+        )
+        == ([], [], [])
+    )
+
+    # Space-wide query_graph by admin NEVER leaks private or other-agent entities/memories
+    sp_ents, _, sp_nodes = await repo.query_graph(admin, "team:graph", hops=1)
+    sp_ent_ids = {e.id for e in sp_ents}
+    assert e_priv_alice.id not in sp_ent_ids
+    assert e_priv_bob.id not in sp_ent_ids
+    assert e_agent_alice.id not in sp_ent_ids
+    assert "g_priv_bridge" not in {n.id for n in sp_nodes}
+
+    # Historical query_graph by memory_id replays g_old_bridge & g_team_behind_old
+    _, past_links, past_nodes = await repo.query_graph(
+        bob, "team:graph", memory_id="g_seed", hops=2, as_of=t_mid
+    )
+    assert {"g_seed", "g_old_bridge", "g_team_behind_old"}.issubset({n.id for n in past_nodes})
+    assert any(lnk.id == "lnk_seed_old" for lnk in past_links)
+    assert any(lnk.id == "lnk_old_to_team" for lnk in past_links)
+
+    # 8. 11-table cascade_erase_subject: zero residue & shared-entity preservation
+    e_admin = RequestContext(
+        tenant_id="tenant_graph_erase", user_id="boss", agent_id="claude", roles=["admin"]
+    )
+    e_alice = RequestContext(
+        tenant_id="tenant_graph_erase", user_id="alice", agent_id="claude", roles=["member"]
+    )
+    e_bob = RequestContext(
+        tenant_id="tenant_graph_erase", user_id="bob", agent_id="claude", roles=["member"]
+    )
+    await repo.ensure_space(
+        e_admin,
+        SpaceRecord(
+            id="team:g_erase", tenant_id="tenant_graph_erase", kind=SpaceKind.TEAM, owner_id="boss"
+        ),
+    )
+    await repo.ensure_space(
+        e_alice,
+        SpaceRecord(
+            id="personal:alice",
+            tenant_id="tenant_graph_erase",
+            kind=SpaceKind.PERSONAL,
+            owner_id="alice",
+        ),
+    )
+    for uid in ("alice", "bob"):
+        await repo.grant_acl(
+            e_admin,
+            AclEntry(
+                id=f"acl_ge_{uid}",
+                tenant_id="tenant_graph_erase",
+                space_id="team:g_erase",
+                resource_uri_prefix="mem://team/g_erase/",
+                principal_id=uid,
+                permission=AclPermission.WRITE,
+            ),
+        )
+
+    # Personal space entity + items + link for Alice (must survive admin global erase!)
+    ent_a_personal = await repo.upsert_entity(
+        e_alice,
+        EntityRecord(
+            id="ent_ge_a_personal",
+            tenant_id="tenant_graph_erase",
+            space_id="personal:alice",
+            visibility=Visibility.PRIVATE,
+            user_id="alice",
+            name="PersonalDiaryEntity",
+            canonical_name="personaldiaryentity",
+        ),
+    )
+    for mid, text in (("ge_ap_1", "个人日记一"), ("ge_ap_2", "个人日记二")):
+        await repo.upsert_memory(
+            e_alice,
+            MemoryItem(
+                id=mid,
+                tenant_id="tenant_graph_erase",
+                space_id="personal:alice",
+                user_id="alice",
+                visibility=Visibility.PRIVATE,
+                uri_path=f"mem://personal/alice/{mid}.md",
+                text=text,
+                content_hash=f"h_{mid}",
+                attrs={"entity_ids": [ent_a_personal.id]},
+            ),
+            deterministic_embed(text, dim),
+        )
+    await repo.upsert_memory_link(
+        e_alice,
+        MemoryLink(
+            id="lnk_ge_ap",
+            tenant_id="tenant_graph_erase",
+            space_id="personal:alice",
+            from_memory_id="ge_ap_1",
+            to_memory_id="ge_ap_2",
+            link_type=LinkType.ENTITY_COOCCURRENCE,
+            entity_id=ent_a_personal.id,
+        ),
+    )
+
+    # Team space: Alice's private entity, Alice's solo team entity, AND Alice-created shared entity
+    ent_a_priv = await repo.upsert_entity(
+        e_alice,
+        EntityRecord(
+            id="ent_ge_a_priv",
+            tenant_id="tenant_graph_erase",
+            space_id="team:g_erase",
+            visibility=Visibility.PRIVATE,
+            user_id="alice",
+            name="AlicePrivateSecret",
+            canonical_name="aliceprivatesecret",
+        ),
+    )
+    ent_a_solo_team = await repo.upsert_entity(
+        e_alice,
+        EntityRecord(
+            id="ent_ge_a_solo",
+            tenant_id="tenant_graph_erase",
+            space_id="team:g_erase",
+            visibility=Visibility.TEAM,
+            user_id="alice",
+            name="AliceOnlyService",
+            canonical_name="aliceonlyservice",
+        ),
+    )
+    ent_shared_team = await repo.upsert_entity(
+        e_alice,
+        EntityRecord(
+            id="ent_ge_shared",
+            tenant_id="tenant_graph_erase",
+            space_id="team:g_erase",
+            visibility=Visibility.TEAM,
+            user_id="alice",
+            name="SharedCorePlatform",
+            canonical_name="sharedcoreplatform",
+        ),
+    )
+
+    await repo.upsert_memory(
+        e_alice,
+        MemoryItem(
+            id="ge_a_priv_mem",
+            tenant_id="tenant_graph_erase",
+            space_id="team:g_erase",
+            user_id="alice",
+            visibility=Visibility.PRIVATE,
+            uri_path="mem://team/g_erase/priv/a.md",
+            text="Alice 私有草稿",
+            content_hash="h_ge_a_priv",
+            attrs={"entity_ids": [ent_a_priv.id]},
+        ),
+        deterministic_embed("Alice 私有草稿", dim),
+    )
+    await repo.upsert_memory(
+        e_alice,
+        MemoryItem(
+            id="ge_a_team_mem",
+            tenant_id="tenant_graph_erase",
+            space_id="team:g_erase",
+            user_id="alice",
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/g_erase/shared/a.md",
+            text="Alice 负责 AliceOnlyService 与 SharedCorePlatform",
+            content_hash="h_ge_a_team",
+            attrs={"entity_ids": [ent_a_solo_team.id, ent_shared_team.id]},
+        ),
+        deterministic_embed("AliceOnlyService SharedCorePlatform", dim),
+    )
+    await repo.upsert_memory(
+        e_bob,
+        MemoryItem(
+            id="ge_b_team_1",
+            tenant_id="tenant_graph_erase",
+            space_id="team:g_erase",
+            user_id="bob",
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/g_erase/shared/b1.md",
+            text="Bob 维护 SharedCorePlatform 节点一",
+            content_hash="h_ge_b1",
+            attrs={"entity_ids": [ent_shared_team.id]},
+        ),
+        deterministic_embed("Bob SharedCorePlatform 1", dim),
+    )
+    await repo.upsert_memory(
+        e_bob,
+        MemoryItem(
+            id="ge_b_team_2",
+            tenant_id="tenant_graph_erase",
+            space_id="team:g_erase",
+            user_id="bob",
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/g_erase/shared/b2.md",
+            text="Bob 维护 SharedCorePlatform 节点二",
+            content_hash="h_ge_b2",
+            attrs={"entity_ids": [ent_shared_team.id]},
+        ),
+        deterministic_embed("Bob SharedCorePlatform 2", dim),
+    )
+
+    # Links: Alice-Alice, Alice-Bob (cross-user), Bob-Bob
+    await repo.upsert_memory_link(
+        e_alice,
+        MemoryLink(
+            id="lnk_ge_aa",
+            tenant_id="tenant_graph_erase",
+            space_id="team:g_erase",
+            from_memory_id="ge_a_priv_mem",
+            to_memory_id="ge_a_team_mem",
+            link_type=LinkType.RELATED,
+        ),
+    )
+    await repo.upsert_memory_link(
+        e_alice,
+        MemoryLink(
+            id="lnk_ge_ab",
+            tenant_id="tenant_graph_erase",
+            space_id="team:g_erase",
+            from_memory_id="ge_a_team_mem",
+            to_memory_id="ge_b_team_1",
+            link_type=LinkType.ENTITY_COOCCURRENCE,
+            entity_id=ent_shared_team.id,
+        ),
+    )
+    await repo.upsert_memory_link(
+        e_bob,
+        MemoryLink(
+            id="lnk_ge_bb",
+            tenant_id="tenant_graph_erase",
+            space_id="team:g_erase",
+            from_memory_id="ge_b_team_1",
+            to_memory_id="ge_b_team_2",
+            link_type=LinkType.ENTITY_COOCCURRENCE,
+            entity_id=ent_shared_team.id,
+        ),
+    )
+
+    # Admin global erase of Alice (space_id=None): wipes team:g_erase Alice links/entities,
+    # PRESERVES ent_shared_team (still referenced by Bob) AND PRESERVES personal:alice!
+    admin_ge = await repo.cascade_erase_subject(e_admin, None, "alice")
+    assert admin_ge["items"] == 2
+    assert admin_ge["memory_links"] == 2  # lnk_ge_aa + lnk_ge_ab
+    assert admin_ge["entities"] == 2  # ent_a_priv + ent_a_solo_team (NOT ent_shared_team!)
+
+    # Bob still sees ent_shared_team, his 2 memories, and lnk_ge_bb; Alice's entities are gone
+    bob_ents, bob_links, bob_nodes = await repo.query_graph(e_bob, "team:g_erase", hops=1)
+    assert [e.id for e in bob_ents] == [ent_shared_team.id]
+    assert [lnk.id for lnk in bob_links] == ["lnk_ge_bb"]
+    assert {n.id for n in bob_nodes} == {"ge_b_team_1", "ge_b_team_2"}
+    assert (
+        await repo.query_graph(e_alice, "team:g_erase", entity_name="AlicePrivateSecret")
+        == ([], [], [])
+    )
+    assert (
+        await repo.query_graph(e_bob, "team:g_erase", entity_name="AliceOnlyService")
+        == ([], [], [])
+    )
+
+    # Alice's personal:alice entity & link survived admin global erase!
+    ap_ents, ap_links, ap_nodes = await repo.query_graph(e_alice, "personal:alice", hops=1)
+    assert [e.id for e in ap_ents] == [ent_a_personal.id]
+    assert [lnk.id for lnk in ap_links] == ["lnk_ge_ap"]
+    assert {n.id for n in ap_nodes} == {"ge_ap_1", "ge_ap_2"}
+
+    # Now erase Alice's personal:alice and Bob's team:g_erase, then Alice in team:g_erase to
+    # wipe the now-unreferenced shared entity -> strictly 0 residue across tenant_graph_erase!
+    ap_erased = await repo.cascade_erase_subject(e_alice, "personal:alice", "alice")
+    assert ap_erased["items"] == 2
+    assert ap_erased["memory_links"] == 1
+    assert ap_erased["entities"] == 1
+    assert await repo.query_graph(e_alice, "personal:alice") == ([], [], [])
+
+    bob_erased = await repo.cascade_erase_subject(e_bob, "team:g_erase", "bob")
+    assert bob_erased["items"] == 2
+    assert bob_erased["memory_links"] == 1
+    # ent_shared_team had user_id="alice", now unreferenced -> cleaned when alice erased again
+    alice_final = await repo.cascade_erase_subject(e_admin, "team:g_erase", "alice")
+    assert alice_final["entities"] == 1
+    assert await repo.query_graph(e_admin, "team:g_erase") == ([], [], [])
+
+
 async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_bitemporal_and_hybrid_search(repo, dim)
     await assert_zero_acl_and_cross_tenant_leakage(repo, dim)
@@ -2535,3 +3648,4 @@ async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_get_memory_acl_contract(repo, dim)
     await assert_slots_and_event_idempotency_contract(repo, dim)
     await assert_review_queue_and_config_contract(repo, dim)
+    await assert_light_graph_and_erasure_contract(repo, dim)

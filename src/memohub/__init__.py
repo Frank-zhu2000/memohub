@@ -1,3 +1,3 @@
-"""MemoHub — Unified Governable Memory Platform (MVP v0.1 Skeleton)."""
+"""MemoHub — Unified Governable Memory Platform (v0.2.0)."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

@@ -135,6 +135,9 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
     llm_ok = bool(cfg.llm_api_key.strip())
     emb_ok = bool(cfg.embedding_api_key.strip())
     team_key_ok = bool(cfg.api_key.strip())
+    judge_key_ok = bool(cfg.judge_api_key.strip())
+    judge_url_ok = bool(cfg.judge_base_url.strip())
+    judge_model_ok = bool(cfg.judge_model.strip())
     pg_dsn_ok = bool(cfg.postgres_dsn.strip())
     sqlite_path_ok = bool(cfg.sqlite_path.strip())
 
@@ -181,6 +184,9 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
         "llm_api_key_configured": llm_ok,
         "embedding_api_key_configured": emb_ok,
         "team_api_key_configured": team_key_ok,
+        "judge_api_key_configured": judge_key_ok,
+        "judge_base_url_configured": judge_url_ok,
+        "judge_model_configured": judge_model_ok,
         "sqlite_path": cfg.sqlite_path,
         "md_export_dir": cfg.md_export_dir,
         "enable_md_projection": cfg.enable_md_projection,
@@ -266,7 +272,7 @@ def _print_startup_banner(
 
 def _sanitize_error_text(text: str, cfg: Settings) -> str:
     sanitized = text
-    for secret in (cfg.api_key, cfg.llm_api_key, cfg.embedding_api_key):
+    for secret in (cfg.api_key, cfg.llm_api_key, cfg.embedding_api_key, cfg.judge_api_key):
         if secret:
             sanitized = sanitized.replace(secret, "[REDACTED]")
     if cfg.postgres_dsn:
@@ -373,7 +379,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "  API keys:       "
         f"llm={report['llm_api_key_configured']}, "
         f"embedding={report['embedding_api_key_configured']}, "
-        f"team_bearer={report['team_api_key_configured']}"
+        f"team_bearer={report['team_api_key_configured']}, "
+        f"judge={report['judge_api_key_configured']}"
     )
     print(f"  SQLite path:    {report['sqlite_path']}")
     print(f"  MD export dir:  {report['md_export_dir']} (enabled={report['enable_md_projection']})")
@@ -463,6 +470,7 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
                 os.getenv("MEMOHUB_API_KEY", ""),
                 os.getenv("MEMOHUB_LLM_API_KEY", ""),
                 os.getenv("MEMOHUB_EMBEDDING_API_KEY", ""),
+                os.getenv("MEMOHUB_JUDGE_API_KEY", ""),
             ),
         )
         print(f"Error: {sanitized}", file=sys.stderr)
@@ -488,16 +496,49 @@ def _cmd_openapi(args: argparse.Namespace) -> int:
 
 
 def _cmd_eval(args: argparse.Namespace) -> int:
+    from memohub.eval_judge import FixedJudgeClient
     from memohub.eval_runner import render_eval_markdown, resolve_dataset_path, run_benchmark
-    from memohub.exceptions import ConfigurationError
 
+    if args.judge and not args.live:
+        print(
+            "Error: --judge requires --live mode (set MEMOHUB_JUDGE_API_KEY, "
+            "MEMOHUB_JUDGE_BASE_URL, and MEMOHUB_JUDGE_MODEL).",
+            file=sys.stderr,
+        )
+        return 2
+
+    cfg: Settings | None = None
     try:
+        cfg = Settings()
+        judge_client = FixedJudgeClient(cfg) if args.judge else None
         dataset_path = resolve_dataset_path(
             Path(args.dataset) if args.dataset is not None else None
         )
-        summary = asyncio.run(run_benchmark(dataset_path, live=bool(args.live)))
-    except (ConfigurationError, FileNotFoundError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        if args.judge:
+            summary = asyncio.run(
+                run_benchmark(
+                    dataset_path,
+                    live=bool(args.live),
+                    judge=True,
+                    judge_client=judge_client,
+                )
+            )
+        else:
+            summary = asyncio.run(run_benchmark(dataset_path, live=bool(args.live)))
+    except (ConfigurationError, FileNotFoundError, ValueError, RuntimeError) as exc:
+        if cfg is not None:
+            detail = _sanitize_error_text(str(exc), cfg)
+        else:
+            detail = redact_secrets(
+                str(exc),
+                (
+                    os.getenv("MEMOHUB_API_KEY", ""),
+                    os.getenv("MEMOHUB_LLM_API_KEY", ""),
+                    os.getenv("MEMOHUB_EMBEDDING_API_KEY", ""),
+                    os.getenv("MEMOHUB_JUDGE_API_KEY", ""),
+                ),
+            )
+        print(f"Error: {detail}", file=sys.stderr)
         return 2
 
     markdown = render_eval_markdown(summary)
@@ -570,14 +611,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     eval_parser = subparsers.add_parser(
         "eval",
-        help="Run the 40-question Q1-Q5 MemoHub benchmark evaluation suite",
+        help="Run the 64-question Q1-Q8 MemoHub benchmark evaluation suite",
     )
     eval_parser.add_argument(
         "--dataset",
         default=None,
-        help="Path to Q1-Q5 benchmark JSON dataset (default: evals/q1_q5_benchmark.json)",
+        help="Path to Q1-Q8 benchmark JSON dataset (default: evals/q1_q8_benchmark.json)",
     )
     eval_parser.add_argument("--live", action="store_true", default=False)
+    eval_parser.add_argument(
+        "--judge",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable independent Fixed Judge semantic scoring (requires --live and "
+            "MEMOHUB_JUDGE_API_KEY / MEMOHUB_JUDGE_BASE_URL / MEMOHUB_JUDGE_MODEL)"
+        ),
+    )
     eval_parser.add_argument("--json", action="store_true", default=False, dest="as_json")
     eval_parser.add_argument("--output", default=None)
 

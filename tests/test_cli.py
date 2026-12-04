@@ -44,6 +44,9 @@ def _isolate_env(
     emb_key: str = "sk-test-emb",
     api_key: str = "",
     postgres_dsn: str = "postgresql://memohub:pg-secret-pw@127.0.0.1:5432/memohub",
+    judge_key: str = "",
+    judge_base_url: str = "",
+    judge_model: str = "",
 ) -> None:
     """Isolate working dir from any local .env and set deterministic MEMOHUB_* env vars."""
     monkeypatch.chdir(tmp_path)
@@ -57,6 +60,10 @@ def _isolate_env(
     monkeypatch.setenv("MEMOHUB_EMBEDDING_API_KEY", emb_key)
     monkeypatch.setenv("MEMOHUB_API_KEY", api_key)
     monkeypatch.setenv("MEMOHUB_POSTGRES_DSN", postgres_dsn)
+    monkeypatch.setenv("MEMOHUB_JUDGE_API_KEY", judge_key)
+    monkeypatch.setenv("MEMOHUB_JUDGE_BASE_URL", judge_base_url)
+    monkeypatch.setenv("MEMOHUB_JUDGE_MODEL", judge_model)
+    monkeypatch.delenv("MEMOHUB_JUDGE_TIMEOUT_S", raising=False)
 
 
 def test_redact_dsn_masks_password_only() -> None:
@@ -763,3 +770,207 @@ def test_cli_proxy_check_only_ssrf_rejection_redaction_and_launch(
     )
     assert proc.returncode == 0
     assert "Check passed: proxy configuration valid." in proc.stdout
+
+
+def test_cli_doctor_reports_redacted_judge_flags_and_keeps_judge_optional(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify doctor --json and human output expose judge booleans without leaking judge key."""
+    judge_secret = "sk-judge-cli-ultra-secret-4242"
+    _isolate_env(monkeypatch, tmp_path)
+
+    # 1. Judge unset: booleans are False, yet ready_for_mode stays True (optional for memohub up)
+    assert cli.main(["doctor", "--json"]) == 0
+    unset_report = json.loads(capsys.readouterr().out)
+    assert unset_report["judge_api_key_configured"] is False
+    assert unset_report["judge_base_url_configured"] is False
+    assert unset_report["judge_model_configured"] is False
+    assert unset_report["ready_for_mode"] is True
+    assert all("JUDGE" not in item for item in unset_report["missing_requirements"])
+
+    # 2. Judge configured: booleans flip True and raw judge_api_key never leaks
+    _isolate_env(
+        monkeypatch,
+        tmp_path,
+        judge_key=judge_secret,
+        judge_base_url="https://judge.example/v1",
+        judge_model="judge-fixed-v1",
+    )
+    assert cli.main(["doctor", "--json"]) == 0
+    json_captured = capsys.readouterr()
+    assert judge_secret not in (json_captured.out + json_captured.err)
+    set_report = json.loads(json_captured.out)
+    assert set_report["judge_api_key_configured"] is True
+    assert set_report["judge_base_url_configured"] is True
+    assert set_report["judge_model_configured"] is True
+
+    assert cli.main(["doctor"]) == 0
+    human_captured = capsys.readouterr()
+    assert judge_secret not in (human_captured.out + human_captured.err)
+    assert "judge=True" in human_captured.out
+
+    # 3. _sanitize_error_text also redacts judge_api_key
+    cfg = Settings()
+    sanitized = cli._sanitize_error_text(f"Judge failed using {judge_secret}", cfg)
+    assert judge_secret not in sanitized
+    assert "[REDACTED]" in sanitized
+
+
+def test_cli_eval_judge_requires_live_and_fails_fast_without_primary_llm_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`eval --judge` requires `--live` and fails fast (exit 2) when MEMOHUB_JUDGE_* is missing."""
+    import memohub.eval_runner as eval_runner_module
+
+    llm_secret = "sk-primary-llm-secret-111"
+    _isolate_env(monkeypatch, tmp_path, llm_key=llm_secret, emb_key="sk-primary-emb-222")
+    monkeypatch.setenv("MEMOHUB_LLM_MODEL", "deepseek-chat")
+    monkeypatch.setenv("MEMOHUB_LLM_BASE_URL", "https://api.deepseek.com/v1")
+
+    runner_calls: list[Any] = []
+
+    async def _forbid_run_benchmark(*args: Any, **kwargs: Any) -> Any:
+        runner_calls.append((args, kwargs))
+        raise AssertionError("run_benchmark must not be called when --judge preflight fails")
+
+    monkeypatch.setattr(eval_runner_module, "run_benchmark", _forbid_run_benchmark)
+
+    # Parser defaults & help text
+    parser = cli.build_parser()
+    ns_default = parser.parse_args(["eval"])
+    assert ns_default.judge is False
+    ns_judge = parser.parse_args(["eval", "--live", "--judge"])
+    assert ns_judge.live is True
+    assert ns_judge.judge is True
+
+    # 1. --judge without --live -> exit 2 immediately
+    rc_no_live = cli.main(["eval", "--judge"])
+    assert rc_no_live == 2
+    err_no_live = capsys.readouterr().err
+    assert "--judge requires --live" in err_no_live
+    assert runner_calls == []
+
+    # 2. --live --judge with only MEMOHUB_LLM_* configured -> exit 2, never calls run_benchmark
+    rc_missing_key = cli.main(["eval", "--live", "--judge"])
+    assert rc_missing_key == 2
+    err_missing_key = capsys.readouterr().err
+    assert "MEMOHUB_JUDGE_API_KEY" in err_missing_key
+    assert llm_secret not in err_missing_key
+    assert runner_calls == []
+
+    # 3. --live --judge with key set but missing MEMOHUB_JUDGE_MODEL -> exit 2, redacts key
+    judge_secret = "sk-judge-only-key-333"
+    monkeypatch.setenv("MEMOHUB_JUDGE_API_KEY", judge_secret)
+    rc_missing_model = cli.main(["eval", "--live", "--judge"])
+    assert rc_missing_model == 2
+    err_missing_model = capsys.readouterr().err
+    assert "MEMOHUB_JUDGE_MODEL" in err_missing_model
+    assert judge_secret not in err_missing_model
+    assert runner_calls == []
+
+
+def test_cli_eval_live_judge_invokes_run_benchmark_with_fixed_judge_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Valid MEMOHUB_JUDGE_* invokes run_benchmark(..., live=True, judge=True, judge_client=...)."""
+    import memohub.eval_runner as eval_runner_module
+    from memohub.eval_judge import FixedJudgeClient
+
+    judge_secret = "sk-judge-valid-secret-888"
+    _isolate_env(
+        monkeypatch,
+        tmp_path,
+        judge_key=judge_secret,
+        judge_base_url="https://judge.example/v1",
+        judge_model="judge-fixed-v1",
+    )
+
+    dataset = tmp_path / "dummy_dataset.json"
+    dataset.write_text('{"version": "2.0.0", "cases": []}', encoding="utf-8")
+
+    captured_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    gate_flag = {"passed": True}
+
+    async def fake_run_benchmark(*args: Any, **kwargs: Any) -> Any:
+        captured_calls.append((args, kwargs))
+        return eval_runner_module.EvalSummary(
+            dataset_version="2.0.0",
+            mode="live" if kwargs.get("live") else "offline",
+            total_cases=1,
+            passed_cases=1 if gate_flag["passed"] else 0,
+            pass_rate=1.0 if gate_flag["passed"] else 0.0,
+            category_breakdown={},
+            acl_leakage_count=0,
+            erasure_residue_count=0,
+            profile_p50_ms=1.0,
+            profile_p95_ms=2.0,
+            recall_p50_ms=5.0,
+            recall_p95_ms=10.0,
+            gates_passed=gate_flag["passed"],
+            results=[],
+        )
+
+    monkeypatch.setattr(eval_runner_module, "run_benchmark", fake_run_benchmark)
+
+    # 1. --live --judge passes judge=True and a validated FixedJudgeClient instance
+    rc_pass = cli.main(["eval", "--dataset", str(dataset), "--live", "--judge", "--json"])
+    assert rc_pass == 0
+    out_pass = capsys.readouterr()
+    assert judge_secret not in (out_pass.out + out_pass.err)
+    assert len(captured_calls) == 1
+    args_1, kwargs_1 = captured_calls[0]
+    assert args_1 == (dataset,)
+    assert kwargs_1["live"] is True
+    assert kwargs_1["judge"] is True
+    assert isinstance(kwargs_1["judge_client"], FixedJudgeClient)
+    assert kwargs_1["judge_client"].model_name == "judge-fixed-v1"
+
+    # 2. Failing gate with --live --judge returns exit code 1
+    gate_flag["passed"] = False
+    rc_fail = cli.main(["eval", "--dataset", str(dataset), "--live", "--judge", "--json"])
+    assert rc_fail == 1
+    _ = capsys.readouterr()
+
+    # 3. Without --judge, backward-compatible call signature (no judge/judge_client kwargs)
+    captured_calls.clear()
+    gate_flag["passed"] = True
+    rc_plain = cli.main(["eval", "--dataset", str(dataset), "--json"])
+    assert rc_plain == 0
+    _ = capsys.readouterr()
+    assert len(captured_calls) == 1
+    args_plain, kwargs_plain = captured_calls[0]
+    assert args_plain == (dataset,)
+    assert kwargs_plain == {"live": False}
+
+    # 3b. --live without --judge succeeds when primary keys are set and MEMOHUB_JUDGE_* is unset
+    captured_calls.clear()
+    with monkeypatch.context() as mp:
+        mp.setenv("MEMOHUB_LLM_API_KEY", "primary-llm-key-ok")
+        mp.setenv("MEMOHUB_EMBEDDING_API_KEY", "primary-emb-key-ok")
+        mp.delenv("MEMOHUB_JUDGE_API_KEY", raising=False)
+        mp.delenv("MEMOHUB_JUDGE_BASE_URL", raising=False)
+        mp.delenv("MEMOHUB_JUDGE_MODEL", raising=False)
+        rc_live_no_judge = cli.main(["eval", "--dataset", str(dataset), "--live", "--json"])
+    assert rc_live_no_judge == 0
+    _ = capsys.readouterr()
+    assert len(captured_calls) == 1
+    args_live, kwargs_live = captured_calls[0]
+    assert args_live == (dataset,)
+    assert kwargs_live == {"live": True}
+
+    # 4. Runtime failure during judge scoring exits 2 with sanitized stderr
+    async def failing_run_benchmark(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError(f"Judge backend failed with {judge_secret}")
+
+    monkeypatch.setattr(eval_runner_module, "run_benchmark", failing_run_benchmark)
+    rc_err = cli.main(["eval", "--dataset", str(dataset), "--live", "--judge"])
+    assert rc_err == 2
+    err_out = capsys.readouterr().err
+    assert judge_secret not in err_out
+    assert "[REDACTED]" in err_out

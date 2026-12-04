@@ -138,6 +138,10 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
     judge_key_ok = bool(cfg.judge_api_key.strip())
     judge_url_ok = bool(cfg.judge_base_url.strip())
     judge_model_ok = bool(cfg.judge_model.strip())
+    rerank_enabled = bool(cfg.enable_rerank)
+    rerank_key_ok = bool(cfg.rerank_api_key.strip())
+    rerank_model_ok = bool(cfg.rerank_model.strip())
+    rerank_url_ok = bool(cfg.rerank_base_url.strip())
     pg_dsn_ok = bool(cfg.postgres_dsn.strip())
     sqlite_path_ok = bool(cfg.sqlite_path.strip())
 
@@ -187,6 +191,10 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
         "judge_api_key_configured": judge_key_ok,
         "judge_base_url_configured": judge_url_ok,
         "judge_model_configured": judge_model_ok,
+        "rerank_enabled": rerank_enabled,
+        "rerank_api_key_configured": rerank_key_ok,
+        "rerank_model_configured": rerank_model_ok,
+        "rerank_base_url_configured": rerank_url_ok,
         "sqlite_path": cfg.sqlite_path,
         "md_export_dir": cfg.md_export_dir,
         "enable_md_projection": cfg.enable_md_projection,
@@ -272,7 +280,13 @@ def _print_startup_banner(
 
 def _sanitize_error_text(text: str, cfg: Settings) -> str:
     sanitized = text
-    for secret in (cfg.api_key, cfg.llm_api_key, cfg.embedding_api_key, cfg.judge_api_key):
+    for secret in (
+        cfg.api_key,
+        cfg.llm_api_key,
+        cfg.embedding_api_key,
+        cfg.judge_api_key,
+        cfg.rerank_api_key,
+    ):
         if secret:
             sanitized = sanitized.replace(secret, "[REDACTED]")
     if cfg.postgres_dsn:
@@ -380,7 +394,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         f"llm={report['llm_api_key_configured']}, "
         f"embedding={report['embedding_api_key_configured']}, "
         f"team_bearer={report['team_api_key_configured']}, "
-        f"judge={report['judge_api_key_configured']}"
+        f"judge={report['judge_api_key_configured']}, "
+        f"rerank={report['rerank_api_key_configured']} (enabled={report['rerank_enabled']})"
     )
     print(f"  SQLite path:    {report['sqlite_path']}")
     print(f"  MD export dir:  {report['md_export_dir']} (enabled={report['enable_md_projection']})")
@@ -471,6 +486,7 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
                 os.getenv("MEMOHUB_LLM_API_KEY", ""),
                 os.getenv("MEMOHUB_EMBEDDING_API_KEY", ""),
                 os.getenv("MEMOHUB_JUDGE_API_KEY", ""),
+                os.getenv("MEMOHUB_RERANK_API_KEY", ""),
             ),
         )
         print(f"Error: {sanitized}", file=sys.stderr)

@@ -47,6 +47,10 @@ def _isolate_env(
     judge_key: str = "",
     judge_base_url: str = "",
     judge_model: str = "",
+    enable_rerank: bool = False,
+    rerank_key: str = "",
+    rerank_base_url: str = "",
+    rerank_model: str = "",
 ) -> None:
     """Isolate working dir from any local .env and set deterministic MEMOHUB_* env vars."""
     monkeypatch.chdir(tmp_path)
@@ -64,6 +68,11 @@ def _isolate_env(
     monkeypatch.setenv("MEMOHUB_JUDGE_BASE_URL", judge_base_url)
     monkeypatch.setenv("MEMOHUB_JUDGE_MODEL", judge_model)
     monkeypatch.delenv("MEMOHUB_JUDGE_TIMEOUT_S", raising=False)
+    monkeypatch.setenv("MEMOHUB_ENABLE_RERANK", "true" if enable_rerank else "false")
+    monkeypatch.setenv("MEMOHUB_RERANK_API_KEY", rerank_key)
+    monkeypatch.setenv("MEMOHUB_RERANK_BASE_URL", rerank_base_url)
+    monkeypatch.setenv("MEMOHUB_RERANK_MODEL", rerank_model)
+    monkeypatch.delenv("MEMOHUB_RERANK_TIMEOUT_S", raising=False)
 
 
 def test_redact_dsn_masks_password_only() -> None:
@@ -815,6 +824,54 @@ def test_cli_doctor_reports_redacted_judge_flags_and_keeps_judge_optional(
     cfg = Settings()
     sanitized = cli._sanitize_error_text(f"Judge failed using {judge_secret}", cfg)
     assert judge_secret not in sanitized
+    assert "[REDACTED]" in sanitized
+
+
+def test_cli_doctor_reports_redacted_rerank_flags_and_sanitizes_rerank_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify doctor --json/human output expose rerank booleans and never leak rerank key."""
+    rerank_secret = "sk-rerank-cli-ultra-secret-5353"
+    _isolate_env(monkeypatch, tmp_path)
+
+    # 1. Rerank disabled & unset: booleans are False, ready_for_mode stays True
+    assert cli.main(["doctor", "--json"]) == 0
+    unset_report = json.loads(capsys.readouterr().out)
+    assert unset_report["rerank_enabled"] is False
+    assert unset_report["rerank_api_key_configured"] is False
+    assert unset_report["rerank_model_configured"] is False
+    assert unset_report["rerank_base_url_configured"] is False
+    assert unset_report["ready_for_mode"] is True
+
+    # 2. Rerank enabled & configured: all 4 booleans flip True and raw secret never leaks
+    _isolate_env(
+        monkeypatch,
+        tmp_path,
+        enable_rerank=True,
+        rerank_key=rerank_secret,
+        rerank_base_url="https://rerank.example/v1",
+        rerank_model="BAAI/bge-reranker-v2-m3",
+    )
+    assert cli.main(["doctor", "--json"]) == 0
+    json_captured = capsys.readouterr()
+    assert rerank_secret not in (json_captured.out + json_captured.err)
+    set_report = json.loads(json_captured.out)
+    assert set_report["rerank_enabled"] is True
+    assert set_report["rerank_api_key_configured"] is True
+    assert set_report["rerank_model_configured"] is True
+    assert set_report["rerank_base_url_configured"] is True
+
+    assert cli.main(["doctor"]) == 0
+    human_captured = capsys.readouterr()
+    assert rerank_secret not in (human_captured.out + human_captured.err)
+    assert "rerank=True (enabled=True)" in human_captured.out
+
+    # 3. _sanitize_error_text also redacts rerank_api_key
+    cfg = Settings()
+    sanitized = cli._sanitize_error_text(f"Rerank failed using {rerank_secret}", cfg)
+    assert rerank_secret not in sanitized
     assert "[REDACTED]" in sanitized
 
 

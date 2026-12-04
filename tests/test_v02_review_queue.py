@@ -190,7 +190,7 @@ def test_v02_m2_review_models_policy_helpers_and_dual_003_migrations() -> None:
     assert "ALTER TABLE review_queue FORCE ROW LEVEL SECURITY" in pg_ddl
     assert "CREATE POLICY review_queue_tenant_isolation ON review_queue" in pg_ddl
 
-    # StorageRepository ABC exposes all 6 new review/config methods (35 total)
+    # StorageRepository ABC exposes all 6 review/config methods (40 total incl. v0.3 light graph)
     abstracts = StorageRepository.__abstractmethods__
     for method in (
         "update_space_config",
@@ -201,7 +201,7 @@ def test_v02_m2_review_models_policy_helpers_and_dual_003_migrations() -> None:
         "decide_review",
     ):
         assert method in abstracts, method
-    assert len(abstracts) == 35
+    assert len(abstracts) == 40
     with pytest.raises(TypeError):
         StorageRepository()  # type: ignore[abstract]
 

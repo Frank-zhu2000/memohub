@@ -243,6 +243,83 @@
         "title": "ConflictErrorResponse",
         "type": "object"
       },
+      "EntityRecord": {
+        "description": "Visibility-bucketed lightweight entity node for relational 1-2 hop graph.",
+        "properties": {
+          "agent_id": {
+            "default": "default",
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "canonical_name": {
+            "title": "Canonical Name",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "entity_type": {
+            "default": "concept",
+            "title": "Entity Type",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "mention_count": {
+            "default": 1,
+            "title": "Mention Count",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "owner_scope": {
+            "default": "",
+            "title": "Owner Scope",
+            "type": "string"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          },
+          "tenant_id": {
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "uri_path": {
+            "default": "mem://",
+            "title": "Uri Path",
+            "type": "string"
+          },
+          "user_id": {
+            "default": "",
+            "title": "User Id",
+            "type": "string"
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/Visibility",
+            "default": "private"
+          }
+        },
+        "required": [
+          "tenant_id",
+          "space_id",
+          "name",
+          "canonical_name"
+        ],
+        "title": "EntityRecord",
+        "type": "object"
+      },
       "EraseSubjectResponse": {
         "properties": {
           "erased": {
@@ -299,6 +376,119 @@
         ],
         "title": "FactType",
         "type": "string"
+      },
+      "GraphNodeSummary": {
+        "description": "Compact authorized memory node projection returned in GraphQueryResponse.",
+        "properties": {
+          "category": {
+            "default": "world",
+            "title": "Category",
+            "type": "string"
+          },
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "layer": {
+            "$ref": "#/components/schemas/MemoryLayer",
+            "default": "L1_fact"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/MemoryStatus",
+            "default": "active"
+          },
+          "uri_path": {
+            "default": "mem://",
+            "title": "Uri Path",
+            "type": "string"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "string"
+          },
+          "valid_from": {
+            "format": "date-time",
+            "title": "Valid From",
+            "type": "string"
+          },
+          "valid_to": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Valid To"
+          },
+          "version": {
+            "default": 1,
+            "title": "Version",
+            "type": "integer"
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/Visibility",
+            "default": "private"
+          }
+        },
+        "required": [
+          "id",
+          "space_id",
+          "user_id",
+          "content"
+        ],
+        "title": "GraphNodeSummary",
+        "type": "object"
+      },
+      "GraphQueryResponse": {
+        "description": "Authorized relational light-graph subgraph query response.",
+        "properties": {
+          "entities": {
+            "items": {
+              "$ref": "#/components/schemas/EntityRecord"
+            },
+            "title": "Entities",
+            "type": "array"
+          },
+          "hops": {
+            "title": "Hops",
+            "type": "integer"
+          },
+          "links": {
+            "items": {
+              "$ref": "#/components/schemas/MemoryLink"
+            },
+            "title": "Links",
+            "type": "array"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/GraphNodeSummary"
+            },
+            "title": "Nodes",
+            "type": "array"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "space_id",
+          "hops"
+        ],
+        "title": "GraphQueryResponse",
+        "type": "object"
       },
       "HTTPValidationError": {
         "properties": {
@@ -386,6 +576,16 @@
         ],
         "title": "InvalidateResponse",
         "type": "object"
+      },
+      "LinkType": {
+        "enum": [
+          "entity_cooccurrence",
+          "causal",
+          "supersedes",
+          "related"
+        ],
+        "title": "LinkType",
+        "type": "string"
       },
       "MdSyncRequest": {
         "properties": {
@@ -1361,6 +1561,59 @@
         "title": "MemoryLayer",
         "type": "string"
       },
+      "MemoryLink": {
+        "description": "Directed or associative edge between two memory items in the relational light graph.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "entity_id": {
+            "default": "",
+            "title": "Entity Id",
+            "type": "string"
+          },
+          "from_memory_id": {
+            "title": "From Memory Id",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "link_type": {
+            "$ref": "#/components/schemas/LinkType"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          },
+          "tenant_id": {
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "to_memory_id": {
+            "title": "To Memory Id",
+            "type": "string"
+          },
+          "weight": {
+            "default": 1.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Weight",
+            "type": "number"
+          }
+        },
+        "required": [
+          "tenant_id",
+          "space_id",
+          "from_memory_id",
+          "to_memory_id",
+          "link_type"
+        ],
+        "title": "MemoryLink",
+        "type": "object"
+      },
       "MemoryRevision": {
         "properties": {
           "action": {
@@ -1800,6 +2053,17 @@
             "title": "Budget Tokens",
             "type": "integer"
           },
+          "enable_rerank": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enable Rerank"
+          },
           "filters": {
             "anyOf": [
               {
@@ -1809,6 +2073,13 @@
                 "type": "null"
               }
             ]
+          },
+          "graph_hops": {
+            "default": 0,
+            "maximum": 2.0,
+            "minimum": 0.0,
+            "title": "Graph Hops",
+            "type": "integer"
           },
           "include_profile": {
             "default": true,
@@ -1865,6 +2136,11 @@
             "title": "Degraded",
             "type": "boolean"
           },
+          "graph_expanded_count": {
+            "default": 0,
+            "title": "Graph Expanded Count",
+            "type": "integer"
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/MemoryItem"
@@ -1886,6 +2162,11 @@
                 "type": "null"
               }
             ]
+          },
+          "reranked": {
+            "default": false,
+            "title": "Reranked",
+            "type": "boolean"
           },
           "slots": {
             "items": {
@@ -5005,6 +5286,167 @@
         ]
       }
     },
+    "/v1/spaces/{space_id}/graph": {
+      "get": {
+        "description": "Query visibility-bucketed `entities`, `memory_links`, and compact authorized memory nodes in `space_id` via SQL-pushed tenant isolation, four-tier ACL, and optional bi-temporal `as_of` filtering (`hops` in `0..2`).",
+        "operationId": "query_graph_v1_spaces__space_id__graph_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "entity",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Entity"
+            }
+          },
+          {
+            "in": "query",
+            "name": "memory_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Memory Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "hops",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "maximum": 2,
+              "minimum": 0,
+              "title": "Hops",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "as_of",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "As Of"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphQueryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Query authorized relational light-graph subgraph",
+        "tags": [
+          "graph"
+        ]
+      }
+    },
     "/v1/spaces/{space_id}/profile/{subject_id}": {
       "get": {
         "description": "Fetch precomputed static facts and dynamic context for `subject_id` in `space_id` (ACL-isolated; returns an empty profile envelope when unauthorized or absent).",
@@ -5219,7 +5661,7 @@
     },
     "/v1/spaces/{space_id}/recall": {
       "post": {
-        "description": "Execute SQL-level ACL-enforced RRF hybrid search (vector similarity + jieba FTS), optional fast-path `UserProfile` inclusion, bi-temporal `as_of` replay, and token budget assembly with timeout degradation.",
+        "description": "Execute SQL-level ACL-enforced RRF hybrid search (vector similarity + jieba FTS), optional 1-2 hop light-graph expansion, optional cloud Rerank, fast-path `UserProfile` inclusion, bi-temporal `as_of` replay, and token budget assembly with timeout degradation.",
         "operationId": "recall_v1_spaces__space_id__recall_post",
         "parameters": [
           {
@@ -5311,7 +5753,7 @@
                 }
               }
             },
-            "description": "Missing required cloud LLM or Embedding API configuration."
+            "description": "Missing required cloud LLM, Embedding, or Rerank API configuration."
           }
         },
         "security": [
@@ -5934,7 +6376,7 @@
                 }
               }
             },
-            "description": "Missing required cloud LLM or Embedding API configuration."
+            "description": "Missing required cloud LLM, Embedding, or Rerank API configuration."
           }
         },
         "security": [
@@ -7308,6 +7750,10 @@
     {
       "description": "Space-level `review_policy` configuration and human-in-the-loop `review_queue` approval, rejection, submitter cancellation, and CAS-guarded retraction.",
       "name": "reviews"
+    },
+    {
+      "description": "Visibility-bucketed relational 1-2 hop entity and causal light-graph read queries with SQL-pushed ACL and bi-temporal `as_of` filtering.",
+      "name": "graph"
     },
     {
       "description": "Thin Mem0 v1 / SDK v3 compatibility router delegating exclusively to `MemoHubEngine`.",

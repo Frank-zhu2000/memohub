@@ -66,6 +66,38 @@ def _coerce_int_indices(raw: Any) -> list[int]:
     return out
 
 
+def _coerce_strict_int_indices(raw: Any) -> list[int]:
+    """Parse strictly positive int 1-based indices, rejecting bools, strings, and non-positives."""
+    if not isinstance(raw, list):
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in raw:
+        if isinstance(item, int) and not isinstance(item, bool) and item > 0 and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _coerce_entities(raw: Any, *, max_entities: int = 8) -> list[str]:
+    """Parse optional entity string arrays: strip, drop empty/non-strings, dedupe, cap at 8."""
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        out.append(cleaned)
+        if len(out) >= max_entities:
+            break
+    return out
+
+
 def _is_loopback_url(url: str) -> bool:
     host = (urlsplit(url).hostname or "").lower()
     return host in _LOOPBACK_HOSTS
@@ -157,6 +189,11 @@ and a new conversation/note snippet, output ONLY a strict JSON object with these
   - "confidence": float between 0.0 and 1.0
   - "supersedes_indices": array of 1-based integers from the provided existing facts list
     that this new fact updates or contradicts. NEVER invent indices or IDs not in the list.
+  - "entities": optional array of up to 8 key proper nouns, projects, services, tools, people,
+    or core concepts mentioned in this fact (preserved in the original language).
+  - "causal_parent_indices": optional array of 1-based integers from the provided existing
+    facts list `[1]..[N]` that directly caused or motivated this new fact. NEVER invent
+    indices or IDs not in the list.
 - "invalidate_indices": array of 1-based integers from the provided existing facts list
   that are no longer valid.
 - "profile_static": array of durable long-term user attributes/preferences inferred or stated.
@@ -267,6 +304,10 @@ def _normalize_extraction_payload(payload: Any) -> dict[str, Any]:
             elif _DATE_ONLY_RE.match(vf_stripped):
                 fact["valid_from"] = f"{vf_stripped}T00:00:00Z"
         fact["supersedes_indices"] = _coerce_int_indices(fact.get("supersedes_indices"))
+        fact["entities"] = _coerce_entities(fact.get("entities"), max_entities=8)
+        fact["causal_parent_indices"] = _coerce_strict_int_indices(
+            fact.get("causal_parent_indices")
+        )
         cleaned_facts.append(fact)
 
     normalized["add"] = cleaned_facts

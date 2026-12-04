@@ -17,11 +17,13 @@ from memohub.config import Settings
 from memohub.core.buffer_worker import (
     ExtractionBufferWorker,
     _fact_md5,
+    extract_bounded_entities,
     merge_profile_entries,
 )
 from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
 from memohub.core.recall_assembler import assemble_recall_with_slots
+from memohub.core.rerank_client import RerankClient
 from memohub.core.slot_service import (
     _validate_subject_id,
     adapt_business_event,
@@ -31,18 +33,23 @@ from memohub.core.slot_service import (
     verify_webhook_signature,
 )
 from memohub.core.uri_projector import UriProjector, _is_canonical_personal_space
-from memohub.exceptions import InvalidInputError, WriteBlockedError
+from memohub.exceptions import ConfigurationError, InvalidInputError, WriteBlockedError
 from memohub.models import (
     AclEntry,
     AclGrantRequest,
     BusinessEventKind,
     BusinessEventRequest,
     BusinessEventResponse,
+    EntityRecord,
     ExtractStatus,
     FactType,
+    GraphNodeSummary,
+    GraphQueryResponse,
+    LinkType,
     MdSyncResponse,
     MemoryItem,
     MemoryLayer,
+    MemoryLink,
     MemoryRevision,
     MemorySlot,
     MemorySource,
@@ -72,7 +79,9 @@ from memohub.models import (
 )
 from memohub.storage.base import (
     StorageRepository,
+    compute_entity_owner_scope,
     eval_subject_erase_access,
+    normalize_restricted_uri_bucket,
     recall_filters_are_empty,
 )
 
@@ -103,13 +112,15 @@ class MemoHubEngine:
         guard: WriteGuard,
         router: ModelRouter,
         projector: UriProjector,
+        rerank_client: RerankClient | None = None,
     ) -> None:
         self.cfg = cfg
         self.repo = repo
         self.guard = guard
         self.router = router
         self.projector = projector
-        self.worker = ExtractionBufferWorker(cfg, repo, router, projector)
+        self.rerank_client = rerank_client
+        self.worker = ExtractionBufferWorker(cfg, repo, router, projector, guard=guard)
 
     async def start(self) -> None:
         """Start background extraction worker lifecycle."""
@@ -843,6 +854,15 @@ class MemoHubEngine:
         self, ctx: RequestContext, space_id: str, req: RecallRequest
     ) -> RecallResponse:
         t0 = time.perf_counter()
+        use_rerank = (
+            req.enable_rerank if req.enable_rerank is not None else self.cfg.enable_rerank
+        )
+        active_reranker: RerankClient | None = None
+        if use_rerank:
+            # Fail-fast configuration guard BEFORE any early return or timeout try/except block.
+            active_reranker = self.rerank_client or RerankClient(self.cfg)
+            active_reranker.validate_config()
+
         if req.subject_id is not None:
             profile_subject = _validate_subject_id(req.subject_id)
             slot_subject_filter: str | None = profile_subject
@@ -881,25 +901,43 @@ class MemoHubEngine:
                 truncated_count=0,
                 latency_ms=latency_ms,
                 degraded=False,
+                graph_expanded_count=0,
+                reranked=False,
             )
 
         timeout_s = max(self.cfg.recall_timeout_ms, 1) / 1000.0
+        candidate_cap = max(req.top_k * 2, 20)
+        seed_top_k = candidate_cap if use_rerank else req.top_k
 
-        async def _search() -> list[MemoryItem]:
+        async def _search() -> tuple[list[MemoryItem], list[tuple[MemoryItem, int, float]]]:
             query_vec = (await self.router.embed([req.query]))[0]
-            return await self.repo.hybrid_search(
+            seeds = await self.repo.hybrid_search(
                 ctx=ctx,
                 space_id=space_id,
                 query=req.query,
                 query_embedding=query_vec,
                 as_of=normalized_as_of,
                 uri_prefix=req.uri_prefix,
-                top_k=req.top_k,
+                top_k=seed_top_k,
                 filters=req.filters,
             )
+            expanded_neighbors: list[tuple[MemoryItem, int, float]] = []
+            if req.graph_hops in (1, 2) and seeds:
+                graph_seed_ids = [m.id for m in seeds[: req.top_k]]
+                expanded_neighbors = await self.repo.expand_graph_neighbors(
+                    ctx=ctx,
+                    space_id=space_id,
+                    seed_memory_ids=graph_seed_ids,
+                    hops=req.graph_hops,
+                    as_of=normalized_as_of,
+                    uri_prefix=req.uri_prefix,
+                    filters=req.filters,
+                    limit=candidate_cap,
+                )
+            return seeds, expanded_neighbors
 
         try:
-            raw_items = await asyncio.wait_for(_search(), timeout=timeout_s)
+            seed_items, neighbors = await asyncio.wait_for(_search(), timeout=timeout_s)
         except (TimeoutError, httpx.TimeoutException):
             selected_slots, _, used, _ = assemble_recall_with_slots(
                 profile, raw_slots, [], budget
@@ -921,10 +959,92 @@ class MemoHubEngine:
                 truncated_count=0,
                 latency_ms=latency_ms,
                 degraded=True,
+                graph_expanded_count=0,
+                reranked=False,
             )
 
+        if neighbors:
+            scored: dict[str, tuple[float, MemoryItem]] = {}
+            for rank, item in enumerate(seed_items, start=1):
+                scored[item.id] = (1.0 / (60.0 + rank), item)
+            for rank, (neighbor_item, hop_dist, weight) in enumerate(neighbors, start=1):
+                hop_factor = 0.65 if hop_dist == 1 else 0.35
+                n_score = (hop_factor * float(weight)) / (60.0 + rank)
+                existing = scored.get(neighbor_item.id)
+                if existing is None or n_score > existing[0]:
+                    scored[neighbor_item.id] = (n_score, neighbor_item)
+            fused_items = [
+                item
+                for _, item in sorted(
+                    scored.values(),
+                    key=lambda pair: (pair[0], _normalize_utc(pair[1].recorded_at), pair[1].id),
+                    reverse=True,
+                )
+            ]
+        else:
+            fused_items = list(seed_items)
+
+        non_rerank_limit = (
+            req.top_k + min(len(neighbors), req.top_k) if req.graph_hops > 0 else req.top_k
+        )
+        reranked = False
+        degraded = False
+        candidates: list[MemoryItem]
+        if use_rerank and active_reranker is not None and fused_items:
+            rerank_pool = fused_items[:candidate_cap]
+            rerank_cfg = getattr(active_reranker, "cfg", self.cfg)
+            rerank_timeout_s = float(
+                getattr(rerank_cfg, "rerank_timeout_s", self.cfg.rerank_timeout_s)
+            )
+            try:
+                ranked = await asyncio.wait_for(
+                    active_reranker.rerank(
+                        req.query,
+                        [m.text for m in rerank_pool],
+                        top_n=req.top_k,
+                    ),
+                    timeout=rerank_timeout_s,
+                )
+            except ConfigurationError:
+                raise
+            except (TimeoutError, httpx.HTTPError, RuntimeError) as exc:
+                err_msg = str(exc) or type(exc).__name__
+                for secret in (
+                    self.cfg.rerank_api_key.strip(),
+                    str(getattr(rerank_cfg, "rerank_api_key", "")).strip(),
+                ):
+                    if secret and secret in err_msg:
+                        err_msg = err_msg.replace(secret, "[REDACTED]")
+                logger.warning(
+                    "Rerank degraded for space=%s subject=%s (%s); "
+                    "preserving RRF+graph ranking",
+                    space_id,
+                    profile_subject,
+                    err_msg,
+                )
+                degraded = True
+                reranked = False
+                candidates = fused_items[:non_rerank_limit]
+            else:
+                reordered: list[MemoryItem] = []
+                seen_idx: set[int] = set()
+                for idx, _score in ranked:
+                    if 0 <= idx < len(rerank_pool) and idx not in seen_idx:
+                        seen_idx.add(idx)
+                        reordered.append(rerank_pool[idx])
+                candidates = reordered[: req.top_k]
+                reranked = True
+        else:
+            candidates = fused_items[:non_rerank_limit]
+
+        seed_id_set = {m.id for m in seed_items}
         selected_slots, selected_items, used, truncated = assemble_recall_with_slots(
-            profile, raw_slots, raw_items, budget
+            profile, raw_slots, candidates, budget
+        )
+        graph_expanded_count = (
+            sum(1 for item in selected_items if item.id not in seed_id_set)
+            if req.graph_hops > 0
+            else 0
         )
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return RecallResponse(
@@ -934,7 +1054,46 @@ class MemoHubEngine:
             used_tokens_estimate=used,
             truncated_count=truncated,
             latency_ms=latency_ms,
-            degraded=False,
+            degraded=degraded,
+            graph_expanded_count=graph_expanded_count,
+            reranked=reranked,
+        )
+
+    async def query_graph(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        entity: str | None = None,
+        memory_id: str | None = None,
+        hops: int = 1,
+        as_of: datetime | None = None,
+        limit: int = 50,
+    ) -> GraphQueryResponse:
+        """Query authorized relational light-graph subgraph with SQL ACL & bi-temporal as_of."""
+        if isinstance(hops, bool) or not isinstance(hops, int) or hops < 0 or hops > 2:
+            raise InvalidInputError(f"hops must be between 0 and 2, got {hops!r}")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 200:
+            raise InvalidInputError(f"limit must be between 1 and 200, got {limit!r}")
+
+        normalized_as_of = _normalize_utc(as_of) if as_of is not None else None
+        entity_name = entity.strip() if entity is not None else None
+        clean_memory_id = memory_id.strip() if memory_id is not None else None
+        entities, links, items = await self.repo.query_graph(
+            ctx,
+            space_id,
+            entity_name=entity_name,
+            memory_id=clean_memory_id,
+            hops=hops,
+            as_of=normalized_as_of,
+            limit=limit,
+        )
+        return GraphQueryResponse(
+            space_id=space_id,
+            hops=hops,
+            entities=entities,
+            links=links,
+            nodes=[GraphNodeSummary.from_memory_item(m) for m in items],
         )
 
     @staticmethod
@@ -1241,6 +1400,8 @@ class MemoHubEngine:
                     + counts["profiles"]
                     + counts.get("slots", 0)
                     + counts.get("reviews", 0)
+                    + counts.get("entities", 0)
+                    + counts.get("memory_links", 0)
                 )
                 > 0
             ):
@@ -1376,6 +1537,12 @@ class MemoHubEngine:
                 for s in (req.payload.get("source_ids") or [])
                 if isinstance(s, str) and s.strip()
             ]
+            raw_entities = req.payload.get("entities")
+            bounded_entity_names = (
+                [name for name, _ in extract_bounded_entities(raw_entities, self.guard)]
+                if isinstance(raw_entities, list)
+                else []
+            )
             normalized_payload: dict[str, Any] = {
                 "text": guarded_text,
                 "summary_l0": summary_l0,
@@ -1389,6 +1556,8 @@ class MemoHubEngine:
                 "source_ids": source_ids,
                 "reason": req.reason,
             }
+            if bounded_entity_names:
+                normalized_payload["entities"] = bounded_entity_names
             target_key = content_hash
             expected_version = None
         else:
@@ -1631,6 +1800,104 @@ class MemoHubEngine:
                 materialized_slot=materialized_slot,
                 schema_validator=schema_validator,
             )
+            if (
+                decided is not None
+                and decided.status == ReviewStatus.APPROVED
+                and rev.kind == ReviewKind.MEMORY_ITEM
+                and materialized_item is not None
+            ):
+                raw_entities = rev.payload.get("entities")
+                if isinstance(raw_entities, list) and raw_entities:
+                    bounded_entities = extract_bounded_entities(raw_entities, self.guard)
+                    if bounded_entities:
+                        entity_ctx = (
+                            ctx.model_copy(update={"agent_id": materialized_item.agent_id})
+                            if materialized_item.visibility == Visibility.AGENT
+                            else ctx
+                        )
+                        entity_uri = (
+                            normalize_restricted_uri_bucket(materialized_item.uri_path)
+                            if materialized_item.visibility == Visibility.RESTRICTED
+                            else materialized_item.uri_path
+                        )
+                        owner_scope = compute_entity_owner_scope(
+                            materialized_item.visibility,
+                            user_id=materialized_item.user_id,
+                            agent_id=materialized_item.agent_id,
+                            uri_path=entity_uri,
+                        )
+                        persisted_entities: list[EntityRecord] = []
+                        for display_name, canonical_name in bounded_entities:
+                            ent_rec = EntityRecord(
+                                tenant_id=ctx.tenant_id,
+                                space_id=space_id,
+                                visibility=materialized_item.visibility,
+                                owner_scope=owner_scope,
+                                user_id=materialized_item.user_id,
+                                agent_id=materialized_item.agent_id,
+                                uri_path=entity_uri,
+                                name=display_name,
+                                canonical_name=canonical_name,
+                                created_at=now,
+                                updated_at=now,
+                            )
+                            try:
+                                persisted = await self.repo.upsert_entity(entity_ctx, ent_rec)
+                            except PermissionError:
+                                logger.warning(
+                                    "Failed to materialize approved entity=%r for review=%s",
+                                    canonical_name,
+                                    review_id,
+                                )
+                                continue
+                            persisted_entities.append(persisted)
+
+                        if persisted_entities and materialized_embedding is not None:
+                            updated_item = materialized_item.model_copy(
+                                update={
+                                    "attrs": {
+                                        **materialized_item.attrs,
+                                        "entity_ids": [e.id for e in persisted_entities],
+                                        "entities": [
+                                            e.canonical_name for e in persisted_entities
+                                        ],
+                                    }
+                                }
+                            )
+                            try:
+                                await self.repo.upsert_memory(
+                                    entity_ctx, updated_item, materialized_embedding
+                                )
+                            except PermissionError:
+                                logger.warning(
+                                    "Could not attach entity_ids attrs to approved memory=%s",
+                                    materialized_item.id,
+                                )
+
+                        for ent in persisted_entities:
+                            peer_ids = await self.repo.find_recent_memories_for_entity(
+                                entity_ctx,
+                                space_id,
+                                ent.id,
+                                exclude_memory_id=materialized_item.id,
+                                limit=5,
+                            )
+                            for peer_id in peer_ids:
+                                if peer_id == materialized_item.id:
+                                    continue
+                                await self.repo.upsert_memory_link(
+                                    entity_ctx,
+                                    MemoryLink(
+                                        tenant_id=ctx.tenant_id,
+                                        space_id=space_id,
+                                        from_memory_id=materialized_item.id,
+                                        to_memory_id=peer_id,
+                                        link_type=LinkType.ENTITY_COOCCURRENCE,
+                                        entity_id=ent.id,
+                                        weight=1.0,
+                                        created_at=now,
+                                    ),
+                                )
             if decided is not None:
                 await self._refresh_personal_projection_if_needed(ctx, space_id, rev.subject_id)
             return decided

@@ -15,15 +15,19 @@ from datetime import UTC, datetime
 from typing import Any
 
 from memohub.config import Settings
+from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
 from memohub.core.slot_service import validate_slot_value
 from memohub.core.uri_projector import UriProjector, _is_canonical_personal_space
-from memohub.exceptions import InvalidInputError
+from memohub.exceptions import InvalidInputError, WriteBlockedError
 from memohub.models import (
+    EntityRecord,
     ExtractedFact,
     ExtractStatus,
+    LinkType,
     MemoryItem,
     MemoryLayer,
+    MemoryLink,
     MemorySlot,
     MemorySource,
     MemoryStatus,
@@ -39,7 +43,10 @@ from memohub.models import (
 )
 from memohub.storage.base import (
     StorageRepository,
+    compute_entity_owner_scope,
     effective_review_policy,
+    normalize_entity_name,
+    normalize_restricted_uri_bucket,
     requires_review,
 )
 
@@ -59,6 +66,47 @@ def _fact_md5(text: str) -> str:
     """Canonicalize fact text and compute its MD5 digest for L1 deduplication."""
     canonical = re.sub(r"\s+", " ", text.strip().lower())
     return hashlib.md5(canonical.encode("utf-8")).hexdigest()
+
+
+def extract_bounded_entities(
+    raw_entities: list[Any],
+    guard: WriteGuard,
+    *,
+    max_entities: int = 8,
+) -> list[tuple[str, str]]:
+    """Sanitize entity strings via WriteGuard, normalize, deduplicate, and bound to max 8."""
+    bounded: list[tuple[str, str]] = []
+    seen_canonical: set[str] = set()
+    for raw in raw_entities:
+        if not isinstance(raw, str):
+            continue
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        try:
+            guarded = guard.inspect_and_redact(stripped)
+        except WriteBlockedError:
+            continue
+        if guarded.trust_level == "untrusted":
+            continue
+        display = guarded.sanitized_text.strip()
+        if not display:
+            continue
+        canonical = normalize_entity_name(display)
+        if not canonical or canonical in seen_canonical:
+            continue
+        seen_canonical.add(canonical)
+        bounded.append((display, canonical))
+        if len(bounded) >= max_entities:
+            break
+    return bounded
+
+
+def _extract_bounded_entities(
+    fact: ExtractedFact, guard: WriteGuard
+) -> list[tuple[str, str]]:
+    """Sanitize, normalize, deduplicate, and cap extracted entities on a fact to 8."""
+    return extract_bounded_entities(fact.entities, guard, max_entities=8)
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -178,11 +226,13 @@ class ExtractionBufferWorker:
         repo: StorageRepository,
         router: ModelRouter,
         projector: UriProjector,
+        guard: WriteGuard | None = None,
     ) -> None:
         self.cfg = cfg
         self.repo = repo
         self.router = router
         self.projector = projector
+        self.guard = guard or WriteGuard(block_prompt_injection=cfg.block_prompt_injection)
         self._locks: dict[_BufferKey, tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
         self._erase_op_locks: dict[
             tuple[str, str], tuple[asyncio.AbstractEventLoop, asyncio.Lock]
@@ -745,6 +795,7 @@ class ExtractionBufferWorker:
                         else batch_valid_from
                     )
                     uri_path = _build_uri(space_id, item_user_id, fact, provisional_id, trusted)
+                    bounded_entities = _extract_bounded_entities(fact, self.guard)
                     mem_review = ReviewItem(
                         id=f"revq_{uuid.uuid4().hex[:12]}",
                         tenant_id=actor_ctx.tenant_id,
@@ -768,6 +819,7 @@ class ExtractionBufferWorker:
                             "source_ids": trusted_ids,
                             "extractor_model": extractor_model,
                             "prompt_version": self.cfg.prompt_version,
+                            "entities": [name for name, _ in bounded_entities],
                         },
                         submitted_by=actor_ctx.user_id,
                         submitted_agent_id=agent_id,
@@ -779,6 +831,7 @@ class ExtractionBufferWorker:
                 )
                 return 0, False
 
+            invalidated_by_idx: dict[int, MemoryItem] = {}
             for idx, valid_to_dt in invalidation_times.items():
                 target = index_to_item[idx]
                 invalidated = await self.repo.invalidate_memory(
@@ -787,7 +840,9 @@ class ExtractionBufferWorker:
                     valid_to=valid_to_dt,
                     reason="superseded_by_new_fact",
                 )
-                if not invalidated:
+                if invalidated:
+                    invalidated_by_idx[idx] = target
+                else:
                     logger.warning(
                         "Failed to invalidate memory=%s (write ACL denied or not active) "
                         "for tenant=%s space=%s user=%s",
@@ -823,6 +878,58 @@ class ExtractionBufferWorker:
                         if fact.valid_from is not None
                         else batch_valid_from
                     )
+                    item_uri = _build_uri(
+                        space_id, item_user_id, fact, memory_id, trusted
+                    )
+                    bounded_entities = _extract_bounded_entities(fact, self.guard)
+                    entity_uri = (
+                        normalize_restricted_uri_bucket(item_uri)
+                        if effective_visibility == Visibility.RESTRICTED
+                        else item_uri
+                    )
+                    owner_scope = compute_entity_owner_scope(
+                        effective_visibility,
+                        user_id=item_user_id,
+                        agent_id=agent_id,
+                        uri_path=entity_uri,
+                    )
+                    persisted_entities: list[EntityRecord] = []
+                    for display_name, canonical_name in bounded_entities:
+                        ent_rec = EntityRecord(
+                            tenant_id=actor_ctx.tenant_id,
+                            space_id=space_id,
+                            visibility=effective_visibility,
+                            owner_scope=owner_scope,
+                            user_id=item_user_id,
+                            agent_id=agent_id,
+                            uri_path=entity_uri,
+                            name=display_name,
+                            canonical_name=canonical_name,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                        try:
+                            persisted = await self.repo.upsert_entity(actor_ctx, ent_rec)
+                        except PermissionError:
+                            logger.warning(
+                                "Failed to upsert entity=%r (write ACL denied) "
+                                "for tenant=%s space=%s user=%s",
+                                canonical_name,
+                                actor_ctx.tenant_id,
+                                space_id,
+                                actor_ctx.user_id,
+                            )
+                            continue
+                        persisted_entities.append(persisted)
+
+                    item_attrs: dict[str, Any] = (
+                        {
+                            "entity_ids": [e.id for e in persisted_entities],
+                            "entities": [e.canonical_name for e in persisted_entities],
+                        }
+                        if persisted_entities
+                        else {}
+                    )
                     item = MemoryItem(
                         id=memory_id,
                         tenant_id=actor_ctx.tenant_id,
@@ -830,14 +937,13 @@ class ExtractionBufferWorker:
                         user_id=item_user_id,
                         agent_id=agent_id,
                         visibility=effective_visibility,
-                        uri_path=_build_uri(
-                            space_id, item_user_id, fact, memory_id, trusted
-                        ),
+                        uri_path=item_uri,
                         layer=MemoryLayer.L1_FACT,
                         fact_type=fact.fact_type,
                         text=cleaned_text,
                         summary_l0=fact.summary_l0.strip() or cleaned_text[:80],
                         content_hash=fact_hash,
+                        attrs=item_attrs,
                         valid_from=valid_from,
                         recorded_at=now,
                         mentioned_at=batch_valid_from,
@@ -850,6 +956,83 @@ class ExtractionBufferWorker:
                         version=1,
                     )
                     await self.repo.upsert_memory(actor_ctx, item, vec)
+
+                    for ent in persisted_entities:
+                        peer_ids = await self.repo.find_recent_memories_for_entity(
+                            actor_ctx,
+                            space_id,
+                            ent.id,
+                            exclude_memory_id=item.id,
+                            limit=5,
+                        )
+                        for peer_id in peer_ids:
+                            if peer_id == item.id:
+                                continue
+                            await self.repo.upsert_memory_link(
+                                actor_ctx,
+                                MemoryLink(
+                                    tenant_id=actor_ctx.tenant_id,
+                                    space_id=space_id,
+                                    from_memory_id=item.id,
+                                    to_memory_id=peer_id,
+                                    link_type=LinkType.ENTITY_COOCCURRENCE,
+                                    entity_id=ent.id,
+                                    weight=1.0,
+                                    created_at=now,
+                                ),
+                            )
+
+                    seen_causal_targets: set[str] = set()
+                    for raw_idx in fact.causal_parent_indices:
+                        if (
+                            isinstance(raw_idx, int)
+                            and not isinstance(raw_idx, bool)
+                            and raw_idx in index_to_item
+                        ):
+                            parent = index_to_item[raw_idx]
+                            if parent.id != item.id and parent.id not in seen_causal_targets:
+                                seen_causal_targets.add(parent.id)
+                                await self.repo.upsert_memory_link(
+                                    actor_ctx,
+                                    MemoryLink(
+                                        tenant_id=actor_ctx.tenant_id,
+                                        space_id=space_id,
+                                        from_memory_id=item.id,
+                                        to_memory_id=parent.id,
+                                        link_type=LinkType.CAUSAL,
+                                        entity_id="",
+                                        weight=1.0,
+                                        created_at=now,
+                                    ),
+                                )
+
+                    seen_supersedes_targets: set[str] = set()
+                    for raw_idx in fact.supersedes_indices:
+                        if (
+                            isinstance(raw_idx, int)
+                            and not isinstance(raw_idx, bool)
+                            and raw_idx in invalidated_by_idx
+                        ):
+                            old_item = invalidated_by_idx[raw_idx]
+                            if (
+                                old_item.id != item.id
+                                and old_item.id not in seen_supersedes_targets
+                            ):
+                                seen_supersedes_targets.add(old_item.id)
+                                await self.repo.upsert_memory_link(
+                                    actor_ctx,
+                                    MemoryLink(
+                                        tenant_id=actor_ctx.tenant_id,
+                                        space_id=space_id,
+                                        from_memory_id=item.id,
+                                        to_memory_id=old_item.id,
+                                        link_type=LinkType.SUPERSEDES,
+                                        entity_id="",
+                                        weight=1.0,
+                                        created_at=now,
+                                    ),
+                                )
+
                     written_count += 1
 
             if should_update_profile:

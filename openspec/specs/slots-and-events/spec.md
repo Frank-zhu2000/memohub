@@ -34,3 +34,10 @@
 #### Scenario: 原始字节 HMAC 验签与非法 UTF-8 载荷安全处置
 - **WHEN** 已配置 Webhook 密钥时，客户端分别发送错误签名请求、有效签名但含非法 UTF-8 字节 `b"\xff\xfe"` 的请求，以及有效签名的 `order` 事件
 - **THEN** 错误签名 MUST 返回 HTTP `401`，有效签名但非法 UTF-8 MUST 返回 HTTP `422`，合法签名事件 MUST 原子写入 L0 与对应 `order.<id>.*` 槽位并返回 HTTP `200`
+
+### Requirement: 审批驱动的槽位 CAS 应用与快照撤回协同
+由 `review_queue` 审批通过触发的 `slot_update` 写入 MUST 与直接 Slot API / 业务事件共享同一 CAS 乐观锁、`WriteGuard` 守卫与类型/Schema 校验路径；审批落库时 MUST 原子记录变更前快照（`previous_value`、`previous_version`、`applied_version`），并在 `retract` 时按同一 CAS 机制精确恢复旧值或失效（版本漂移返回 HTTP `409`）。
+
+#### Scenario: 审批驱动的槽位写入遵循 WriteGuard 与 Schema 校验
+- **WHEN** 某条待审 `slot_update` 提案包含违反目标槽位类型或包含 Prompt Injection 的建议值并触发审批
+- **THEN** 系统 MUST 拒绝落库至 `memory_slots` 并返回 HTTP `422`

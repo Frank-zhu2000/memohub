@@ -2,8 +2,8 @@
 
 ## 1. 独立 LLM Proxy 核心薄壳与 SSE/Fail-Open/SSRF 防护（TDD）
 
-- [ ] 1.1 在 `tests/test_v02_llm_proxy.py` 编写失败测试（RED）：覆盖 `ProxyConfig` 服务端上游白名单防 SSRF（合法白名单通过、非法主机抛 `ConfigurationError`、忽略客户端 `X-Upstream-URL`/`X-Target-URL` 头）、OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages` 非流式与 `stream=true` SSE 分块实时透传、多模态与 `tools` 原块零破坏、`<=200ms` 前置召回注入与超时 Fail-Open、MemoHub 离线 100% Fail-Open、`X-MemoHub-Bypass: 1` 跳过注入与抓取、流关闭后异步 `POST /retain`、`X-MemoHub-*` 身份覆写与剥离、上游 Key 与 `MEMOHUB_API_KEY` 双向零泄露及非法 JSON `422`。
-- [ ] 1.2 实现 `src/memohub/proxy/__init__.py`、`src/memohub/proxy/config.py`、`src/memohub/proxy/protocol.py` 与 `src/memohub/proxy/app.py`，严守薄壳 AST 边界（零 `memohub.core`/`memohub.storage`/DB 驱动导入，零 `.repo` 访问），运行 `$env:PYTHONUTF8=1; uv run pytest tests/test_v02_llm_proxy.py -v -W error` 确认全绿（GREEN）。
+- [x] 1.1 在 `tests/test_v02_llm_proxy.py` 编写失败测试（RED）：覆盖 `ProxyConfig` 服务端上游白名单防 SSRF（合法白名单通过、非法主机抛 `ConfigurationError`、忽略客户端 `X-Upstream-URL`/`X-Target-URL` 头）、OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages` 非流式与 `stream=true` SSE 分块实时透传、多模态与 `tools` 原块零破坏、`<=200ms` 前置召回注入与超时 Fail-Open、MemoHub 离线 100% Fail-Open、`X-MemoHub-Bypass: 1` 跳过注入与抓取、流关闭后异步 `POST /retain`、`X-MemoHub-*` 身份覆写与剥离、上游 Key 与 `MEMOHUB_API_KEY` 双向零泄露及非法 JSON `422`。
+- [x] 1.2 实现 `src/memohub/proxy/__init__.py`、`src/memohub/proxy/config.py`、`src/memohub/proxy/protocol.py` 与 `src/memohub/proxy/app.py`，严守薄壳 AST 边界（零 `memohub.core`/`memohub.storage`/DB 驱动导入，零 `.repo` 访问），运行 `$env:PYTHONUTF8=1; uv run pytest tests/test_v02_llm_proxy.py -v -W error` 确认全绿（GREEN）。
 
 ## 2. CLI `memohub proxy`、`.env.example` 与 Docker Compose `proxy` Profile（TDD）
 

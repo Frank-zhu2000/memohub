@@ -235,6 +235,11 @@ export function createMemoHubPlugin(options = {}) {
     }
     const resp = await fetchFn(`${cfg.baseUrl}${path}`, init);
     if (!resp.ok) {
+      try {
+        await resp.body?.cancel?.();
+      } catch {
+        // Ignore body cancel errors while releasing socket
+      }
       throw new Error(`MemoHub HTTP ${resp.status}`);
     }
     const rawText = (await resp.text()).trim();
@@ -245,31 +250,41 @@ export function createMemoHubPlugin(options = {}) {
   const plugin = {
     name: "memohub-memory",
 
-    async beforePrompt({ prompt = "", spaceId, userId } = {}) {
+    async beforePrompt(params = {}) {
       try {
+        const opts = params && typeof params === "object" ? params : {};
+        const { prompt = "", spaceId, userId } = opts;
         const targetSpace = cleanStr(spaceId, cfg.spaceId);
         const targetUser = cleanStr(userId, cfg.userId);
         const encSpace = encodeURIComponent(targetSpace);
         const encUser = encodeURIComponent(targetUser);
 
-        let profile = null;
-        try {
-          const profResp = await requestJson(
-            "GET",
-            `/v1/spaces/${encSpace}/profile/${encUser}`,
-            undefined,
-            targetUser,
-          );
-          if (profResp.data && typeof profResp.data === "object") {
-            profile = profResp.data;
+        const fetchProfile = async () => {
+          try {
+            const profResp = await requestJson(
+              "GET",
+              `/v1/spaces/${encSpace}/profile/${encUser}`,
+              undefined,
+              targetUser,
+            );
+            if (profResp.data && typeof profResp.data === "object") {
+              return profResp.data;
+            }
+          } catch (err) {
+            logDebug(cfg, err);
           }
-        } catch (err) {
-          logDebug(cfg, err);
-        }
+          return null;
+        };
 
-        let items = [];
         const cleanPrompt = typeof prompt === "string" ? prompt.trim() : "";
-        if (cleanPrompt && !cleanPrompt.startsWith("/") && cleanPrompt.length >= cfg.minPromptLen) {
+        const shouldRecall = Boolean(
+          cleanPrompt && !cleanPrompt.startsWith("/") && cleanPrompt.length >= cfg.minPromptLen,
+        );
+
+        const fetchRecall = async () => {
+          if (!shouldRecall) {
+            return [];
+          }
           try {
             const recallResp = await requestJson(
               "POST",
@@ -284,12 +299,15 @@ export function createMemoHubPlugin(options = {}) {
               targetUser,
             );
             if (recallResp.data && Array.isArray(recallResp.data.items)) {
-              items = recallResp.data.items;
+              return recallResp.data.items;
             }
           } catch (err) {
             logDebug(cfg, err);
           }
-        }
+          return [];
+        };
+
+        const [profile, items] = await Promise.all([fetchProfile(), fetchRecall()]);
 
         const blocks = [formatProfileBlock(profile), formatRecallBlock(items)].filter(Boolean);
         return {
@@ -303,15 +321,17 @@ export function createMemoHubPlugin(options = {}) {
       }
     },
 
-    async afterTurn({
-      userMessage = "",
-      assistantMessage = "",
-      messages = [],
-      sessionId = "",
-      spaceId,
-      userId,
-    } = {}) {
+    async afterTurn(params = {}) {
       try {
+        const opts = params && typeof params === "object" ? params : {};
+        const {
+          userMessage = "",
+          assistantMessage = "",
+          messages = [],
+          sessionId = "",
+          spaceId,
+          userId,
+        } = opts;
         const targetSpace = cleanStr(spaceId, cfg.spaceId);
         const targetUser = cleanStr(userId, cfg.userId);
         const turns = [];

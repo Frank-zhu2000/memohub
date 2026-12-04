@@ -7,12 +7,13 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 
+import anyio
 import httpx
 import uvicorn
 from fastapi import FastAPI, Request
@@ -57,6 +58,40 @@ _HOP_BY_HOP_HEADERS = frozenset(
     }
 )
 _SHUTDOWN_DRAIN_TIMEOUT_S = 2.0
+
+
+class _ManagedStreamingResponse(StreamingResponse):
+    """StreamingResponse ensuring shielded cleanup of body iterator and upstream resources."""
+
+    def __init__(
+        self,
+        content: Any,
+        *,
+        cleanup: Callable[[], Awaitable[None]],
+        status_code: int = 200,
+        headers: Mapping[str, str] | None = None,
+        media_type: str | None = None,
+    ) -> None:
+        super().__init__(
+            content,
+            status_code=status_code,
+            headers=headers,
+            media_type=media_type,
+        )
+        self._cleanup = cleanup
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                aclose = getattr(self.body_iterator, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
+                await self._cleanup()
 
 
 def _default_async_client(base_url: str, timeout_s: float) -> httpx.AsyncClient:
@@ -385,7 +420,8 @@ def create_proxy_app(
                     content={"detail": "Upstream LLM transport error"},
                 )
             except BaseException:
-                await client.aclose()
+                with anyio.CancelScope(shield=True):
+                    await client.aclose()
                 raise
 
             filtered_headers = _filter_response_headers(upstream_resp.headers)
@@ -398,7 +434,22 @@ def create_proxy_app(
                 else None
             )
 
+            resp_closed = False
+            client_closed = False
+
+            async def _close_upstream() -> None:
+                nonlocal resp_closed, client_closed
+                try:
+                    if not resp_closed:
+                        resp_closed = True
+                        await upstream_resp.aclose()
+                finally:
+                    if not client_closed:
+                        client_closed = True
+                        await client.aclose()
+
             async def _stream_body() -> AsyncIterator[bytes]:
+                stream_failed = False
                 try:
                     async for chunk in upstream_resp.aiter_bytes():
                         if chunk:
@@ -406,35 +457,39 @@ def create_proxy_app(
                                 accumulator.feed(chunk)
                             yield chunk
                 except httpx.HTTPError as exc:
+                    stream_failed = True
                     _debug_log(
                         cfg,
                         f"upstream stream read error ({type(exc).__name__}): {exc}",
                         redact_values,
                     )
+                except (asyncio.CancelledError, GeneratorExit):
+                    stream_failed = True
+                    raise
                 finally:
-                    try:
-                        await upstream_resp.aclose()
-                    finally:
-                        await client.aclose()
+                    with anyio.CancelScope(shield=True):
+                        await _close_upstream()
                     if accumulator is not None:
                         assistant_text = accumulator.finish()
-                        retain_content = build_retain_content(
-                            user_text, assistant_text, cfg.retain_max_chars
-                        )
-                        if retain_content:
-                            _spawn_background(
-                                _post_retain(
-                                    space_id=space_id,
-                                    user_id=user_id,
-                                    mh_headers=mh_headers,
-                                    content=retain_content,
-                                    provider=provider,
-                                    redact_values=redact_values,
-                                )
+                        if not (stream_failed and not assistant_text):
+                            retain_content = build_retain_content(
+                                user_text, assistant_text, cfg.retain_max_chars
                             )
+                            if retain_content:
+                                _spawn_background(
+                                    _post_retain(
+                                        space_id=space_id,
+                                        user_id=user_id,
+                                        mh_headers=mh_headers,
+                                        content=retain_content,
+                                        provider=provider,
+                                        redact_values=redact_values,
+                                    )
+                                )
 
-            return StreamingResponse(
+            return _ManagedStreamingResponse(
                 _stream_body(),
+                cleanup=_close_upstream,
                 status_code=upstream_resp.status_code,
                 headers=filtered_headers,
                 media_type=upstream_resp.headers.get("content-type"),

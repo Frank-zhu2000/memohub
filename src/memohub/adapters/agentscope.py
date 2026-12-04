@@ -338,9 +338,9 @@ class MemoHubAgentScopeMemory:
         *,
         visibility: str,
         metadata: dict[str, Any] | None,
-        thinking: str = "",
+        thinking: str | None = "",
     ) -> dict[str, Any] | None:
-        clean_thinking = thinking.strip()
+        clean_thinking = thinking.strip() if isinstance(thinking, str) else ""
         effective_lines = list(lines)
         if not effective_lines and clean_thinking:
             effective_lines = [clean_thinking]
@@ -434,23 +434,23 @@ class MemoHubAgentScopeMemory:
 
     async def record_to_memory(
         self,
-        thinking: str = "",
+        thinking: str | None = "",
         content: Any = None,
         *,
         visibility: str = "private",
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Submit bounded agent memory notes to POST /v1/spaces/{space_id}/retain."""
-        payload = self._build_retain_payload(
-            _extract_message_lines(content),
-            visibility=visibility,
-            metadata=metadata,
-            thinking=thinking,
-        )
-        if payload is None:
-            return {"retained": False}
-        path = f"/v1/spaces/{_quote_segment(self.config.space_id)}/retain"
         try:
+            payload = self._build_retain_payload(
+                _extract_message_lines(content),
+                visibility=visibility,
+                metadata=metadata,
+                thinking=thinking,
+            )
+            if payload is None:
+                return {"retained": False}
+            path = f"/v1/spaces/{_quote_segment(self.config.space_id)}/retain"
             data = await self._request_async("POST", path, payload)
             return {**data, "retained": True}
         except Exception as exc:
@@ -466,17 +466,17 @@ class MemoHubAgentScopeMemory:
         as_of: str | None = None,
     ) -> list[dict[str, Any]]:
         """Query POST /v1/spaces/{space_id}/recall and return recalled memory items."""
-        query = _extract_query_text(keywords)
-        if not query:
-            return []
-        path = f"/v1/spaces/{_quote_segment(self.config.space_id)}/recall"
-        payload = self._build_recall_payload(
-            query,
-            limit=limit,
-            include_profile=include_profile,
-            as_of=as_of,
-        )
         try:
+            query = _extract_query_text(keywords)
+            if not query:
+                return []
+            path = f"/v1/spaces/{_quote_segment(self.config.space_id)}/recall"
+            payload = self._build_recall_payload(
+                query,
+                limit=limit,
+                include_profile=include_profile,
+                as_of=as_of,
+            )
             data = await self._request_async("POST", path, payload)
             items = data.get("items")
             if not isinstance(items, list):
@@ -509,17 +509,17 @@ class MemoHubAgentScopeMemory:
         as_of: str | None = None,
     ) -> str:
         """AgentScope LongTermMemoryBase.retrieve adapter returning formatted context string."""
-        query = _extract_query_text(msg)
-        if not query:
-            return ""
-        path = f"/v1/spaces/{_quote_segment(self.config.space_id)}/recall"
-        payload = self._build_recall_payload(
-            query,
-            limit=limit,
-            include_profile=include_profile,
-            as_of=as_of,
-        )
         try:
+            query = _extract_query_text(msg)
+            if not query:
+                return ""
+            path = f"/v1/spaces/{_quote_segment(self.config.space_id)}/recall"
+            payload = self._build_recall_payload(
+                query,
+                limit=limit,
+                include_profile=include_profile,
+                as_of=as_of,
+            )
             data = await self._request_async("POST", path, payload)
             return _format_profile_and_recall(data, include_profile=include_profile)
         except Exception as exc:
@@ -528,12 +528,13 @@ class MemoHubAgentScopeMemory:
 
     async def get_profile(self, subject_id: str | None = None) -> dict[str, Any]:
         """Fetch user dual-layer profile from GET /v1/spaces/{space_id}/profile/{subject_id}."""
-        target_subject = (subject_id or self.config.user_id).strip() or self.config.user_id
-        path = (
-            f"/v1/spaces/{_quote_segment(self.config.space_id)}"
-            f"/profile/{_quote_segment(target_subject)}"
-        )
         try:
+            raw_subject = subject_id if isinstance(subject_id, str) else ""
+            target_subject = raw_subject.strip() or self.config.user_id
+            path = (
+                f"/v1/spaces/{_quote_segment(self.config.space_id)}"
+                f"/profile/{_quote_segment(target_subject)}"
+            )
             return await self._request_async("GET", path)
         except Exception as exc:
             self._handle_error("profile", exc)
@@ -547,15 +548,15 @@ class MemoHubAgentScopeMemory:
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Synchronous retain wrapper using httpx.Client (safe inside or outside event loops)."""
-        payload = self._build_retain_payload(
-            _extract_message_lines(msgs),
-            visibility=visibility,
-            metadata=metadata,
-        )
-        if payload is None:
-            return {"retained": False}
-        path = f"/v1/spaces/{_quote_segment(self.config.space_id)}/retain"
         try:
+            payload = self._build_retain_payload(
+                _extract_message_lines(msgs),
+                visibility=visibility,
+                metadata=metadata,
+            )
+            if payload is None:
+                return {"retained": False}
+            path = f"/v1/spaces/{_quote_segment(self.config.space_id)}/retain"
             data = self._request_sync("POST", path, payload)
             return {**data, "retained": True}
         except Exception as exc:
@@ -571,17 +572,17 @@ class MemoHubAgentScopeMemory:
         as_of: str | None = None,
     ) -> str:
         """Synchronous retrieve wrapper using httpx.Client (safe inside or outside event loops)."""
-        query = _extract_query_text(msg)
-        if not query:
-            return ""
-        path = f"/v1/spaces/{_quote_segment(self.config.space_id)}/recall"
-        payload = self._build_recall_payload(
-            query,
-            limit=limit,
-            include_profile=include_profile,
-            as_of=as_of,
-        )
         try:
+            query = _extract_query_text(msg)
+            if not query:
+                return ""
+            path = f"/v1/spaces/{_quote_segment(self.config.space_id)}/recall"
+            payload = self._build_recall_payload(
+                query,
+                limit=limit,
+                include_profile=include_profile,
+                as_of=as_of,
+            )
             data = self._request_sync("POST", path, payload)
             return _format_profile_and_recall(data, include_profile=include_profile)
         except Exception as exc:

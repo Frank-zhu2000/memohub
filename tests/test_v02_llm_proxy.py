@@ -158,6 +158,17 @@ def test_proxy_config_from_env_and_ssrf_allowlist(monkeypatch: pytest.MonkeyPatc
         ProxyConfig(upstream_timeout_s=0.0).validate_upstreams()
 
 
+def test_proxy_config_rejects_memohub_url_embedded_userinfo() -> None:
+    """memohub_url MUST reject embedded userinfo credentials without echoing secrets."""
+    cfg = ProxyConfig(memohub_url="http://svc:secret-pass@127.0.0.1:8765")
+    with pytest.raises(ConfigurationError, match="memohub_url") as exc_info:
+        cfg.validate_upstreams()
+    assert "secret-pass" not in str(exc_info.value)
+    with pytest.raises(ConfigurationError) as app_exc:
+        create_proxy_app(cfg)
+    assert "secret-pass" not in str(app_exc.value)
+
+
 # ==================== 2. Pure Protocol Helpers ====================
 
 
@@ -320,6 +331,45 @@ def test_protocol_extract_format_inject_and_bounded_sse() -> None:
     assert len(built) <= 50
     assert built.startswith("user: ")
     assert build_retain_content("仅用户提问", "", max_chars=100) == "user: 仅用户提问"
+
+
+def test_bounded_sse_accumulator_caps_giant_newline_free_line_and_recovers() -> None:
+    """BoundedSseTextAccumulator caps per-line buffer memory and recovers after oversized lines."""
+    acc = BoundedSseTextAccumulator("openai", max_chars=200)
+    assert acc._max_line_chars == max(200 * 8, 65_536)
+
+    # 1. Giant newline-free payload MUST NOT grow _line_buf past _max_line_chars
+    acc.feed(b"x" * 200_000)
+    assert len(acc._line_buf) <= acc._max_line_chars
+    assert acc._discarding_line is True
+
+    # Additional newline-free chunks continue to be dropped without buffering
+    acc.feed(b"y" * 50_000)
+    assert len(acc._line_buf) <= acc._max_line_chars
+
+    # 2. Arrival of '\n' exits discard mode and parses subsequent valid SSE events cleanly
+    acc.feed(
+        b"discard-tail\n"
+        + 'data: {"choices":[{"delta":{"content":"恢复正常"}}]}\n\n'.encode()
+    )
+    assert len(acc._line_buf) <= acc._max_line_chars
+
+    # 3. Single chunk containing an oversized complete line followed by a valid SSE event
+    acc.feed(
+        b"z" * 100_000
+        + b"\n"
+        + 'data: {"choices":[{"delta":{"content":"继续解析"}}]}\n\n'.encode()
+    )
+    assert len(acc._line_buf) <= acc._max_line_chars
+
+    # 4. Valid line followed by an oversized trailing fragment without newline
+    acc.feed(
+        b'data: {"choices":[{"delta":{"content":"!"}}]}\n'
+        + b"w" * 100_000
+    )
+    assert len(acc._line_buf) <= acc._max_line_chars
+    assert acc._discarding_line is True
+    assert acc.finish() == "恢复正常继续解析!"
 
 
 # ==================== 3. Non-Streaming, 422, Identity & Secret Isolation ====================
@@ -744,6 +794,200 @@ async def test_proxy_sse_streaming_zero_buffering_and_post_close_retain(
     assert retain_bodies[0]["metadata"] == {"harness": "llm-proxy", "provider": provider}
 
 
+class _CheckpointAsyncByteStream(httpx.AsyncByteStream):
+    """Async byte stream whose aclose() yields to the event loop like real socket teardown."""
+
+    def __init__(self, iterator_factory: Any) -> None:
+        self._iterator_factory = iterator_factory
+        self.closed = False
+        self.close_count = 0
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        async for chunk in self._iterator_factory():
+            yield chunk
+
+    async def aclose(self) -> None:
+        await asyncio.sleep(0)
+        self.closed = True
+        self.close_count += 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "abort_mode",
+    ["pre_iteration_start_error", "mid_stream_send_error", "mid_stream_disconnect"],
+)
+async def test_proxy_streaming_closes_upstream_and_client_on_abort_or_disconnect(
+    abort_mode: str,
+) -> None:
+    """Upstream stream & AsyncClient MUST both close on pre-iteration abort or client disconnect."""
+    release_chunk2 = asyncio.Event()
+    chunk1 = 'data: {"id":"1","choices":[{"delta":{"content":"首块"}}]}\n\n'.encode()
+    chunk2 = 'data: {"id":"1","choices":[{"delta":{"content":"次块"}}]}\n\n'.encode()
+    streams: list[_CheckpointAsyncByteStream] = []
+    created_clients: list[httpx.AsyncClient] = []
+    retain_bodies: list[dict[str, Any]] = []
+
+    def upstream_handler(_request: httpx.Request) -> httpx.Response:
+        async def _gen() -> AsyncIterator[bytes]:
+            yield chunk1
+            await release_chunk2.wait()
+            yield chunk2
+
+        stream = _CheckpointAsyncByteStream(_gen)
+        streams.append(stream)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream; charset=utf-8"},
+            stream=stream,
+        )
+
+    def memohub_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/retain"):
+            retain_bodies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(202, json={"operation_id": "op-1"})
+        return httpx.Response(200, json={"items": []})
+
+    def make_upstream_client(timeout_s: float) -> httpx.AsyncClient:
+        client = httpx.AsyncClient(
+            transport=httpx.MockTransport(upstream_handler), timeout=timeout_s
+        )
+        created_clients.append(client)
+        return client
+
+    app = create_proxy_app(
+        ProxyConfig(retain_max_chars=4000),
+        upstream_client_factory=make_upstream_client,
+        memohub_client_factory=lambda t: httpx.AsyncClient(
+            transport=httpx.MockTransport(memohub_handler), timeout=t
+        ),
+    )
+
+    req_body = json.dumps(
+        {
+            "model": "test-model",
+            "stream": True,
+            "messages": [{"role": "user", "content": "测试流式断开清理"}],
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    body_sent = False
+    disconnect_event = asyncio.Event()
+    body_chunks_seen = 0
+
+    async def receive() -> dict[str, Any]:
+        nonlocal body_sent
+        if not body_sent:
+            body_sent = True
+            return {"type": "http.request", "body": req_body, "more_body": False}
+        await disconnect_event.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal body_chunks_seen
+        if abort_mode == "pre_iteration_start_error" and message["type"] == "http.response.start":
+            raise OSError("client closed before response headers")
+        if message["type"] == "http.response.body":
+            body_chunks_seen += 1
+            if abort_mode == "mid_stream_send_error" and body_chunks_seen == 1:
+                raise OSError("broken pipe after chunk 1")
+            if abort_mode == "mid_stream_disconnect" and body_chunks_seen == 1:
+                disconnect_event.set()
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/chat/completions",
+        "raw_path": b"/v1/chat/completions",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 8767),
+    }
+
+    try:
+        if abort_mode in {"pre_iteration_start_error", "mid_stream_send_error"}:
+            with pytest.raises((OSError, BaseExceptionGroup)):
+                await asyncio.wait_for(app(scope, receive, send), timeout=2.0)
+        else:
+            await asyncio.wait_for(app(scope, receive, send), timeout=2.0)
+    finally:
+        release_chunk2.set()
+        disconnect_event.set()
+
+    await _drain_background_tasks(app)
+    assert len(streams) == 1
+    assert len(created_clients) == 1
+    assert streams[0].closed is True
+    assert streams[0].close_count == 1
+    assert created_clients[0].is_closed is True
+    if abort_mode == "pre_iteration_start_error":
+        assert retain_bodies == []
+
+
+@pytest.mark.asyncio
+async def test_proxy_streaming_read_error_with_zero_output_skips_retain() -> None:
+    """Upstream stream ReadError before any assistant text MUST NOT trigger POST /retain."""
+    streams: list[_CheckpointAsyncByteStream] = []
+    created_clients: list[httpx.AsyncClient] = []
+    retain_bodies: list[dict[str, Any]] = []
+
+    def upstream_handler(_request: httpx.Request) -> httpx.Response:
+        async def _gen() -> AsyncIterator[bytes]:
+            yield b": keep-alive\n\n"
+            raise httpx.ReadError("upstream reset mid-stream")
+
+        stream = _CheckpointAsyncByteStream(_gen)
+        streams.append(stream)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream; charset=utf-8"},
+            stream=stream,
+        )
+
+    def memohub_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/retain"):
+            retain_bodies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(202, json={"operation_id": "op-err"})
+        return httpx.Response(200, json={"items": []})
+
+    def make_upstream_client(timeout_s: float) -> httpx.AsyncClient:
+        client = httpx.AsyncClient(
+            transport=httpx.MockTransport(upstream_handler), timeout=timeout_s
+        )
+        created_clients.append(client)
+        return client
+
+    app = create_proxy_app(
+        ProxyConfig(retain_max_chars=4000),
+        upstream_client_factory=make_upstream_client,
+        memohub_client_factory=lambda t: httpx.AsyncClient(
+            transport=httpx.MockTransport(memohub_handler), timeout=t
+        ),
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://proxy.local"
+    ) as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "stream": True,
+                "messages": [{"role": "user", "content": "流式断连不应 retain"}],
+            },
+        )
+        assert resp.status_code == 200
+
+    await _drain_background_tasks(app)
+    assert streams[0].closed is True
+    assert created_clients[0].is_closed is True
+    assert retain_bodies == []
+
+
 # ==================== 5. 100% Fail-Open, Bypass & Redacted 502 ====================
 
 
@@ -1078,8 +1322,7 @@ def test_proxy_package_obeys_thin_shell_ast_boundary() -> None:
         "jieba",
     )
     for py_file in py_files:
-        rel_parts = py_file.relative_to(REPO_ROOT / "src").with_suffix("").parts
-        pkg_parts = rel_parts[:-1] if rel_parts[-1] != "__init__" else rel_parts[:-1]
+        pkg_parts = py_file.relative_to(REPO_ROOT / "src").parent.parts
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
             if isinstance(node, (ast.Import, ast.ImportFrom)):

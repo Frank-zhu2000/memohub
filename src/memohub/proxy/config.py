@@ -182,7 +182,7 @@ class ProxyConfig:
         self.anthropic_upstream = self.anthropic_upstream.strip().rstrip("/")
         self.allowed_upstream_hosts = parse_allowed_hosts(self.allowed_upstream_hosts)
 
-        _validate_http_url(self.memohub_url, "memohub_url", forbid_userinfo=False)
+        _validate_http_url(self.memohub_url, "memohub_url", forbid_userinfo=True)
         openai_parts = _validate_http_url(
             self.openai_upstream, "openai_upstream", forbid_userinfo=True
         )

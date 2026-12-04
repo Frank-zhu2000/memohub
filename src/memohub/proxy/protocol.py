@@ -189,8 +189,10 @@ class BoundedSseTextAccumulator:
     def __init__(self, provider: Literal["openai", "anthropic"], max_chars: int) -> None:
         self._provider: Literal["openai", "anthropic"] = provider
         self._max_chars = max(0, max_chars)
+        self._max_line_chars = max(self._max_chars * 8, 65_536)
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._line_buf = ""
+        self._discarding_line = False
         self._parts: list[str] = []
         self._collected_len = 0
 
@@ -248,34 +250,77 @@ class BoundedSseTextAccumulator:
                 if isinstance(delta_text, str):
                     self._append(delta_text)
 
+    def _feed_text(self, text: str) -> None:
+        if self._discarding_line:
+            nl_idx = text.find("\n")
+            if nl_idx == -1:
+                return
+            text = text[nl_idx + 1 :]
+            self._discarding_line = False
+            self._line_buf = ""
+            if not text:
+                return
+
+        if "\n" not in text:
+            if len(self._line_buf) + len(text) > self._max_line_chars:
+                self._line_buf = ""
+                self._discarding_line = True
+            else:
+                self._line_buf += text
+            return
+
+        parts = text.split("\n")
+        first_len = len(self._line_buf) + len(parts[0])
+        if first_len <= self._max_line_chars:
+            first_line = self._line_buf + parts[0] if self._line_buf else parts[0]
+            self._line_buf = ""
+            self._process_line(first_line)
+            if self._collected_len >= self._max_chars:
+                self._discarding_line = False
+                return
+        else:
+            self._line_buf = ""
+
+        for line in parts[1:-1]:
+            if len(line) <= self._max_line_chars:
+                self._process_line(line)
+                if self._collected_len >= self._max_chars:
+                    self._line_buf = ""
+                    self._discarding_line = False
+                    return
+
+        remainder = parts[-1]
+        if len(remainder) > self._max_line_chars:
+            self._line_buf = ""
+            self._discarding_line = True
+        else:
+            self._line_buf = remainder
+
     def feed(self, chunk: bytes) -> None:
         """Feed raw SSE bytes incrementally without buffering full response bodies."""
         if not chunk or self._collected_len >= self._max_chars:
             self._line_buf = ""
+            self._discarding_line = False
             return
         decoded = self._decoder.decode(chunk, final=False)
         if not decoded:
             return
-        self._line_buf += decoded
-        while "\n" in self._line_buf:
-            line, self._line_buf = self._line_buf.split("\n", 1)
-            self._process_line(line)
-            if self._collected_len >= self._max_chars:
-                self._line_buf = ""
-                return
+        self._feed_text(decoded)
 
     def finish(self) -> str:
         """Flush any trailing UTF-8 bytes/line and return bounded assistant text."""
         if self._collected_len < self._max_chars:
             tail = self._decoder.decode(b"", final=True)
             if tail:
-                self._line_buf += tail
-            if self._line_buf:
-                for line in self._line_buf.split("\n"):
-                    self._process_line(line)
-                    if self._collected_len >= self._max_chars:
-                        break
+                self._feed_text(tail)
+            if (
+                not self._discarding_line
+                and self._line_buf
+                and len(self._line_buf) <= self._max_line_chars
+            ):
+                self._process_line(self._line_buf)
         self._line_buf = ""
+        self._discarding_line = False
         return "".join(self._parts).strip()[: self._max_chars]
 
 

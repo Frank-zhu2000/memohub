@@ -122,7 +122,7 @@ def _read_event_payload() -> dict[str, Any] | None:
     raw = ""
     if len(sys.argv) >= 2 and sys.argv[1].strip():
         raw = sys.argv[1].strip()
-    elif sys.stdin is not None:
+    elif sys.stdin is not None and not sys.stdin.isatty():
         raw = sys.stdin.read().strip()
     if not raw:
         return None

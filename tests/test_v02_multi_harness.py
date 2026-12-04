@@ -650,6 +650,28 @@ def test_codex_notify_subprocess_argv_stdin_and_fail_open() -> None:
     assert res_dbg.stderr.strip() != ""
 
 
+def test_codex_notify_skips_interactive_tty_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Codex notify invoked with no args on an interactive TTY must NOT block reading stdin."""
+    import importlib.util
+
+    script_path = CODEX_DIR / "scripts" / "memohub_codex_notify.py"
+    spec = importlib.util.spec_from_file_location("codex_notify_under_test", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class _FakeTtyStdin:
+        def isatty(self) -> bool:
+            return True
+
+        def read(self) -> str:
+            raise AssertionError("Must not call stdin.read() on an interactive TTY")
+
+    monkeypatch.setattr(sys, "argv", [str(script_path)])
+    monkeypatch.setattr(sys, "stdin", _FakeTtyStdin())
+    assert mod._read_event_payload() is None
+
+
 # ==================== 3. OpenCode Native ESM Plugin ====================
 
 
@@ -784,6 +806,66 @@ assert.deepEqual(offRet, { retained: false });
 const offSysOut = { system: ["Keep intact"] };
 await offline["experimental.chat.system.transform"]({ prompt: "离线测试" }, offSysOut);
 assert.deepEqual(offSysOut.system, ["Keep intact"]);
+
+// Null params must NEVER throw and return safe Fail-Open results
+const nullOnlineBp = await plugin.beforePrompt(null);
+assert.equal(Array.isArray(nullOnlineBp.items), true);
+assert.equal(nullOnlineBp.items.length, 0);
+const nullOnlineRet = await plugin.afterTurn(null);
+assert.deepEqual(nullOnlineRet, { retained: false });
+const nullOfflineBp = await offline.beforePrompt(null);
+assert.deepEqual(nullOfflineBp, { additionalContext: "", profile: null, items: [] });
+const nullOfflineRet = await offline.afterTurn(null);
+assert.deepEqual(nullOfflineRet, { retained: false });
+
+// Concurrency: beforePrompt executes /profile and /recall in parallel (maxInFlight === 2)
+let inFlight = 0;
+let maxInFlight = 0;
+const concurrentPlugin = mod.createMemoHubPlugin({
+  baseUrl: "http://127.0.0.1:8765",
+  timeoutMs: 1000,
+  fetchImpl: async (url) => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    inFlight -= 1;
+    if (String(url).includes("/profile/")) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ static_facts: ["并行画像"], dynamic_context: [] }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ items: [{ uri_path: "mem://c", text: "并行召回" }] }),
+    };
+  },
+});
+const concRes = await concurrentPlugin.beforePrompt({ prompt: "验证并发请求" });
+assert.equal(maxInFlight, 2);
+assert.ok(concRes.additionalContext.includes("并行画像"));
+assert.ok(concRes.additionalContext.includes("并行召回"));
+
+// Non-OK HTTP response cancels resp.body to avoid Undici socket leaks
+let cancelCalls = 0;
+const errorBodyPlugin = mod.createMemoHubPlugin({
+  baseUrl: "http://127.0.0.1:8765",
+  timeoutMs: 1000,
+  fetchImpl: async () => ({
+    ok: false,
+    status: 503,
+    body: {
+      cancel: async () => {
+        cancelCalls += 1;
+      },
+    },
+  }),
+});
+const errBp = await errorBodyPlugin.beforePrompt({ prompt: "服务端错误测试" });
+assert.deepEqual(errBp, { additionalContext: "", profile: null, items: [] });
+assert.equal(cancelCalls, 2);
 
 console.log("OPENCODE_ESM_OK");
 """
@@ -1030,6 +1112,73 @@ async def test_agentscope_fail_open_strict_and_secret_redaction() -> None:
     with pytest.raises(RuntimeError) as exc_sync:
         mem_strict.retrieve_sync("严格模式同步召回")
     assert secret_key not in str(exc_sync.value)
+
+
+@pytest.mark.asyncio
+async def test_agentscope_fail_open_guards_none_thinking_and_hostile_msg() -> None:
+    """record_to_memory(thinking=None) succeeds and hostile duck-typed Msgs obey fail_open=True."""
+    from memohub.adapters import AgentScopeMemoryConfig, MemoHubAgentScopeMemory
+
+    captured: list[httpx.Request] = []
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        if request.url.path.endswith("/retain"):
+            return httpx.Response(202, json={"operation_id": "op_none_thinking"})
+        return httpx.Response(200, json={"items": []})
+
+    class _HostileMsg:
+        def get_text_content(self) -> str:
+            raise RuntimeError("hostile duck msg failed")
+
+    mem_open = MemoHubAgentScopeMemory(
+        AgentScopeMemoryConfig(api_key="mh-hostile-secret", fail_open=True),
+        async_client_factory=lambda t: httpx.AsyncClient(
+            transport=httpx.MockTransport(ok_handler), timeout=t
+        ),
+        sync_client_factory=lambda t: httpx.Client(
+            transport=httpx.MockTransport(ok_handler), timeout=t
+        ),
+    )
+
+    # 1. thinking=None must NOT crash and should retain normally
+    res_none = await mem_open.record_to_memory(thinking=None, content="允许 thinking 为 None")
+    assert res_none["retained"] is True
+    assert res_none["operation_id"] == "op_none_thinking"
+    retained_body = json.loads(captured[-1].content.decode("utf-8"))
+    assert "允许 thinking 为 None" in retained_body["content"]
+    assert "thinking" not in retained_body["metadata"]
+
+    # 2. Hostile duck-typed Msg whose get_text_content() raises MUST be guarded by fail_open=True
+    hostile = _HostileMsg()
+    res_rec_mem = await mem_open.record_to_memory(content=hostile)
+    assert res_rec_mem["retained"] is False
+    assert "error" in res_rec_mem
+
+    res_rec = await mem_open.record(hostile)
+    assert res_rec["retained"] is False
+    assert "error" in res_rec
+
+    assert await mem_open.retrieve_from_memory(hostile) == []  # type: ignore[arg-type]
+    assert await mem_open.retrieve(hostile) == ""
+
+    res_sync = mem_open.record_sync(hostile)
+    assert res_sync["retained"] is False
+    assert "error" in res_sync
+    assert mem_open.retrieve_sync(hostile) == ""
+
+    # 3. With fail_open=False, hostile Msg raises RuntimeError
+    mem_strict = MemoHubAgentScopeMemory(
+        AgentScopeMemoryConfig(api_key="mh-hostile-secret", fail_open=False),
+        async_client_factory=lambda t: httpx.AsyncClient(
+            transport=httpx.MockTransport(ok_handler), timeout=t
+        ),
+        sync_client_factory=lambda t: httpx.Client(
+            transport=httpx.MockTransport(ok_handler), timeout=t
+        ),
+    )
+    with pytest.raises(RuntimeError, match="hostile duck msg failed"):
+        await mem_strict.record(hostile)
 
 
 @pytest.mark.asyncio

@@ -695,6 +695,23 @@ def test_cli_proxy_check_only_ssrf_rejection_redaction_and_launch(
     for secret in (embedded_pw, proxy_secret, core_secret, llm_secret, emb_secret):
         assert secret not in (out_bad.out + out_bad.err)
 
+    # 3b. Embedded userinfo credentials in --memohub-url -> exit 2 without echoing secret
+    memohub_pw = "secret-pass"
+    rc_bad_mh_url = cli.main(
+        [
+            "proxy",
+            "--memohub-url",
+            f"http://svc:{memohub_pw}@127.0.0.1:8765",
+            "--check-only",
+        ]
+    )
+    assert rc_bad_mh_url == 2
+    out_bad_mh = capsys.readouterr()
+    assert "Error:" in out_bad_mh.err
+    assert "memohub_url" in out_bad_mh.err
+    for secret in (memohub_pw, proxy_secret, core_secret, llm_secret, emb_secret):
+        assert secret not in (out_bad_mh.out + out_bad_mh.err)
+
     # 4. Launch mode invokes uvicorn.run with validated FastAPI app & overrides
     uvicorn_runs: list[tuple[Any, str, int, bool]] = []
 

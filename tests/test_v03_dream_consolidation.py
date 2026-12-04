@@ -1217,3 +1217,351 @@ async def test_dream_background_scheduler_disabled_by_default_and_clean_start_st
         assert engine_on.dream_worker._task is None
     finally:
         await repo_on.close()
+
+
+async def test_buffer_worker_ignores_l2_observations_in_context_and_hash_dedup(
+    tmp_path: Path,
+) -> None:
+    """Important #2: BufferWorker never exposes L2_observation in [1]..[N] or reinforces it."""
+    engine, repo, router, _ = _build_engine(tmp_path, db_name="buf_l1_only.db")
+    await repo.init_schema()
+    alice = RequestContext(tenant_id="t_buf", user_id="alice", agent_id="claude", roles=["owner"])
+    try:
+        for text in (
+            "Alice 使用 uv 管理所有 Python 依赖",
+            "Alice 使用 ruff 检查代码质量",
+            "Alice 使用 pytest -W error 跑全量回归",
+        ):
+            await engine.retain(alice, "personal:alice", RetainRequest(content=text))
+        assert await engine.flush_buffer(alice, "personal:alice", "alice") == 3
+
+        dream_res = await engine.run_dream(alice, "personal:alice", DreamRequest(min_facts=3))
+        assert dream_res.observations_created == 1
+        obs_id = dream_res.buckets[0].observation_id
+        assert obs_id is not None
+        obs = await engine.get_memory(alice, obs_id)
+        assert obs is not None
+        orig_obs_proof = obs.proof_count
+
+        # Retain text IDENTICAL to the consolidated L2_observation text and flush!
+        router.extract_calls.clear()
+        await engine.retain(alice, "personal:alice", RetainRequest(content=obs.text))
+        assert await engine.flush_buffer(alice, "personal:alice", "alice") == 1
+
+        # 1. Extraction prompt's existing [1]..[N] list MUST contain ONLY the 3 L1 facts
+        assert len(router.extract_calls) == 1
+        _, existing_indexed = router.extract_calls[0]
+        assert len(existing_indexed) == 3
+        assert all(obs.text != txt for _, txt in existing_indexed)
+
+        # 2. L2_observation was NOT reinforced; a fresh L1_fact was inserted instead
+        obs_after = await engine.get_memory(alice, obs_id)
+        assert obs_after is not None
+        assert obs_after.proof_count == orig_obs_proof
+        all_items = await engine.list_memories(alice, "personal:alice")
+        l1_items = [m for m in all_items if m.layer == MemoryLayer.L1_FACT]
+        assert len(l1_items) == 4
+        assert any(m.text == obs.text for m in l1_items)
+    finally:
+        await repo.close()
+
+
+async def test_dream_dedup_merged_shared_source_gdpr_erasure_closure(tmp_path: Path) -> None:
+    """Important #3a: Dedup-merged Alice source inside Bob's survivor still wipes derived obs."""
+    engine, repo, _, _ = _build_engine(tmp_path, db_name="dedup_gdpr.db", mode="team")
+    await repo.init_schema()
+    admin = RequestContext(tenant_id="t_dg", user_id="boss", agent_id="admin", roles=["admin"])
+    alice = RequestContext(tenant_id="t_dg", user_id="alice", agent_id="claude", roles=["member"])
+    bob = RequestContext(tenant_id="t_dg", user_id="bob", agent_id="codex", roles=["member"])
+    try:
+        await repo.ensure_space(
+            admin,
+            SpaceRecord(
+                id="team:dedup_gdpr",
+                tenant_id="t_dg",
+                kind=SpaceKind.TEAM,
+                owner_id="boss",
+                default_visibility=Visibility.TEAM,
+            ),
+        )
+        for uid in ("alice", "bob"):
+            await engine.grant_acl(
+                admin,
+                "team:dedup_gdpr",
+                AclGrantRequest(
+                    principal_id=uid,
+                    resource_uri_prefix="mem://team/dedup_gdpr/",
+                    permission=AclPermission.WRITE,
+                ),
+            )
+
+        src_alice = MemorySource(
+            id="src_alice_dup",
+            tenant_id="t_dg",
+            space_id="team:dedup_gdpr",
+            subject_id="alice",
+            content="团队后端统一使用 FastAPI",
+            content_hash="h_src_alice_dup",
+            operation_id="op_a1",
+        )
+        src_bob = MemorySource(
+            id="src_bob_surv",
+            tenant_id="t_dg",
+            space_id="team:dedup_gdpr",
+            subject_id="bob",
+            content="团队后端统一使用 FastAPI！",
+            content_hash="h_src_bob_surv",
+            operation_id="op_b1",
+        )
+        await repo.save_source(alice, src_alice)
+        await repo.save_source(bob, src_bob)
+
+        # Bob's fact has higher confidence -> survives; Alice's duplicate merges into Bob's fact!
+        bob_f1 = await _seed_l1_fact(
+            repo,
+            bob,
+            item_id="bob_dup_surv",
+            space_id="team:dedup_gdpr",
+            user_id="bob",
+            visibility=Visibility.TEAM,
+            text="团队后端统一使用 FastAPI！",
+            confidence=0.95,
+            proof_count=2,
+            source_ids=[src_bob.id],
+        )
+        alice_dup = await _seed_l1_fact(
+            repo,
+            alice,
+            item_id="alice_dup_merged",
+            space_id="team:dedup_gdpr",
+            user_id="alice",
+            visibility=Visibility.TEAM,
+            text="团队后端统一使用FastAPI",
+            confidence=0.70,
+            proof_count=1,
+            source_ids=[src_alice.id],
+        )
+        bob_f2 = await _seed_l1_fact(
+            repo,
+            bob,
+            item_id="bob_f2",
+            space_id="team:dedup_gdpr",
+            user_id="bob",
+            visibility=Visibility.TEAM,
+            text="团队存储层支持 SQLite 与 PostgreSQL 双模",
+            source_ids=[src_bob.id],
+        )
+        bob_f3 = await _seed_l1_fact(
+            repo,
+            bob,
+            item_id="bob_f3",
+            space_id="team:dedup_gdpr",
+            user_id="bob",
+            visibility=Visibility.TEAM,
+            text="团队全文检索统一使用 jieba 分词",
+            source_ids=[src_bob.id],
+        )
+
+        dream_res = await engine.run_dream(admin, "team:dedup_gdpr", DreamRequest(min_facts=3))
+        assert dream_res.deduped_facts == 1
+        assert dream_res.observations_created == 1
+        obs_id = dream_res.buckets[0].observation_id
+        assert obs_id is not None
+
+        obs = await engine.get_memory(admin, obs_id)
+        assert obs is not None
+        # Note: alice_dup was merged/invalidated, so parent_memory_ids has ONLY Bob's 3 facts!
+        assert alice_dup.id not in obs.attrs["parent_memory_ids"]
+        assert set(obs.attrs["parent_memory_ids"]) == {bob_f1.id, bob_f2.id, bob_f3.id}
+        assert src_alice.id in obs.source_ids
+
+        # Erase Alice -> MUST wipe obs_id via source-backed GDPR closure, keeping Bob's 3 L1 intact!
+        erased = await engine.erase_subject(admin, "team:dedup_gdpr", "alice")
+        assert erased["items"] == 2  # alice_dup (invalidated) + derived obs_id
+        assert erased["sources"] == 1
+        assert await engine.get_memory(admin, obs_id) is None
+        assert await engine.get_memory(bob, bob_f1.id) is not None
+        assert await engine.get_memory(bob, bob_f2.id) is not None
+        assert await engine.get_memory(bob, bob_f3.id) is not None
+    finally:
+        await repo.close()
+
+
+async def test_dream_excludes_stale_existing_observations_and_unions_continuity_parents(
+    tmp_path: Path,
+) -> None:
+    """Important #3b: Exclude stale observations & union valid continuity parents."""
+    seen_existing: list[list[str] | None] = []
+    cite_mode = {"mode": "all"}
+
+    def _selective_consolidator(
+        facts: list[tuple[int, str]],
+        existing_observations: list[str] | None,
+    ) -> ConsolidationResult:
+        seen_existing.append(
+            list(existing_observations) if existing_observations is not None else None
+        )
+        if cite_mode["mode"] == "tail_two" and len(facts) >= 4:
+            # Deliberately cite ONLY the last two facts while continuity_obs was provided
+            return ConsolidationResult(
+                observations=[
+                    ConsolidatedObservation(
+                        text="延续观察：保留旧要点并补充新架构决策",
+                        summary_l0="延续观察",
+                        parent_indices=[facts[-2][0], facts[-1][0]],
+                        confidence=0.92,
+                    )
+                ]
+            )
+        return ConsolidationResult(
+            observations=[
+                ConsolidatedObservation(
+                    text="初始观察：" + "；".join(t for _, t in facts),
+                    summary_l0="初始观察",
+                    parent_indices=[idx for idx, _ in facts],
+                    confidence=0.9,
+                )
+            ]
+        )
+
+    engine, repo, _, _ = _build_engine(
+        tmp_path,
+        db_name="continuity.db",
+        consolidator=_selective_consolidator,
+    )
+    await repo.init_schema()
+    alice = RequestContext(tenant_id="t_cont", user_id="alice", agent_id="claude", roles=["owner"])
+    try:
+        f1 = await _seed_l1_fact(
+            repo, alice, item_id="c_f1", space_id="personal:alice", user_id="alice", text="事实一"
+        )
+        f2 = await _seed_l1_fact(
+            repo, alice, item_id="c_f2", space_id="personal:alice", user_id="alice", text="事实二"
+        )
+        f3 = await _seed_l1_fact(
+            repo, alice, item_id="c_f3", space_id="personal:alice", user_id="alice", text="事实三"
+        )
+
+        r1 = await engine.run_dream(alice, "personal:alice", DreamRequest(min_facts=3))
+        assert r1.observations_created == 1
+        obs_v1_id = r1.buckets[0].observation_id
+        assert obs_v1_id is not None
+        assert seen_existing[-1] is None
+
+        # Subcase 1: All parents of obs_v1 still active + f4 added -> obs_v1 passed as continuity,
+        # and even though LLM cites only [3, 4], obs_v2 unions obs_v1's surviving parents [1, 2, 3]!
+        f4 = await _seed_l1_fact(
+            repo, alice, item_id="c_f4", space_id="personal:alice", user_id="alice", text="事实四"
+        )
+        cite_mode["mode"] = "tail_two"
+        r2 = await engine.run_dream(alice, "personal:alice", DreamRequest(min_facts=3))
+        assert r2.observations_created == 1
+        assert seen_existing[-1] is not None and len(seen_existing[-1]) == 1
+        obs_v2 = await engine.get_memory(alice, r2.buckets[0].observation_id or "")
+        assert obs_v2 is not None
+        assert set(obs_v2.attrs["parent_memory_ids"]) == {f1.id, f2.id, f3.id, f4.id}
+
+        # Subcase 2: Invalidate f1 (one parent of obs_v2) -> obs_v2 is now STALE and MUST NOT be
+        # fed into router.consolidate(..., existing_observations=...)!
+        assert await engine.invalidate(alice, f1.id, utc_now(), reason="obsolete_fact") is True
+        cite_mode["mode"] = "all"
+        r3 = await engine.run_dream(alice, "personal:alice", DreamRequest(min_facts=3))
+        assert r3.observations_created == 1
+        assert seen_existing[-1] is None
+        obs_v3 = await engine.get_memory(alice, r3.buckets[0].observation_id or "")
+        assert obs_v3 is not None
+        assert f1.id not in obs_v3.attrs["parent_memory_ids"]
+        assert set(obs_v3.attrs["parent_memory_ids"]) == {f2.id, f3.id, f4.id}
+    finally:
+        await repo.close()
+
+
+async def test_dream_personal_md_sync_serialized_against_post_commit_erasure(
+    tmp_path: Path,
+) -> None:
+    """Important #4: _sync_personal_md_after_dream serializes via subject_sync_guard (0 md leak)."""
+    engine, repo, _, export_dir = _build_engine(
+        tmp_path,
+        db_name="md_sync_race.db",
+        mode="personal",
+        enable_local_md=True,
+    )
+    await repo.init_schema()
+    alice = RequestContext(tenant_id="t_mdr", user_id="alice", agent_id="claude", roles=["owner"])
+    try:
+        # Case A: Erasure occurs right after commit_dream_observation returns and BEFORE
+        # _sync_personal_md_after_dream acquires subject_sync_guard -> 0 resurrected .md files!
+        for i in range(1, 4):
+            await engine.retain(
+                alice,
+                "personal:alice",
+                RetainRequest(content=f"Alice 同步竞态测试事实 {i}"),
+            )
+        assert await engine.flush_buffer(alice, "personal:alice", "alice") == 3
+        assert (export_dir / "personal" / "alice").is_dir()
+
+        orig_commit = repo.commit_dream_observation
+
+        async def _commit_then_erase(*args: Any, **kwargs: Any) -> Any:
+            committed = await orig_commit(*args, **kwargs)
+            await engine.erase_subject(alice, "personal:alice", "alice")
+            return committed
+
+        repo.commit_dream_observation = _commit_then_erase  # type: ignore[method-assign]
+        try:
+            res_a = await engine.run_dream(alice, "personal:alice", DreamRequest(min_facts=3))
+            assert res_a.observations_created == 1
+        finally:
+            repo.commit_dream_observation = orig_commit  # type: ignore[method-assign]
+
+        # Erasure ran post-commit; guarded _sync_personal_md_after_dream MUST NOT recreate any .md!
+        assert not (export_dir / "personal" / "alice").exists()
+
+        # Case B: Erasure starts while _sync_personal_md_after_dream holds subject_sync_guard ->
+        # erasure waits for guard release, then wipes everything cleanly to 0 .md files!
+        for i in range(1, 4):
+            await engine.retain(
+                alice,
+                "personal:alice",
+                RetainRequest(content=f"Alice 持锁串行擦除测试事实 {i}"),
+            )
+        assert await engine.flush_buffer(alice, "personal:alice", "alice") == 3
+        res_b = await engine.run_dream(alice, "personal:alice", DreamRequest(min_facts=3))
+        assert res_b.observations_created == 1
+
+        entered_guard = asyncio.Event()
+        release_guard = asyncio.Event()
+        orig_get_space = repo.get_space
+
+        async def _slow_get_space(ctx: RequestContext, space_id: str) -> Any:
+            if not entered_guard.is_set():
+                entered_guard.set()
+                await release_guard.wait()
+            return await orig_get_space(ctx, space_id)
+
+        repo.get_space = _slow_get_space  # type: ignore[method-assign]
+        try:
+            epochs = engine.worker.capture_subject_epochs("t_mdr", "personal:alice", ("alice",))
+            sync_task = asyncio.create_task(
+                engine.dream_worker._sync_personal_md_after_dream(
+                    alice,
+                    "personal:alice",
+                    captured_epochs=epochs,
+                    sync_observations=True,
+                    sync_workspace=False,
+                )
+            )
+            await entered_guard.wait()
+            erase_task = asyncio.create_task(
+                engine.erase_subject(alice, "personal:alice", "alice")
+            )
+            await asyncio.sleep(0.02)
+            assert not erase_task.done()  # Blocked cleanly behind subject_sync_guard!
+            release_guard.set()
+            await asyncio.gather(sync_task, erase_task)
+        finally:
+            repo.get_space = orig_get_space  # type: ignore[method-assign]
+
+        assert not (export_dir / "personal" / "alice").exists()
+    finally:
+        await repo.close()

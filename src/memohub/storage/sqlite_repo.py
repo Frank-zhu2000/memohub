@@ -1149,6 +1149,7 @@ class SqliteRepository(StorageRepository):
                 SELECT m.*
                 FROM memory_items m
                 WHERE m.tenant_id = ? AND m.space_id = ? AND m.user_id = ?
+                  AND m.layer = 'L1_fact'
                   AND m.content_hash = ?
                   AND m.status = 'active' AND m.valid_to IS NULL
                   AND {acl_sql}
@@ -1866,12 +1867,43 @@ class SqliteRepository(StorageRepository):
                 erased_memory_ids: list[str] = [str(r["id"]) for r in own_mem_rows]
                 erased_memory_set: set[str] = set(erased_memory_ids)
 
-                # GDPR closure: wipe derived L2_observation rows referencing any erased memory
-                # via memory_provenance.parent_memory_id or attrs_json.parent_memory_ids.
+                # GDPR closure: wipe derived L2_observation rows referencing any erased subject
+                # source or erased memory via provenance/attrs_json (even when own_mem_rows empty).
+                derived_space_filter = build_erase_space_filter(
+                    "m", space_id, exclude_personal=exclude_personal, pg=False
+                )
+                source_erasure_filter = build_erase_space_filter(
+                    "s", space_id, exclude_personal=exclude_personal, pg=False
+                )
+                source_derived_rows = conn.execute(
+                    f"""
+                    SELECT m.id
+                    FROM memory_items m
+                    WHERE m.tenant_id = ?
+                      AND m.layer = 'L2_observation'{derived_space_filter}
+                      AND EXISTS (
+                          SELECT 1
+                          FROM memory_provenance p
+                          JOIN memory_sources s
+                            ON s.tenant_id = p.tenant_id AND s.id = p.source_id
+                          WHERE p.tenant_id = m.tenant_id
+                            AND p.memory_id = m.id
+                            AND s.subject_id = ?{source_erasure_filter}
+                      )
+                    """,
+                    [
+                        *space_scope_params,
+                        subject_id,
+                        *([space_id] if space_id is not None else []),
+                    ],
+                ).fetchall()
+                for dr in source_derived_rows:
+                    did = str(dr["id"])
+                    if did not in erased_memory_set:
+                        erased_memory_set.add(did)
+                        erased_memory_ids.append(did)
+
                 if erased_memory_ids:
-                    derived_space_filter = build_erase_space_filter(
-                        "m", space_id, exclude_personal=exclude_personal, pg=False
-                    )
                     frontier = list(erased_memory_ids)
                     while frontier:
                         ph = ",".join("?" for _ in frontier)
@@ -4277,7 +4309,9 @@ class SqliteRepository(StorageRepository):
         if not weights:
             return 0
         validated: list[tuple[str, float]] = []
-        for memory_id, raw_weight in weights.items():
+        for memory_id, raw_weight in sorted(weights.items()):
+            if not isinstance(memory_id, str) or not memory_id:
+                raise ValueError(f"memory_id must be a non-empty string, got {memory_id!r}")
             if isinstance(raw_weight, bool) or not isinstance(raw_weight, (int, float)):
                 raise ValueError(f"Invalid decay_weight for {memory_id!r}: {raw_weight!r}")
             w = float(raw_weight)
@@ -4339,8 +4373,20 @@ class SqliteRepository(StorageRepository):
         if not expected_parent_versions:
             raise ValueError("expected_parent_versions must not be empty")
 
+        expected_versions: dict[str, int] = {}
+        for pid, ver in expected_parent_versions.items():
+            if not isinstance(pid, str) or not pid:
+                raise ValueError(f"Invalid parent memory id: {pid!r}")
+            if isinstance(ver, bool) or not isinstance(ver, int) or ver < 1:
+                raise ValueError(f"Invalid expected parent version for {pid!r}: {ver!r}")
+            expected_versions[pid] = ver
+
         effective_bucket_scope = _dream_observation_bucket_scope(observation)
-        if bucket_scope and bucket_scope != effective_bucket_scope:
+        if (
+            not isinstance(bucket_scope, str)
+            or not bucket_scope
+            or bucket_scope != effective_bucket_scope
+        ):
             raise PermissionError("Observation bucket_scope mismatch")
 
         if observation.visibility == Visibility.PRIVATE and observation.user_id != ctx.user_id:
@@ -4348,7 +4394,7 @@ class SqliteRepository(StorageRepository):
         if observation.visibility == Visibility.AGENT and observation.agent_id != ctx.agent_id:
             raise PermissionError("Cannot commit another agent's observation")
 
-        parent_ids = sorted(expected_parent_versions.keys())
+        parent_ids = sorted(expected_versions.keys())
         fts_tokens = observation.fts_tokens or tokenize_for_fts(observation.text)
         content_hash = (
             observation.content_hash
@@ -4364,7 +4410,7 @@ class SqliteRepository(StorageRepository):
                 space_row = self._fetch_space_write_row(conn, ctx, observation.space_id)
                 is_personal_space = (
                     space_row is not None and space_row["kind"] == SpaceKind.PERSONAL.value
-                ) or observation.space_id.startswith("personal:")
+                ) or (space_row is None and observation.space_id.startswith("personal:"))
                 if is_personal_space and not eval_space_write_access(
                     ctx, observation.space_id, space_row
                 ):

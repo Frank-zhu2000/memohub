@@ -4312,7 +4312,9 @@ async def assert_dream_consolidation_and_erasure_contract(
 
     obs_vec = deterministic_embed("梦境归纳洞察 团队工程规范", dim)
 
-    # Validation checks
+    # Validation checks (including empty memory_id, invalid expected_parent_versions, empty scope)
+    with pytest.raises(ValueError):
+        await repo.update_memory_decay_weights(alice, "team:dream", {"": 0.5})
     with pytest.raises(PermissionError):
         await repo.commit_dream_observation(
             alice,
@@ -4340,17 +4342,18 @@ async def assert_dream_consolidation_and_erasure_contract(
             expected_parent_versions={d_team_alice.id: 1},
             parent_source_pairs=[],
         )
-    with pytest.raises(ValueError):
-        await repo.commit_dream_observation(
-            alice,
-            _make_obs("obs_empty_parents"),
-            obs_vec,
-            bucket_scope="team",
-            expected_parent_versions={},
-            parent_source_pairs=[],
-        )
+    for bad_epv in ({}, {"": 1}, {d_team_alice.id: 0}, {d_team_alice.id: True}):
+        with pytest.raises(ValueError):
+            await repo.commit_dream_observation(
+                alice,
+                _make_obs("obs_bad_parents"),
+                obs_vec,
+                bucket_scope="team",
+                expected_parent_versions=bad_epv,  # type: ignore[arg-type]
+                parent_source_pairs=[],
+            )
 
-    # Anti-spoofing bucket_scope check
+    # Anti-spoofing bucket_scope checks (mismatch AND empty string "")
     with pytest.raises(PermissionError):
         await repo.commit_dream_observation(
             alice,
@@ -4358,6 +4361,15 @@ async def assert_dream_consolidation_and_erasure_contract(
             obs_vec,
             bucket_scope="team",
             expected_parent_versions={d_priv_1.id: 1},
+            parent_source_pairs=[],
+        )
+    with pytest.raises(PermissionError):
+        await repo.commit_dream_observation(
+            alice,
+            _make_obs("obs_empty_scope", visibility=Visibility.TEAM),
+            obs_vec,
+            bucket_scope="",
+            expected_parent_versions={d_team_alice.id: 1},
             parent_source_pairs=[],
         )
 
@@ -4537,6 +4549,12 @@ async def assert_dream_consolidation_and_erasure_contract(
     # list_active_l1_for_dream MUST NOT return any L2_observation
     alice_l1_after_obs = await repo.list_active_l1_for_dream(alice, "team:dream")
     assert all(m.layer == MemoryLayer.L1_FACT for m in alice_l1_after_obs)
+
+    # find_active_by_hash MUST ignore L2_observation rows (L1_fact only)
+    assert (
+        await repo.find_active_by_hash(alice, "team:dream", "alice", obs_team_v1.content_hash)
+        is None
+    )
 
     # Supersession: committing obs_team_v2 invalidates obs_team_v1 ONLY,
     # leaving obs_priv & obs_fin active!
@@ -4955,6 +4973,173 @@ async def assert_dream_consolidation_and_erasure_contract(
     assert erased_bob_shared["sources"] == 1
     assert await repo.list_by_uri(de_admin, "team:de_shared", "mem://") == []
     assert await repo.query_graph(de_admin, "team:de_shared") == ([], [], [])
+
+    # 7. Critical #1 parity: SpaceRecord(id="personal", kind=TEAM) denies unauthorized Bob;
+    #    SpaceRecord(id="personal:shared", kind=TEAM) allows authorized WRITE grantee Alice.
+    p_team_owner = RequestContext(
+        tenant_id="tenant_personal_parity", user_id="alice", agent_id="claude", roles=["member"]
+    )
+    p_team_bob = RequestContext(
+        tenant_id="tenant_personal_parity", user_id="bob", agent_id="claude", roles=["member"]
+    )
+    p_team_boss = RequestContext(
+        tenant_id="tenant_personal_parity", user_id="boss", agent_id="claude", roles=["admin"]
+    )
+    await repo.ensure_space(
+        p_team_owner,
+        SpaceRecord(
+            id="personal",
+            tenant_id="tenant_personal_parity",
+            kind=SpaceKind.TEAM,
+            owner_id="alice",
+            default_visibility=Visibility.TEAM,
+        ),
+    )
+    await repo.ensure_space(
+        p_team_boss,
+        SpaceRecord(
+            id="personal:shared",
+            tenant_id="tenant_personal_parity",
+            kind=SpaceKind.TEAM,
+            owner_id="boss",
+            default_visibility=Visibility.TEAM,
+        ),
+    )
+    await repo.grant_acl(
+        p_team_boss,
+        AclEntry(
+            id="acl_personal_shared_alice",
+            tenant_id="tenant_personal_parity",
+            space_id="personal:shared",
+            resource_uri_prefix="mem://",
+            principal_id="alice",
+            permission=AclPermission.WRITE,
+        ),
+    )
+    pt_item = await _seed_l1(
+        p_team_owner,
+        "pt_personal_team_1",
+        space_id="personal",
+        user_id="alice",
+        agent_id="claude",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/personal/f1.md",
+        text="Named personal space with TEAM kind",
+        recorded_at=t1,
+    )
+    ps_item = await _seed_l1(
+        p_team_boss,
+        "ps_shared_team_1",
+        space_id="personal:shared",
+        user_id="boss",
+        agent_id="claude",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/personal/shared/f1.md",
+        text="Named personal:shared space with TEAM kind",
+        recorded_at=t1,
+    )
+    # Unauthorized Bob MUST NOT list, decay-update, or commit into SpaceRecord(id="personal", TEAM)
+    assert await repo.list_active_l1_for_dream(p_team_bob, "personal") == []
+    assert (
+        await repo.update_memory_decay_weights(p_team_bob, "personal", {pt_item.id: 0.7}) == 0
+    )
+    with pytest.raises(PermissionError):
+        await repo.commit_dream_observation(
+            p_team_bob,
+            MemoryItem(
+                id="obs_bob_personal_team_denied",
+                tenant_id="tenant_personal_parity",
+                space_id="personal",
+                user_id="bob",
+                agent_id="claude",
+                visibility=Visibility.TEAM,
+                uri_path="mem://team/personal/observations/obs_bob_personal_team_denied.md",
+                layer=MemoryLayer.L2_OBSERVATION,
+                text="Unauthorized observation",
+            ),
+            obs_vec,
+            bucket_scope="team",
+            expected_parent_versions={pt_item.id: 1},
+            parent_source_pairs=[],
+        )
+    # Authorized WRITE grantee Alice CAN list, decay-update, and commit into personal:shared (TEAM)
+    assert [m.id for m in await repo.list_active_l1_for_dream(p_team_owner, "personal:shared")] == [
+        ps_item.id
+    ]
+    assert (
+        await repo.update_memory_decay_weights(p_team_owner, "personal:shared", {ps_item.id: 0.8})
+        == 1
+    )
+    ps_obs = await repo.commit_dream_observation(
+        p_team_owner,
+        MemoryItem(
+            id="obs_alice_personal_shared_ok",
+            tenant_id="tenant_personal_parity",
+            space_id="personal:shared",
+            user_id="alice",
+            agent_id="claude",
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/personal/shared/observations/obs_alice_personal_shared_ok.md",
+            layer=MemoryLayer.L2_OBSERVATION,
+            text="Authorized observation in personal:shared TEAM space",
+        ),
+        obs_vec,
+        bucket_scope="team",
+        expected_parent_versions={ps_item.id: 1},
+        parent_source_pairs=[],
+    )
+    assert ps_obs is not None
+
+    # 8. Important #3: GDPR source-backed derived L2_observation closure when subject has 0 items
+    src_only_alice = MemorySource(
+        id="src_only_alice_dedup",
+        tenant_id="tenant_dream_erase",
+        space_id="team:de_shared",
+        subject_id="alice",
+        content="Alice 曾贡献后被合并的原始来源",
+        content_hash="h_src_only_alice_dedup",
+        operation_id="op_src_only_a",
+    )
+    await repo.save_source(de_alice, src_only_alice)
+    bob_survivor = await _seed_l1(
+        de_bob,
+        "bob_surv_l1",
+        space_id="team:de_shared",
+        user_id="bob",
+        agent_id="claude",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/de_shared/bob_surv.md",
+        text="Bob 合并保留的团队事实",
+        recorded_at=t1,
+        source_ids=[src_only_alice.id],
+    )
+    # Bob's observation cites ONLY bob_survivor in parent_memory_ids, while carrying src_only_alice
+    # in memory_provenance (and Alice has ZERO memory_items left in team:de_shared!).
+    obs_src_linked = await repo.commit_dream_observation(
+        de_bob,
+        MemoryItem(
+            id="obs_bob_src_linked",
+            tenant_id="tenant_dream_erase",
+            space_id="team:de_shared",
+            user_id="bob",
+            agent_id="claude",
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/de_shared/observations/obs_bob_src_linked.md",
+            layer=MemoryLayer.L2_OBSERVATION,
+            text="由 Bob 保留事实与 Alice 原始来源合并衍生的观察",
+        ),
+        obs_vec,
+        bucket_scope="team",
+        expected_parent_versions={bob_survivor.id: 1},
+        parent_source_pairs=[(bob_survivor.id, src_only_alice.id)],
+    )
+    assert obs_src_linked is not None
+    erased_src_only = await repo.cascade_erase_subject(de_admin, "team:de_shared", "alice")
+    assert erased_src_only["items"] == 1  # obs_bob_src_linked wiped despite 0 Alice L1 items!
+    assert erased_src_only["sources"] == 1
+    assert await repo.get_memory(de_admin, obs_src_linked.id) is None
+    assert await repo.get_memory(de_bob, bob_survivor.id) is not None
+    await repo.cascade_erase_subject(de_bob, "team:de_shared", "bob")
 
 
 async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:

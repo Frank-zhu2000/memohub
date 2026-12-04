@@ -2348,6 +2348,9 @@ async def test_postgres_list_active_l1_for_dream_4tier_write_acl_and_ordering() 
     assert "(m.visibility = 'agent' AND m.agent_id = %s)" in sql
     assert "a.permission IN ('write', 'admin')" in sql
     assert "sp.kind = 'personal'" in sql
+    assert "NOT EXISTS (" in sql
+    assert "LEFT(m.space_id, 9) = 'personal:'" in sql
+    assert "m.space_id = 'personal'" not in sql
     assert "RIGHT(a.resource_uri_prefix, 1)" in sql
     assert "a.resource_uri_prefix || '/'" in sql
     assert "ORDER BY m.recorded_at DESC, m.id ASC" in sql
@@ -2471,15 +2474,16 @@ async def test_postgres_commit_dream_observation_for_share_lock_supersede_and_gu
             expected_parent_versions={},
             parent_source_pairs=[],
         )
-    with pytest.raises(PermissionError, match="bucket_scope mismatch"):
-        await repo.commit_dream_observation(
-            alice,
-            obs_team,
-            [1.0, 0.0, 0.0, 0.0],
-            bucket_scope="user:alice",
-            expected_parent_versions={"p1": 1},
-            parent_source_pairs=[],
-        )
+    for bad_scope in ("user:alice", ""):
+        with pytest.raises(PermissionError, match="bucket_scope mismatch"):
+            await repo.commit_dream_observation(
+                alice,
+                obs_team,
+                [1.0, 0.0, 0.0, 0.0],
+                bucket_scope=bad_scope,
+                expected_parent_versions={"p1": 1},
+                parent_source_pairs=[],
+            )
     with pytest.raises(PermissionError):
         await repo.commit_dream_observation(
             alice,
@@ -2803,6 +2807,80 @@ async def test_postgres_commit_dream_observation_for_share_lock_supersede_and_gu
     )
     _assert_sql_placeholders_balanced(pool)
 
+    # 6. Critical #1: SpaceRecord(id="personal:shared", kind=TEAM) allows authorized grantee;
+    #    SpaceRecord(id="personal", kind=TEAM) denies unauthorized caller.
+    pool.executed.clear()
+    obs_ps = obs_team.model_copy(
+        update={
+            "id": "obs_ps_ok",
+            "space_id": "personal:shared",
+            "uri_path": "mem://team/personal/shared/observations/obs_ps_ok.md",
+        }
+    )
+    persisted_ps = obs_ps.model_copy(
+        update={"attrs": {"bucket_scope": "team", "parent_memory_ids": ["p_ps"]}}
+    )
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "boss", "has_write_acl": True},
+            _fake_item_row(persisted_ps),
+        ]
+    )
+    pool.fetchall_queue.extend(
+        [
+            [
+                {
+                    "id": "p_ps",
+                    "version": 1,
+                    "status": "active",
+                    "valid_to": None,
+                    "visibility": "team",
+                    "user_id": "boss",
+                    "agent_id": "agent_a",
+                    "uri_path": "mem://team/personal/shared/p.md",
+                }
+            ],
+            [],
+        ]
+    )
+    committed_ps = await repo.commit_dream_observation(
+        alice,
+        obs_ps,
+        [1.0, 0.0, 0.0, 0.0],
+        bucket_scope="team",
+        expected_parent_versions={"p_ps": 1},
+        parent_source_pairs=[],
+    )
+    assert committed_ps is not None and committed_ps.id == "obs_ps_ok"
+    _assert_sql_placeholders_balanced(pool)
+
+    pool.executed.clear()
+    pool.fetchone_queue.append({"kind": "team", "owner_id": "boss", "has_write_acl": False})
+    with pytest.raises(PermissionError, match="write ACL denied"):
+        await repo.commit_dream_observation(
+            alice,
+            obs_team.model_copy(
+                update={
+                    "id": "obs_personal_team_denied",
+                    "space_id": "personal",
+                    "uri_path": "mem://team/personal/observations/obs_personal_team_denied.md",
+                }
+            ),
+            [1.0, 0.0, 0.0, 0.0],
+            bucket_scope="team",
+            expected_parent_versions={"p1": 1},
+            parent_source_pairs=[],
+        )
+    _assert_sql_placeholders_balanced(pool)
+
+    # 7. Important #2: find_active_by_hash filters strictly to L1_fact in PG SQL
+    pool.executed.clear()
+    pool.fetchone_queue.append(None)
+    assert await repo.find_active_by_hash(alice, "team:eng", "alice", "h_obs_1") is None
+    hash_sql, _ = pool.executed[1]
+    assert "m.layer = 'L1_fact'" in hash_sql
+    _assert_sql_placeholders_balanced(pool)
+
 
 async def test_postgres_list_active_spaces_for_dream_rls_and_acl_sql() -> None:
     pool = _FakePool()
@@ -2933,17 +3011,20 @@ async def test_postgres_cascade_erase_subject_derived_l2_observation_closure() -
         tenant_id="t_erase_obs", user_id="boss", agent_id="agent_admin", roles=["admin"]
     )
 
-    # 1. Space-scoped erasure merges Bob's derived shared team L2_observation into erased IDs
+    # 1. Space-scoped erasure merges source-linked & transitive derived L2_observations
     pool.fetchone_queue.append({"kind": "team", "owner_id": "boss"})
     pool.fetchall_queue.extend(
         [
             [{"id": "m_alice_1"}],  # initial subject memory_items
-            [{"id": "obs_team_bob"}],  # derived L2_observation citing m_alice_1
+            [{"id": "obs_src_only"}],  # derived L2_observation citing Alice's memory_sources
+            [{"id": "obs_team_bob"}],  # wave 1: citing m_alice_1 or obs_src_only
+            [{"id": "obs_chained_v2"}],  # wave 2: transitive observation citing obs_team_bob
+            [],  # wave 3: termination
         ]
     )
-    pool.next_rowcount = 2
+    pool.next_rowcount = 4
     counts = await repo.cascade_erase_subject(admin, "team:eng", "alice")
-    assert counts["items"] == 2
+    assert counts["items"] == 4
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_erase_obs",))
 
     derived_select_calls = [
@@ -2951,15 +3032,25 @@ async def test_postgres_cascade_erase_subject_derived_l2_observation_closure() -
         for sql, params in pool.executed
         if "m.layer = 'L2_observation'" in sql
     ]
-    assert len(derived_select_calls) == 1
-    derived_sql, derived_params = derived_select_calls[0]
+    assert len(derived_select_calls) == 4  # 1 source-linked + 3 transitive frontier waves
+    src_derived_sql, src_derived_params = derived_select_calls[0]
+    assert "JOIN memory_sources s" in src_derived_sql
+    assert "s.subject_id = %s" in src_derived_sql
+    assert src_derived_params == ["t_erase_obs", "team:eng", "alice", "team:eng"]
+
+    derived_sql, derived_params = derived_select_calls[1]
     assert "p.parent_memory_id = ANY(%s)" in derived_sql
     assert "jsonb_typeof(m.attrs_json -> 'parent_memory_ids') = 'array'" in derived_sql
     assert "jsonb_array_elements_text(" in derived_sql
     assert "je.val = ANY(%s)" in derived_sql
-    assert derived_params == ["t_erase_obs", "team:eng", ["m_alice_1"], ["m_alice_1"]]
+    assert derived_params == [
+        "t_erase_obs",
+        "team:eng",
+        ["m_alice_1", "obs_src_only"],
+        ["m_alice_1", "obs_src_only"],
+    ]
 
-    expected_erased = ["m_alice_1", "obs_team_bob"]
+    expected_erased = ["m_alice_1", "obs_src_only", "obs_team_bob", "obs_chained_v2"]
     for table in ("memory_provenance", "memory_revisions", "memory_links", "memory_items"):
         matching = [
             (sql, params)
@@ -2973,20 +3064,43 @@ async def test_postgres_cascade_erase_subject_derived_l2_observation_closure() -
             assert "(user_id = %s OR id = ANY(%s))" in del_sql
     _assert_sql_placeholders_balanced(pool)
 
-    # 2. Admin global erasure (space_id=None) excludes personal spaces in derived closure query too
+    # 2. Source-only erasure when initial own_mem_rows is EMPTY still wipes derived L2_observation
+    pool.executed.clear()
+    pool.fetchone_queue.append({"kind": "team", "owner_id": "boss"})
+    pool.fetchall_queue.extend(
+        [
+            [],  # 0 own memory_items for Alice
+            [{"id": "obs_from_dedup_src"}],  # seeded from Alice's memory_sources!
+            [],  # frontier wave termination
+        ]
+    )
+    pool.next_rowcount = 1
+    src_only_counts = await repo.cascade_erase_subject(admin, "team:eng", "alice")
+    assert src_only_counts["items"] == 1
+    item_del_params = next(
+        params for sql, params in pool.executed if "DELETE FROM memory_items" in sql
+    )
+    assert ["obs_from_dedup_src"] in item_del_params
+    _assert_sql_placeholders_balanced(pool)
+
+    # 3. Admin global erasure (space_id=None) excludes personal spaces in BOTH derived queries
     pool.executed.clear()
     pool.fetchall_queue.extend(
         [
             [{"id": "m_alice_shared"}],
+            [],
             [{"id": "obs_shared_2"}],
+            [],
         ]
     )
     await repo.cascade_erase_subject(admin, None, "alice")
-    global_derived_sql = next(
+    global_derived_sqls = [
         sql for sql, _ in pool.executed if "m.layer = 'L2_observation'" in sql
-    )
-    assert "LEFT(m.space_id, 9) != 'personal:'" in global_derived_sql
-    assert "sp.kind = 'personal'" in global_derived_sql
+    ]
+    assert len(global_derived_sqls) >= 2
+    for gsql in global_derived_sqls:
+        assert "LEFT(m.space_id, 9) != 'personal:'" in gsql
+        assert "sp.kind = 'personal'" in gsql
     _assert_sql_placeholders_balanced(pool)
 
 

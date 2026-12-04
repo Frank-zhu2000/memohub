@@ -603,9 +603,12 @@ class ExtractionBufferWorker:
         )
         try:
             # --- Phase 1: Read-only prep + external LLM/Embedding calls (no DB write mutations) ---
-            existing_items = await self.repo.list_active_memories_for_subject(
-                actor_ctx, space_id, item_user_id, limit=50
+            raw_existing_items = await self.repo.list_active_memories_for_subject(
+                actor_ctx, space_id, item_user_id, limit=100
             )
+            existing_items = [
+                m for m in raw_existing_items if m.layer == MemoryLayer.L1_FACT
+            ][:50]
             index_to_item: dict[int, MemoryItem] = {
                 idx: item for idx, item in enumerate(existing_items, start=1)
             }
@@ -736,6 +739,7 @@ class ExtractionBufferWorker:
                 )
                 if (
                     existing_match is not None
+                    and existing_match.layer == MemoryLayer.L1_FACT
                     and existing_match.id not in invalidated_target_ids
                 ):
                     if not route_facts_to_review:

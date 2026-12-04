@@ -155,6 +155,7 @@ class DreamWorker:
         ctx: RequestContext,
         space_id: str,
         *,
+        captured_epochs: dict[str, tuple[int, int]],
         sync_observations: bool,
         sync_workspace: bool,
     ) -> None:
@@ -164,34 +165,39 @@ class DreamWorker:
             and _is_canonical_personal_space(space_id, ctx.user_id)
         ):
             return
-        space = await self.repo.get_space(ctx, space_id)
-        is_personal = (
-            space.kind == SpaceKind.PERSONAL
-            if space is not None
-            else (space_id == "personal" or space_id.startswith("personal:"))
-        )
-        if not is_personal:
-            return
-        if sync_workspace:
-            active_items = await self.repo.list_active_memories_for_subject(
-                ctx, space_id, ctx.user_id, limit=500
+        async with self.buffer_worker.subject_sync_guard(ctx.tenant_id, space_id, ctx.user_id):
+            if self.buffer_worker.has_subject_epoch_changed(
+                ctx.tenant_id, space_id, captured_epochs
+            ):
+                return
+            space = await self.repo.get_space(ctx, space_id)
+            is_personal = (
+                space.kind == SpaceKind.PERSONAL
+                if space is not None
+                else (space_id == "personal" or space_id.startswith("personal:"))
             )
-            current_profile = await self.repo.get_profile(ctx, space_id, ctx.user_id)
-            active_slots = await self.repo.list_slots(ctx, space_id, subject_id=ctx.user_id)
-            self.projector.sync_personal_workspace(
-                current_profile, active_items, ctx.user_id, space_id, slots=active_slots
-            )
-        if sync_observations:
-            all_active = await self.repo.list_by_uri(ctx, space_id, "mem://")
-            active_obs = [
-                m
-                for m in all_active
-                if m.layer == MemoryLayer.L2_OBSERVATION
-                and m.status == MemoryStatus.ACTIVE
-                and m.valid_to is None
-                and m.user_id == ctx.user_id
-            ]
-            self.projector.sync_personal_observations_md(space_id, ctx.user_id, active_obs)
+            if not is_personal:
+                return
+            if sync_workspace:
+                active_items = await self.repo.list_active_memories_for_subject(
+                    ctx, space_id, ctx.user_id, limit=500
+                )
+                current_profile = await self.repo.get_profile(ctx, space_id, ctx.user_id)
+                active_slots = await self.repo.list_slots(ctx, space_id, subject_id=ctx.user_id)
+                self.projector.sync_personal_workspace(
+                    current_profile, active_items, ctx.user_id, space_id, slots=active_slots
+                )
+            if sync_observations:
+                all_active = await self.repo.list_by_uri(ctx, space_id, "mem://")
+                active_obs = [
+                    m
+                    for m in all_active
+                    if m.layer == MemoryLayer.L2_OBSERVATION
+                    and m.status == MemoryStatus.ACTIVE
+                    and m.valid_to is None
+                    and m.user_id == ctx.user_id
+                ]
+                self.projector.sync_personal_observations_md(space_id, ctx.user_id, active_obs)
 
     async def run_space(
         self,
@@ -209,6 +215,9 @@ class DreamWorker:
             else self.cfg.dream_min_facts
         )
         now = utc_now()
+        space_user_epochs = self.buffer_worker.capture_subject_epochs(
+            ctx.tenant_id, space_id, (ctx.user_id,)
+        )
 
         l1_items = await self.repo.list_active_l1_for_dream(
             ctx,
@@ -428,11 +437,24 @@ class DreamWorker:
                 surviving,
                 key=lambda m: (_ensure_utc(m.recorded_at), m.id),
             )
+            surviving_by_id = {item.id: item for item in ordered_surviving}
+            surviving_ids = set(surviving_by_id.keys())
+            continuity_obs: list[MemoryItem] = []
+            continuity_parent_ids: set[str] = set()
+            for obs in existing_bucket_obs:
+                raw_pids = obs.attrs.get("parent_memory_ids")
+                if not isinstance(raw_pids, list) or not raw_pids:
+                    continue
+                obs_pids = [pid for pid in raw_pids if isinstance(pid, str) and pid]
+                if obs_pids and set(obs_pids).issubset(surviving_ids):
+                    continuity_obs.append(obs)
+                    continuity_parent_ids.update(obs_pids)
+
             idx_map: dict[int, MemoryItem] = {
                 idx: item for idx, item in enumerate(ordered_surviving, start=1)
             }
             indexed_facts = [(idx, item.text) for idx, item in idx_map.items()]
-            existing_obs_texts = [obs.text for obs in existing_bucket_obs if obs.text.strip()]
+            existing_obs_texts = [obs.text for obs in continuity_obs if obs.text.strip()]
             res = await self.router.consolidate(
                 indexed_facts,
                 existing_observations=existing_obs_texts or None,
@@ -494,6 +516,12 @@ class DreamWorker:
                             seen_parent_ids.add(parent_item.id)
                             valid_parents.append(parent_item)
                 parents = valid_parents if len(valid_parents) >= 2 else list(ordered_surviving)
+                if existing_obs_texts and continuity_parent_ids:
+                    included_ids = {p.id for p in parents}
+                    for pid in sorted(continuity_parent_ids):
+                        if pid not in included_ids and pid in surviving_by_id:
+                            parents.append(surviving_by_id[pid])
+                            included_ids.add(pid)
 
                 confidence = (
                     max(0.0, min(1.0, float(cand.confidence)))
@@ -624,10 +652,14 @@ class DreamWorker:
                     status="consolidated",
                 )
             )
-            if not self.buffer_worker.has_subject_epoch_changed(ctx.tenant_id, space_id, epochs):
+            merged_epochs = {**space_user_epochs, **epochs}
+            if not self.buffer_worker.has_subject_epoch_changed(
+                ctx.tenant_id, space_id, merged_epochs
+            ):
                 await self._sync_personal_md_after_dream(
                     ctx,
                     space_id,
+                    captured_epochs=merged_epochs,
                     sync_observations=True,
                     sync_workspace=(bucket_deduped > 0),
                 )
@@ -640,15 +672,13 @@ class DreamWorker:
             and self.projector.enable_local_md
             and _is_canonical_personal_space(space_id, ctx.user_id)
         ):
-            user_epochs = self.buffer_worker.capture_subject_epochs(
-                ctx.tenant_id, space_id, (ctx.user_id,)
-            )
             if not self.buffer_worker.has_subject_epoch_changed(
-                ctx.tenant_id, space_id, user_epochs
+                ctx.tenant_id, space_id, space_user_epochs
             ):
                 await self._sync_personal_md_after_dream(
                     ctx,
                     space_id,
+                    captured_epochs=space_user_epochs,
                     sync_observations=False,
                     sync_workspace=True,
                 )

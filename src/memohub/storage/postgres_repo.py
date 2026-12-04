@@ -285,7 +285,15 @@ def _dream_write_acl_clause(ctx: RequestContext) -> tuple[str, list[Any]]:
               AND sp.kind = 'personal'
               AND sp.owner_id != %s
         )
-        AND NOT (LEFT(m.space_id, 9) = 'personal:' AND m.space_id != %s)
+        AND (
+            EXISTS (
+                SELECT 1 FROM spaces sp
+                WHERE sp.tenant_id = m.tenant_id
+                  AND sp.id = m.space_id
+            )
+            OR LEFT(m.space_id, 9) != 'personal:'
+            OR m.space_id = %s
+        )
         AND (
             (m.visibility = 'private' AND m.user_id = %s)
             OR (m.visibility = 'agent' AND m.agent_id = %s)
@@ -304,8 +312,14 @@ def _dream_write_acl_clause(ctx: RequestContext) -> tuple[str, list[Any]]:
                               AND sp.kind = 'personal'
                               AND sp.owner_id = %s
                         )
-                        WHEN (m.space_id = 'personal' OR LEFT(m.space_id, 9) = 'personal:')
-                        THEN (m.space_id = 'personal' OR m.space_id = %s)
+                        WHEN (
+                            NOT EXISTS (
+                                SELECT 1 FROM spaces sp
+                                WHERE sp.tenant_id = m.tenant_id
+                                  AND sp.id = m.space_id
+                            )
+                            AND LEFT(m.space_id, 9) = 'personal:'
+                        ) THEN (m.space_id = %s)
                         ELSE (
                             %s = 1
                             OR EXISTS (
@@ -1228,6 +1242,7 @@ class PostgresRepository(StorageRepository):
                 SELECT m.*
                 FROM memory_items m
                 WHERE m.tenant_id = %s AND m.space_id = %s AND m.user_id = %s
+                  AND m.layer = 'L1_fact'
                   AND m.content_hash = %s
                   AND m.status = 'active' AND m.valid_to IS NULL
                   AND {acl_sql}
@@ -1931,14 +1946,52 @@ class PostgresRepository(StorageRepository):
                 subject_params,
             )
             erased_memory_ids: list[str] = [str(r["id"]) for r in await cur.fetchall()]
-            if erased_memory_ids:
-                derived_filter = build_erase_space_filter(
-                    "m", space_id, exclude_personal=exclude_personal, pg=True
-                )
+            seen_erased: set[str] = set(erased_memory_ids)
+            derived_filter = build_erase_space_filter(
+                "m", space_id, exclude_personal=exclude_personal, pg=True
+            )
+            source_erasure_filter = build_erase_space_filter(
+                "s", space_id, exclude_personal=exclude_personal, pg=True
+            )
+
+            # Seed derived L2_observation rows citing any erased subject memory_sources
+            # (handles dedup-merged shared sources and cases where own_mem_rows is empty).
+            source_derived_params: list[Any] = [ctx.tenant_id]
+            if space_id is not None:
+                source_derived_params.append(space_id)
+            source_derived_params.append(subject_id)
+            if space_id is not None:
+                source_derived_params.append(space_id)
+            await cur.execute(
+                f"""
+                SELECT m.id
+                FROM memory_items m
+                WHERE m.tenant_id = %s
+                  AND m.layer = 'L2_observation'{derived_filter}
+                  AND EXISTS (
+                      SELECT 1
+                      FROM memory_provenance p
+                      JOIN memory_sources s
+                        ON s.tenant_id = p.tenant_id AND s.id = p.source_id
+                      WHERE p.tenant_id = m.tenant_id
+                        AND p.memory_id = m.id
+                        AND s.subject_id = %s{source_erasure_filter}
+                  )
+                """,
+                source_derived_params,
+            )
+            for drow in await cur.fetchall():
+                did = str(drow["id"])
+                if did not in seen_erased:
+                    seen_erased.add(did)
+                    erased_memory_ids.append(did)
+
+            frontier = list(erased_memory_ids)
+            while frontier:
                 derived_params: list[Any] = [ctx.tenant_id]
                 if space_id is not None:
                     derived_params.append(space_id)
-                derived_params.extend([list(erased_memory_ids), list(erased_memory_ids)])
+                derived_params.extend([list(frontier), list(frontier)])
                 await cur.execute(
                     f"""
                     SELECT m.id
@@ -1971,12 +2024,14 @@ class PostgresRepository(StorageRepository):
                     """,
                     derived_params,
                 )
-                seen_erased = set(erased_memory_ids)
+                next_frontier: list[str] = []
                 for drow in await cur.fetchall():
                     did = str(drow["id"])
                     if did not in seen_erased:
                         seen_erased.add(did)
                         erased_memory_ids.append(did)
+                        next_frontier.append(did)
+                frontier = next_frontier
 
             await cur.execute(
                 f"""
@@ -4531,20 +4586,17 @@ class PostgresRepository(StorageRepository):
             agent_id=observation.agent_id,
             uri_path=observation.uri_path,
         )
-        if bucket_scope != "" and bucket_scope != effective_bucket_scope:
+        if (
+            not isinstance(bucket_scope, str)
+            or not bucket_scope
+            or bucket_scope != effective_bucket_scope
+        ):
             raise PermissionError("Observation bucket_scope mismatch")
 
         if observation.visibility == Visibility.PRIVATE and observation.user_id != ctx.user_id:
             raise PermissionError("Cannot commit another user's private observation")
         if observation.visibility == Visibility.AGENT and observation.agent_id != ctx.agent_id:
             raise PermissionError("Cannot commit another agent's observation")
-        if (
-            observation.space_id.startswith("personal:")
-            and observation.space_id != f"personal:{ctx.user_id}"
-        ):
-            raise PermissionError(
-                f"Dream observation write ACL denied for space {observation.space_id!r}"
-            )
 
         parent_ids = sorted(expected_versions.keys())
         obs_id = observation.id or f"obs_{uuid.uuid4().hex[:12]}"
@@ -4574,10 +4626,8 @@ class PostgresRepository(StorageRepository):
 
             space_row = await self._fetch_space_write_row(cur, ctx, observation.space_id)
             is_personal_space = (
-                (space_row is not None and space_row["kind"] == SpaceKind.PERSONAL.value)
-                or observation.space_id == "personal"
-                or observation.space_id.startswith("personal:")
-            )
+                space_row is not None and space_row["kind"] == SpaceKind.PERSONAL.value
+            ) or (space_row is None and observation.space_id.startswith("personal:"))
             if is_personal_space and not eval_space_write_access(
                 ctx, observation.space_id, space_row
             ):

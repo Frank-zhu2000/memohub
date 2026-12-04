@@ -162,7 +162,7 @@ def _error_text(result: Any) -> str:
 async def test_mcp_memory_streams_all_five_tools_roundtrip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Connect real ClientSession over memory streams and verify 7 MCP tools + core roundtrip."""
+    """Connect real ClientSession over memory streams and verify 10 MCP tools + core roundtrip."""
     monkeypatch.setattr(app_module.settings, "mode", "personal")
     monkeypatch.setattr(app_module.settings, "api_key", "")
     engine, repo = await _build_backend(tmp_path, mode="personal")
@@ -183,7 +183,7 @@ async def test_mcp_memory_streams_all_five_tools_roundtrip(
 
     try:
         async with _open_mcp_client(mcp_srv) as session:
-            # 1. Exact 9 registered MCP tools
+            # 1. Exact 10 registered MCP tools
             listed = await session.list_tools()
             tool_names = {tool.name for tool in listed.tools}
             assert tool_names == {
@@ -196,6 +196,7 @@ async def test_mcp_memory_streams_all_five_tools_roundtrip(
                 "memory_slot_set",
                 "memory_review_list",
                 "memory_review_decide",
+                "memory_reflect",
             }
 
             # 2. memory_retain with Chinese PII redaction + occurred_at
@@ -496,6 +497,7 @@ async def test_mcp_streamable_http_transport_roundtrip(
                     "memory_slot_set",
                     "memory_review_list",
                     "memory_review_decide",
+                    "memory_reflect",
                 }
 
                 # 3. JSON-RPC tools/call memory_retain -> flush -> memory_profile
@@ -671,6 +673,7 @@ async def test_mcp_streamable_http_team_bearer_auth_enforcement(
                         "memory_slot_set",
                         "memory_review_list",
                         "memory_review_decide",
+                        "memory_reflect",
                     }
 
                     retain_resp = await http_client.post(
@@ -998,6 +1001,12 @@ def test_mcp_server_cli_arg_parsing_and_thin_shell_boundary(
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             assert not mod.startswith(forbidden_prefixes), mod
+            if node.level > 0:
+                assert mod not in ("core", "storage"), mod
+                for alias in node.names:
+                    assert alias.name not in ("core", "storage"), alias.name
+        elif isinstance(node, ast.Attribute):
+            assert node.attr != "repo", "src/memohub/mcp_server/server.py must not access .repo"
 
 
 async def test_mcp_default_async_client_handles_loopback_and_malformed_no_proxy(
@@ -1031,3 +1040,259 @@ async def test_mcp_default_async_client_handles_loopback_and_malformed_no_proxy(
         assert remote_clean._trust_env is True
     finally:
         await remote_clean.aclose()
+
+
+async def test_mcp_memory_reflect_http_forwarding_validation_and_errors() -> None:
+    """Verify 10th thin-shell tool memory_reflect HTTP forwarding, schema, defaults & errors."""
+    captured: list[tuple[str, str, dict[str, str], dict[str, Any]]] = []
+    next_response: dict[str, Any] = {
+        "status_code": 200,
+        "body": {
+            "space_id": "team:eng",
+            "answer": "最终放弃方案 A，采用方案 B [1]。",
+            "citations": [
+                {
+                    "index": 1,
+                    "kind": "memory",
+                    "memory_id": "mem_001",
+                    "slot_key": None,
+                    "source_id": None,
+                    "uri_path": "mem://team/eng/decisions/plan-b.md",
+                    "visibility": "team",
+                    "excerpt": "放弃方案 A，采用方案 B",
+                }
+            ],
+            "evidence_count": 1,
+            "hops_executed": 2,
+            "saved_observation_id": None,
+            "review_id": None,
+            "used_tokens_estimate": 120,
+            "degraded": False,
+            "latency_ms": 14.2,
+        },
+    }
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        captured.append(
+            (
+                request.method,
+                request.url.raw_path.decode("ascii"),
+                dict(request.headers),
+                body,
+            )
+        )
+        return httpx.Response(next_response["status_code"], json=next_response["body"])
+
+    cfg = mcp_server_mod.McpServerConfig(
+        base_url="http://memohub-reflect-test",
+        api_key="reflect-secret-token-xyz",
+        tenant_id="acme",
+        default_space="team:eng",
+        default_user="alice",
+        agent_id="cursor-mcp",
+    )
+    client_factory = lambda timeout_s: httpx.AsyncClient(  # noqa: E731
+        transport=httpx.MockTransport(_mock_handler),
+        timeout=timeout_s,
+    )
+    mcp_srv = mcp_server_mod.create_mcp_server(cfg, client_factory=client_factory)
+
+    async with _open_mcp_client(mcp_srv) as session:
+        # 1. Exact JSON Schema parameters for memory_reflect
+        listed = await session.list_tools()
+        reflect_tool = next(t for t in listed.tools if t.name == "memory_reflect")
+        schema_props = set(reflect_tool.input_schema.get("properties", {}).keys())
+        assert schema_props == {
+            "query",
+            "space_id",
+            "subject_id",
+            "as_of",
+            "budget_tokens",
+            "max_hops",
+            "top_k",
+            "include_profile",
+            "include_slots",
+            "uri_prefix",
+            "save_as_observation",
+            "visibility",
+        }
+        assert reflect_tool.input_schema.get("required") == ["query"]
+
+        # 2. Default read-only call -> omits optional None fields & encodes default space_id
+        default_res = _parse_tool_payload(
+            await session.call_tool(
+                "memory_reflect",
+                {"query": "为什么我们最终放弃方案 A？"},
+            )
+        )
+        assert default_res["space_id"] == "team:eng"
+        assert default_res["saved_observation_id"] is None
+        assert default_res["citations"][0]["memory_id"] == "mem_001"
+        assert len(captured) == 1
+        method, raw_path, headers, req_body = captured[-1]
+        assert method == "POST"
+        assert raw_path == "/v1/spaces/team%3Aeng/reflect"
+        assert headers["x-tenant-id"] == "acme"
+        assert headers["x-user-id"] == "alice"
+        assert headers["x-agent-id"] == "cursor-mcp"
+        assert headers["authorization"] == "Bearer reflect-secret-token-xyz"
+        assert req_body == {
+            "query": "为什么我们最终放弃方案 A？",
+            "budget_tokens": 3072,
+            "max_hops": 2,
+            "top_k": 8,
+            "include_profile": True,
+            "include_slots": True,
+            "save_as_observation": False,
+        }
+
+        # 3. All optional params explicitly supplied + space_id URL encoding (no space_id in body)
+        next_response["body"] = {
+            **next_response["body"],
+            "space_id": "team:ops/sec",
+            "hops_executed": 3,
+            "review_id": "rev_001",
+            "saved_observation_id": None,
+        }
+        full_res = _parse_tool_payload(
+            await session.call_tool(
+                "memory_reflect",
+                {
+                    "query": "历史决策与审批原因",
+                    "space_id": "team:ops/sec",
+                    "subject_id": "alice",
+                    "as_of": "2026-01-20T00:00:00Z",
+                    "budget_tokens": 4096,
+                    "max_hops": 3,
+                    "top_k": 12,
+                    "include_profile": False,
+                    "include_slots": False,
+                    "uri_prefix": "mem://team/ops/decisions/",
+                    "save_as_observation": True,
+                    "visibility": "team",
+                },
+            )
+        )
+        assert full_res["review_id"] == "rev_001"
+        assert len(captured) == 2
+        method, raw_path, _headers, req_body = captured[-1]
+        assert method == "POST"
+        assert raw_path == "/v1/spaces/team%3Aops%2Fsec/reflect"
+        assert req_body == {
+            "query": "历史决策与审批原因",
+            "subject_id": "alice",
+            "as_of": "2026-01-20T00:00:00Z",
+            "budget_tokens": 4096,
+            "max_hops": 3,
+            "top_k": 12,
+            "include_profile": False,
+            "include_slots": False,
+            "uri_prefix": "mem://team/ops/decisions/",
+            "save_as_observation": True,
+            "visibility": "team",
+        }
+        assert "space_id" not in req_body
+
+        # 4. max_hops=0 boundary is valid and forwarded
+        _parse_tool_payload(
+            await session.call_tool(
+                "memory_reflect",
+                {"query": "仅画像与槽位检查", "max_hops": 0},
+            )
+        )
+        assert len(captured) == 3
+        assert captured[-1][3]["max_hops"] == 0
+
+        # 5. Blank query and out-of-range max_hops raise MemoHubToolError without HTTP calls
+        for bad_args, expected_kw in (
+            ({"query": ""}, "query"),
+            ({"query": "   \t\n  "}, "query"),
+            ({"query": "valid", "max_hops": -1}, "max_hops"),
+            ({"query": "valid", "max_hops": 4}, "max_hops"),
+        ):
+            err_res = await session.call_tool("memory_reflect", bad_args)
+            err_msg = _error_text(err_res)
+            assert expected_kw in err_msg
+        assert len(captured) == 3
+
+        # 6. Backend 403 privacy anti-laundering error & 422 WriteGuard error redact api_key
+        next_response["status_code"] = 403
+        next_response["body"] = {
+            "detail": (
+                "Private evidence cannot be saved with team visibility (reflect-secret-token-xyz)"
+            )
+        }
+        err_403 = await session.call_tool(
+            "memory_reflect",
+            {"query": "隐私写回检查", "save_as_observation": True, "visibility": "team"},
+        )
+        msg_403 = _error_text(err_403)
+        assert "403" in msg_403
+        assert "reflect-secret-token-xyz" not in msg_403
+        assert "[REDACTED]" in msg_403
+
+        next_response["status_code"] = 422
+        next_response["body"] = {
+            "detail": "Prompt injection blocked",
+            "matched_rules": ["prompt_injection_override"],
+        }
+        err_422 = await session.call_tool(
+            "memory_reflect",
+            {"query": "注入检查", "save_as_observation": True},
+        )
+        msg_422 = _error_text(err_422)
+        assert "422" in msg_422
+        assert "matched_rules" in msg_422
+        assert "reflect-secret-token-xyz" not in msg_422
+
+    # 7. Also verify Streamable HTTP JSON-RPC tools/call for memory_reflect with Bearer auth
+    next_response["status_code"] = 200
+    next_response["body"] = {
+        "space_id": "team:eng",
+        "answer": "Streamable HTTP reflect ok",
+        "citations": [],
+        "evidence_count": 0,
+        "hops_executed": 0,
+        "saved_observation_id": None,
+        "review_id": None,
+        "used_tokens_estimate": 0,
+        "degraded": False,
+        "latency_ms": 2.0,
+    }
+    http_app = mcp_server_mod.build_streamable_http_app(
+        cfg,
+        client_factory=client_factory,
+        stateless_http=True,
+        json_response=True,
+    )
+    async with http_app.router.lifespan_context(http_app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=http_app),
+            base_url="http://127.0.0.1:8766",
+        ) as http_client:
+            resp = await http_client.post(
+                "/mcp",
+                headers={
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer reflect-secret-token-xyz",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "memory_reflect",
+                        "arguments": {"query": "HTTP reflect ping"},
+                    },
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            result = resp.json()["result"]
+            assert result.get("isError", False) is False
+            payload = json.loads(result["content"][0]["text"])
+            assert payload["answer"] == "Streamable HTTP reflect ok"
+            assert payload["saved_observation_id"] is None
+            assert captured[-1][1] == "/v1/spaces/team%3Aeng/reflect"
+            assert captured[-1][3]["save_as_observation"] is False

@@ -7,7 +7,7 @@
 - `plugin.json`：Agent Plugins 1.0 清单文件，声明 `skills/memohub-memory` 与默认 `mcp.json`。
 - `mcp.json`：**Personal 模式（`stdio`）** MCP 启动配置，通过 `uv run --directory "../.." python -X utf8 -m memohub.mcp_server.server --transport stdio` 启动，默认连接本地 `http://127.0.0.1:8765`。
 - `mcp.team.json`：**Team / Infra 模式（`streamable-http`）** MCP 模板配置，指向团队统一 MCP 端点 `http://127.0.0.1:8766/mcp`，使用 `Authorization: Bearer ${MEMOHUB_API_KEY}` 鉴权。
-- `skills/memohub-memory/SKILL.md`：便携记忆技能说明（覆盖 9 个 MCP 工具：`memory_profile` / `memory_recall` / `memory_retain` / `memory_browse` / `memory_forget` / `memory_slot_get` / `memory_slot_set` / `memory_review_list` / `memory_review_decide`，含 L0/L1/L2 渐进浏览、四档 ACL、双时间轴 `as_of` 与团队审批/撤回）。
+- `skills/memohub-memory/SKILL.md`：便携记忆技能说明（覆盖 10 个 MCP 工具：`memory_profile` / `memory_recall` / `memory_retain` / `memory_browse` / `memory_forget` / `memory_slot_get` / `memory_slot_set` / `memory_review_list` / `memory_review_decide` / `memory_reflect`，含 L0/L1/L2 渐进浏览、四档 ACL、双时间轴 `as_of`、团队审批/撤回与默认只读的 3 跳下钻综合推理问答）。
 
 ---
 
@@ -45,5 +45,5 @@
 ### 5. Claude Code
 - **原生 Hook + 便携插件协同**：
   - 本仓库 `plugins/claude-code/` 提供零额外 Tool Call 的 `SessionStart` / `UserPromptSubmit` / `Stop` 原生 Hook；
-  - 同时可将本目录通过 `claude --plugin-dir "<path-to-memohub>/packages/agent-plugin"` 挂载（或在 `.mcp.json` 中合并 `mcp.json` / `mcp.team.json`），用于手动 `memory_browse`、`as_of` 时间回放与 `memory_forget` 纠偏/擦除。
+  - 同时可将本目录通过 `claude --plugin-dir "<path-to-memohub>/packages/agent-plugin"` 挂载（或在 `.mcp.json` 中合并 `mcp.json` / `mcp.team.json`），用于手动 `memory_browse`、`memory_reflect` 下钻推理、`as_of` 时间回放与 `memory_forget` 纠偏/擦除。
   - 多 Harness 共享同一记忆空间时，请在各客户端保持一致的 `MEMOHUB_SPACE_ID`（如 `personal:owner` 或 `team:<project>`），并用 `MEMOHUB_AGENT_ID` 区分客户端身份。

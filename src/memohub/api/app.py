@@ -43,6 +43,8 @@ from memohub.models import (
     ProfileUpdateRequest,
     RecallRequest,
     RecallResponse,
+    ReflectRequest,
+    ReflectResponse,
     RequestContext,
     RetainRequest,
     RetainResponse,
@@ -135,6 +137,13 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
         "description": (
             "Visibility-bucketed Dream consolidation: same-bucket redundant L1 deduplication, "
             "time-decay weight refresh, and L2_observation synthesis."
+        ),
+    },
+    {
+        "name": "reflect",
+        "description": (
+            "Bounded <=3-hop read-only-by-default drill-down Q&A (`reflect`) with verified "
+            "`1..M` citations and privacy-guarded optional `L2_observation` write-back."
         ),
     },
     {
@@ -595,6 +604,34 @@ async def run_dream(
     body: Annotated[DreamRequest, Body(default_factory=DreamRequest)],
 ) -> DreamResponse:
     return await engine.run_dream(ctx, space_id, body)
+
+
+@app.post(
+    "/v1/spaces/{space_id}/reflect",
+    tags=["reflect"],
+    response_model=ReflectResponse,
+    summary="Bounded drill-down Q&A synthesis over authorized memory",
+    description=(
+        "Execute bounded <=3-hop SQL-ACL-enforced evidence collection (Profile, Slots, RRF + "
+        "1-2 hop light graph, `L2_observation`, and optional hop-3 L0 provenance) within "
+        "`budget_tokens` and `as_of`, synthesize a grounded answer with anti-hallucination "
+        "`1..M` citations (strictly read-only by default), and enforce privacy anti-laundering, "
+        "WriteGuard, ACL, and `review_policy` guards when `save_as_observation=true`."
+    ),
+    responses={
+        401: _ERR_401,
+        403: _ERR_403,
+        422: _ERR_422_GUARD,
+        503: _ERR_503,
+    },
+)
+async def reflect(
+    space_id: str,
+    body: ReflectRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> ReflectResponse:
+    return await engine.reflect(ctx, space_id, body)
 
 
 @app.put(

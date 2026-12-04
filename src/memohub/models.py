@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 def utc_now() -> datetime:
@@ -587,4 +587,65 @@ class DreamResponse(BaseModel):
     skipped_buckets: int = 0
     aborted_buckets: int = 0
     buckets: list[DreamBucketSummary] = Field(default_factory=list)
+    latency_ms: float = 0.0
+
+
+class ReflectRequest(BaseModel):
+    """Request payload for bounded <=3-hop read-only-by-default Reflect synthesis Q&A."""
+
+    query: str = Field(..., min_length=1)
+    subject_id: str | None = None
+    as_of: datetime | None = None
+    budget_tokens: int = Field(default=3072, ge=128, le=16384)
+    max_hops: int = Field(default=2, ge=0, le=3)
+    top_k: int = Field(default=8, ge=1, le=30)
+    include_profile: bool = True
+    include_slots: bool = True
+    uri_prefix: str | None = None
+    filters: RecallFilters | None = None
+    enable_rerank: bool | None = None
+    save_as_observation: bool = False
+    visibility: Visibility | None = None
+
+
+class ReflectCitation(BaseModel):
+    """Verified provenance citation mapped back from a 1..M integer evidence index."""
+
+    index: int = Field(..., ge=1)
+    kind: Literal["memory", "observation", "slot", "profile", "source"]
+    memory_id: str | None = None
+    slot_key: str | None = None
+    source_id: str | None = None
+    uri_path: str | None = None
+    visibility: Visibility | None = None
+    excerpt: str = ""
+
+
+class ReflectSynthesisResult(BaseModel):
+    """Structured synthesis output returned by ModelRouter.reflect."""
+
+    answer: str
+    cited_indices: list[int] = Field(default_factory=list)
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+
+    @field_validator("cited_indices", mode="before")
+    @classmethod
+    def _strip_bool_indices(cls, value: Any) -> Any:
+        if isinstance(value, list):
+            return [item for item in value if not isinstance(item, bool)]
+        return value
+
+
+class ReflectResponse(BaseModel):
+    """Response returned by POST /v1/spaces/{space_id}/reflect."""
+
+    space_id: str
+    answer: str
+    citations: list[ReflectCitation] = Field(default_factory=list)
+    evidence_count: int = 0
+    hops_executed: int = 0
+    saved_observation_id: str | None = None
+    review_id: str | None = None
+    used_tokens_estimate: int = 0
+    degraded: bool = False
     latency_ms: float = 0.0

@@ -16,7 +16,12 @@ import httpx
 
 from memohub.config import Settings
 from memohub.exceptions import ConfigurationError, EmbeddingDimensionError
-from memohub.models import ConsolidationResult, ExtractionResult, utc_now
+from memohub.models import (
+    ConsolidationResult,
+    ExtractionResult,
+    ReflectSynthesisResult,
+    utc_now,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -235,6 +240,26 @@ in English; never translate Chinese input into English or vice versa).
 
 Return ONLY raw valid JSON matching this schema with no commentary."""
 
+_REFLECT_SYSTEM_PROMPT = """\
+You are a precision memory synthesis and question-answering engine for MemoHub.
+Given a user question and a numbered list of authorized evidence entries `[1]..[M]`
+(including profile entries, structured slots, recalled facts, consolidated observations,
+and raw source excerpts), synthesize a concise, accurate answer grounded STRICTLY in the
+provided evidence.
+
+Output ONLY a strict JSON object with these keys:
+- "answer": clear, self-contained answer grounded strictly in the provided evidence entries
+  (NEVER invent ungrounded facts, entities, or claims outside `[1]..[M]`)
+- "cited_indices": array of 1-based integers from `[1]..[M]` identifying every evidence entry
+  that supports your answer. NEVER invent indices or IDs not present in `[1]..[M]`.
+- "confidence": float between 0.0 and 1.0 reflecting evidence support
+
+Language rule: Preserve the original language (Chinese or English) and exact proper nouns,
+code tokens, file paths, and identifiers from the question and evidence (answer Chinese
+questions in Chinese and English questions in English; never translate proper nouns).
+
+Return ONLY raw valid JSON matching this schema with no commentary."""
+
 
 def _parse_chat_json_content(body: Any) -> Any:
     """Extract and tolerantly parse JSON content from an OpenAI-compatible chat completion body."""
@@ -311,6 +336,35 @@ def _normalize_consolidation_payload(payload: Any) -> dict[str, Any]:
         )
 
     return {"observations": cleaned_observations}
+
+
+def _normalize_reflect_payload(payload: Any) -> dict[str, Any]:
+    """Tolerantly normalize LLM Reflect Q&A JSON with strict integer cited_indices."""
+    if not isinstance(payload, dict):
+        raise ValueError("LLM reflect response must be a JSON object")
+
+    raw_answer = payload.get("answer")
+    if not isinstance(raw_answer, str) or not raw_answer.strip():
+        raise ValueError("LLM reflect response missing non-empty 'answer' string")
+    answer = raw_answer.strip()
+
+    cited_indices = _coerce_strict_int_indices(payload.get("cited_indices"))
+
+    raw_conf = payload.get("confidence")
+    if raw_conf is None or isinstance(raw_conf, bool):
+        confidence = 0.85
+    else:
+        try:
+            val = float(raw_conf)
+            confidence = max(0.0, min(1.0, val)) if math.isfinite(val) else 0.85
+        except (TypeError, ValueError):
+            confidence = 0.85
+
+    return {
+        "answer": answer,
+        "cited_indices": cited_indices,
+        "confidence": confidence,
+    }
 
 
 def _strip_json_fences(raw: str) -> str:
@@ -644,3 +698,55 @@ class ModelRouter:
         parsed = _parse_chat_json_content(body)
         normalized = _normalize_consolidation_payload(parsed)
         return ConsolidationResult.model_validate(normalized)
+
+    async def reflect(
+        self,
+        query: str,
+        evidence: list[tuple[int, str]],
+    ) -> ReflectSynthesisResult:
+        """Synthesize a grounded answer from `[1]..[M]` integer-numbered authorized evidence."""
+        api_key = self.cfg.llm_api_key.strip()
+        if not api_key:
+            raise ConfigurationError("MEMOHUB_LLM_API_KEY is required for Reflect Q&A.")
+        cleaned_query = query.strip()
+        if not cleaned_query or not evidence:
+            return ReflectSynthesisResult(
+                answer="No authorized memory evidence found for this query.",
+                cited_indices=[],
+                confidence=0.0,
+            )
+
+        formatted_evidence = "\n".join(f"[{idx}] {text}" for idx, text in evidence)
+        user_prompt = (
+            f"question:\n{cleaned_query}\n\n"
+            f"authorized_evidence:\n{formatted_evidence}"
+        )
+
+        url = f"{self.cfg.llm_base_url.rstrip('/')}/chat/completions"
+        payload: dict[str, Any] = {
+            "model": self.cfg.llm_model,
+            "temperature": 0.0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": _REFLECT_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        reasoning_effort = self.cfg.llm_reasoning_effort.strip()
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
+
+        async with _create_async_client(
+            url, timeout=self.cfg.llm_timeout_s, transport=self._transport
+        ) as client:
+            resp = await client.post(
+                url,
+                headers={"Authorization": f"Bearer {api_key}"},
+                json=payload,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+
+        parsed = _parse_chat_json_content(body)
+        normalized = _normalize_reflect_payload(parsed)
+        return ReflectSynthesisResult.model_validate(normalized)

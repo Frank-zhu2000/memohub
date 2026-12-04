@@ -3036,7 +3036,8 @@ async def test_postgres_cascade_erase_subject_derived_l2_observation_closure() -
     src_derived_sql, src_derived_params = derived_select_calls[0]
     assert "JOIN memory_sources s" in src_derived_sql
     assert "s.subject_id = %s" in src_derived_sql
-    assert src_derived_params == ["t_erase_obs", "team:eng", "alice", "team:eng"]
+    assert "jsonb_typeof(m.attrs_json -> 'derived_from_subjects') = 'array'" in src_derived_sql
+    assert src_derived_params == ["t_erase_obs", "team:eng", "alice", "team:eng", "alice"]
 
     derived_sql, derived_params = derived_select_calls[1]
     assert "p.parent_memory_id = ANY(%s)" in derived_sql
@@ -3102,6 +3103,71 @@ async def test_postgres_cascade_erase_subject_derived_l2_observation_closure() -
         assert "LEFT(m.space_id, 9) != 'personal:'" in gsql
         assert "sp.kind = 'personal'" in gsql
     _assert_sql_placeholders_balanced(pool)
+
+
+async def test_postgres_get_provenance_source_acl_and_restricted_write_helper() -> None:
+    """PG get_provenance pushes 4-tier source ACL; restricted write helper enforces SQL ACL."""
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    alice = RequestContext(
+        tenant_id="t_pg_m3", user_id="alice", agent_id="agent_a", roles=["member"]
+    )
+    admin = RequestContext(
+        tenant_id="t_pg_m3", user_id="boss", agent_id="agent_admin", roles=["admin"]
+    )
+
+    # 1. get_provenance joins memory_items m and pushes 4-tier source ACL onto memory_sources s
+    pool.fetchone_queue.append({"?column?": 1})
+    pool.fetchall_queue.append([])
+    res = await repo.get_provenance(alice, "mem_sec_1")
+    assert res == []
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_pg_m3",))
+    prov_sql, _ = pool.executed[2]
+    assert "JOIN memory_items m" in prov_sql
+    assert "s.visibility = 'private' AND s.subject_id = %s" in prov_sql
+    assert "s.visibility = 'agent' AND s.agent_id = %s" in prov_sql
+    assert "s.visibility = 'restricted'" in prov_sql
+    assert "NULLIF(BTRIM(s.uri_hint), '')" in prov_sql
+    _assert_sql_placeholders_balanced(pool)
+
+    # 2. assert_restricted_observation_writable rejects unauthorized member and allows authorized
+    pool.executed.clear()
+    pool.fetchone_queue.extend([{"kind": "team", "owner_id": "boss", "has_write_acl": True}, None])
+    with pytest.raises(PermissionError):
+        await repo.assert_restricted_observation_writable(
+            alice,
+            "team:eng",
+            "mem://team/eng/sec/observations/obs_0123456789ab.md",
+            "uri:mem://team/eng/sec",
+        )
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_pg_m3",))
+    _assert_sql_placeholders_balanced(pool)
+
+    pool.executed.clear()
+    pool.fetchone_queue.extend(
+        [{"kind": "team", "owner_id": "boss", "has_write_acl": True}, {"?column?": 1}]
+    )
+    await repo.assert_restricted_observation_writable(
+        alice,
+        "team:eng",
+        "mem://team/eng/sec/observations/obs_0123456789ab.md",
+        "uri:mem://team/eng/sec",
+    )
+    _assert_sql_placeholders_balanced(pool)
+
+    # Admin short-circuits with 0 SQL queries
+    pool.executed.clear()
+    await repo.assert_restricted_observation_writable(
+        admin,
+        "team:eng",
+        "mem://team/eng/sec/observations/obs_0123456789ab.md",
+        "uri:mem://team/eng/sec",
+    )
+    assert pool.executed == []
 
 
 @pytest.mark.postgres

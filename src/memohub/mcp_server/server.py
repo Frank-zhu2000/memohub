@@ -177,7 +177,7 @@ def create_mcp_server(
     *,
     client_factory: Callable[[float], httpx.AsyncClient] | None = None,
 ) -> MCPServer:
-    """Create the thin MCPServer registering MemoHub's 7 memory & slot tools."""
+    """Create the thin MCPServer registering MemoHub's 10 memory, slot, review & reflect tools."""
     cfg = config or McpServerConfig.from_env()
     server = MCPServer("memohub")
 
@@ -409,6 +409,50 @@ def create_mcp_server(
         return await _request_json(
             client_factory, cfg, "POST", path, json_body={"reason": reason}
         )
+
+    @server.tool()
+    async def memory_reflect(
+        query: str,
+        space_id: str | None = None,
+        subject_id: str | None = None,
+        as_of: str | None = None,
+        budget_tokens: int = 3072,
+        max_hops: int = 2,
+        top_k: int = 8,
+        include_profile: bool = True,
+        include_slots: bool = True,
+        uri_prefix: str | None = None,
+        save_as_observation: bool = False,
+        visibility: str | None = None,
+    ) -> dict[str, Any]:
+        """Synthesize a cited answer across <=3 authorized hops (read-only by default)."""
+        if not query or not query.strip():
+            raise MemoHubToolError("memory_reflect requires a non-empty 'query'.")
+        if isinstance(max_hops, bool) or not (0 <= max_hops <= 3):
+            raise MemoHubToolError(
+                "memory_reflect 'max_hops' must be an integer between 0 and 3."
+            )
+        target_space = space_id or cfg.default_space
+        payload: dict[str, Any] = {
+            "query": query,
+            "budget_tokens": budget_tokens,
+            "max_hops": max_hops,
+            "top_k": top_k,
+            "include_profile": include_profile,
+            "include_slots": include_slots,
+            "save_as_observation": save_as_observation,
+        }
+        if subject_id is not None:
+            payload["subject_id"] = subject_id
+        if as_of is not None:
+            payload["as_of"] = as_of
+        if uri_prefix is not None:
+            payload["uri_prefix"] = uri_prefix
+        if visibility is not None:
+            payload["visibility"] = visibility
+
+        path = f"/v1/spaces/{_encode_segment(target_space)}/reflect"
+        return await _request_json(client_factory, cfg, "POST", path, json_body=payload)
 
     return server
 

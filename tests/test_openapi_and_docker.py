@@ -45,6 +45,7 @@ _EXPECTED_TAGS = {
     "reviews",
     "graph",
     "dream",
+    "reflect",
     "mem0-compat",
 }
 
@@ -58,6 +59,7 @@ _EXPECTED_CORE_PATHS = {
     "/v1/spaces/{space_id}/recall",
     "/v1/spaces/{space_id}/graph",
     "/v1/spaces/{space_id}/dream",
+    "/v1/spaces/{space_id}/reflect",
     "/v1/spaces/{space_id}/slots/{slot_key}",
     "/v1/spaces/{space_id}/slots",
     "/v1/spaces/{space_id}/slots/{slot_key}:invalidate",
@@ -108,6 +110,9 @@ _EXPECTED_RESPONSE_SCHEMAS = {
     "DreamRequest",
     "DreamBucketSummary",
     "DreamResponse",
+    "ReflectRequest",
+    "ReflectCitation",
+    "ReflectResponse",
     "ErrorResponse",
     "ConflictErrorResponse",
     "WriteBlockedErrorResponse",
@@ -217,6 +222,7 @@ def test_openapi_schema_completeness_and_checked_in_snapshot_sync() -> None:
     assert "503" not in paths["/compat/mem0/v1/memories"]["post"]["responses"]
     assert "503" not in paths["/compat/mem0/v3/memories/add"]["post"]["responses"]
     assert "503" in paths["/v1/spaces/{space_id}/recall"]["post"]["responses"]
+    assert "503" in paths["/v1/spaces/{space_id}/reflect"]["post"]["responses"]
     assert "503" in paths["/compat/mem0/v1/memories/search"]["post"]["responses"]
     assert "503" in paths["/compat/mem0/v3/memories/search"]["post"]["responses"]
 

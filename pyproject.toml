@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "memohub"
-version = "0.2.0"
+version = "0.3.0"
 description = "Unified governable memory platform for multi-harness personal, team, and enterprise agent infra."
 readme = "README.md"
 requires-python = ">=3.11"

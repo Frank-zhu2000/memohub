@@ -14,7 +14,15 @@ from memohub import __version__
 from memohub.cli import build_parser, export_openapi_schema
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_VERSION = "0.2.0"
+MIN_V02_VERSION = (0, 2, 0)
+
+
+def _parse_semver(version_str: str) -> tuple[int, int, int]:
+    parts = version_str.split(".")
+    assert len(parts) == 3 and all(p.isdigit() for p in parts), (
+        f"Expected X.Y.Z semver, got {version_str!r}"
+    )
+    return (int(parts[0]), int(parts[1]), int(parts[2]))
 
 V02_NON_FIXTURE_DELIVERABLES: tuple[Path, ...] = (
     REPO_ROOT / "pyproject.toml",
@@ -93,38 +101,41 @@ def _find_public_ipv4_addresses(content: str) -> list[str]:
 
 
 def test_v02_version_synchronized_across_pyproject_init_lock_cli_and_openapi() -> None:
-    """pyproject.toml, __init__.py, uv.lock, CLI --version, and docs/openapi.json all say 0.2.0."""
+    """pyproject.toml, __init__.py, uv.lock, CLI --version, and docs/openapi.json stay in sync
+    at version >= 0.2.0.
+    """
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == EXPECTED_VERSION
-    assert __version__ == EXPECTED_VERSION
+    current_version = pyproject["project"]["version"]
+    assert _parse_semver(current_version) >= MIN_V02_VERSION
+    assert __version__ == current_version
 
     lock_doc = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
     memohub_pkgs = [pkg for pkg in lock_doc.get("package", []) if pkg.get("name") == "memohub"]
     assert len(memohub_pkgs) == 1
-    assert memohub_pkgs[0]["version"] == EXPECTED_VERSION
+    assert memohub_pkgs[0]["version"] == current_version
 
     parser = build_parser()
     version_actions = [a for a in parser._actions if "--version" in a.option_strings]
     assert len(version_actions) == 1
-    assert getattr(version_actions[0], "version", None) == f"memohub {EXPECTED_VERSION}"
+    assert getattr(version_actions[0], "version", None) == f"memohub {current_version}"
 
     openapi_path = REPO_ROOT / "docs" / "openapi.json"
     snapshot_text = openapi_path.read_text(encoding="utf-8")
     assert snapshot_text == f"{export_openapi_schema()}\n"
     schema = json.loads(snapshot_text)
     assert schema["openapi"].startswith("3.1")
-    assert schema["info"]["version"] == EXPECTED_VERSION
+    assert schema["info"]["version"] == current_version
 
 
 def test_v02_ci_workflow_enforces_64_case_q1_q8_and_40_case_compat_gates() -> None:
-    """GitHub Actions CI preserves 3 jobs and upgrades eval gate to Q1-Q8 (64) + Q1-Q5 (40)."""
+    """GitHub Actions CI preserves 3 jobs and runs Q1-Q8 (64) & Q1-Q5 (40) compat gates."""
     ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
     doc = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
     jobs = doc.get("jobs", {})
     assert {"lint-unit-eval", "postgres-rls-contract", "docker-team-image"}.issubset(jobs.keys())
 
     lint_job = jobs["lint-unit-eval"]
-    assert "Q1-Q8" in lint_job["name"]
+    assert "Q1-Q8" in lint_job["name"] or "Q1-Q12" in lint_job["name"]
 
     run_commands = [str(step.get("run", "")) for step in lint_job.get("steps", [])]
     joined = "\n".join(run_commands)
@@ -134,6 +145,10 @@ def test_v02_ci_workflow_enforces_64_case_q1_q8_and_40_case_compat_gates() -> No
     ) in joined
     assert "uv run pytest -v -W error" in joined
     assert any(cmd.strip() == "uv run memohub eval --json" for cmd in run_commands)
+    assert any(
+        "uv run memohub eval --dataset evals/q1_q8_benchmark.json --json" in cmd
+        for cmd in run_commands
+    )
     assert any(
         "uv run memohub eval --dataset evals/q1_q5_benchmark.json --json" in cmd
         for cmd in run_commands

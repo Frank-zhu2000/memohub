@@ -19,4 +19,4 @@
 
 - [x] 4.1 先编写 `tests/test_v10_redis_s3_tiering.py` 端到端失败测试（覆盖画像热缓存命中与 `update_profile`/`grant_acl`/`approve_review`/`erase_subject` 精准失效、多并发 Worker 分布式锁互斥、`POST /v1/spaces/{space_id}/archive` 权限门禁 `403`/成功归档、L0 `retain()` MD5 幂等保持、`provenance`/`uri/read?tier=L2`/`refs/*.md`/Personal `.md`/`reflect(max_hops=3)` 透明解密回填、`erase_subject` 同步清理 S3 密文 + Redis 热键 + 销毁 `DEK` 后零残留）。
 - [x] 4.2 在 `src/memohub/core/{buffer_worker,dream_worker,engine}.py` 与 `src/memohub/api/app.py` 完成缓存、分布式锁、KMS、冷归档与透明回填接线，注册 `POST /v1/spaces/{space_id}/archive` 并导出同步 `docs/openapi.json`。
-- [ ] 4.3 运行全量门禁（`openspec validate --all --strict`、`uv run ruff check`、`uv run pytest -v -W error`、`uv run memohub eval --json` 96/96 + 64/64 + 40/40 全绿）及 `memohub-cloud` 真机 PostgreSQL 16 `FORCE RLS` + Redis 7 + MinIO 联调验证，经独立审查 Worker 审校清零后提交 PR。
+- [x] 4.3 运行全量门禁（`openspec validate --all --strict`、`uv run ruff check`、`uv run pytest -v -W error`、`uv run memohub eval --json` 96/96 + 64/64 + 40/40 全绿）及 `memohub-cloud` 真机 PostgreSQL 16 `FORCE RLS` + Redis 7 + MinIO 联调验证，经独立审查 Worker 审校清零后提交 PR。

@@ -1854,9 +1854,14 @@ class PostgresRepository(StorageRepository):
                           SELECT id FROM memory_items
                           WHERE tenant_id = %s AND user_id = %s{items_filter}
                       )
+                      OR entity_id IN (
+                          SELECT id FROM entities
+                          WHERE tenant_id = %s AND visibility = 'private'
+                            AND user_id = %s{entities_filter}
+                      )
                   )
                 """,
-                [*scoped_prefix_params, *subject_params, *subject_params],
+                [*scoped_prefix_params, *subject_params, *subject_params, *subject_params],
             )
             links_count = max(0, int(cur.rowcount or 0))
 
@@ -3423,21 +3428,19 @@ class PostgresRepository(StorageRepository):
         canonical_name = normalize_entity_name(raw_name)
         if not canonical_name:
             raise ValueError("Entity name must normalize to a non-empty canonical_name")
+        display_name = entity.name.strip() or canonical_name
+        entity_type = entity.entity_type.strip() or "concept"
 
         effective_uri_path = (
             normalize_restricted_uri_bucket(entity.uri_path)
             if entity.visibility == Visibility.RESTRICTED
             else (entity.uri_path or "mem://")
         )
-        effective_owner_scope = (
-            entity.owner_scope.strip()
-            if entity.owner_scope and entity.owner_scope.strip()
-            else compute_entity_owner_scope(
-                entity.visibility,
-                user_id=entity.user_id,
-                agent_id=entity.agent_id,
-                uri_path=effective_uri_path,
-            )
+        effective_owner_scope = compute_entity_owner_scope(
+            entity.visibility,
+            user_id=entity.user_id,
+            agent_id=entity.agent_id,
+            uri_path=effective_uri_path,
         )
         now_utc = utc_now()
         created_utc = _ensure_utc(entity.created_at) or now_utc
@@ -3459,12 +3462,7 @@ class PostgresRepository(StorageRepository):
                     raise PermissionError(
                         f"Entity write ACL denied for space {entity.space_id!r}"
                     )
-            if (
-                entity.visibility == Visibility.RESTRICTED
-                and space_row is not None
-                and "admin" not in ctx.roles
-                and space_row["owner_id"] != ctx.user_id
-            ):
+            if entity.visibility == Visibility.RESTRICTED and "admin" not in ctx.roles:
                 await self._assert_restricted_entity_writable(
                     cur, ctx, entity.space_id, effective_uri_path
                 )
@@ -3515,9 +3513,9 @@ class PostgresRepository(StorageRepository):
                         entity.user_id,
                         entity.agent_id,
                         effective_uri_path,
-                        entity.name,
+                        display_name,
                         canonical_name,
-                        entity.entity_type,
+                        entity_type,
                         max(1, int(entity.mention_count)),
                         created_utc,
                         updated_utc,
@@ -3728,6 +3726,17 @@ class PostgresRepository(StorageRepository):
 
         temp_sql, temp_params = _temporal_clause(as_of)
         acl_sql, acl_params = _memory_graph_acl_clause(ctx, write=False)
+        entity_acl_sql, entity_acl_params = _entity_acl_clause(ctx, write=False)
+        link_entity_guard_sql = f"""(
+            l.entity_id = ''
+            OR EXISTS (
+                SELECT 1 FROM entities e
+                WHERE e.tenant_id = l.tenant_id
+                  AND e.space_id = l.space_id
+                  AND e.id = l.entity_id
+                  AND {entity_acl_sql}
+            )
+        )"""
 
         if verify_seeds:
             await cur.execute(
@@ -3782,6 +3791,7 @@ class PostgresRepository(StorageRepository):
             WHERE l.tenant_id = %s
               AND l.space_id = %s
               AND NOT (m.id = ANY(%s))
+              AND {link_entity_guard_sql}
               AND {neighbor_where}
             ORDER BY l.weight DESC, m.recorded_at DESC, m.id ASC
             """,
@@ -3791,6 +3801,7 @@ class PostgresRepository(StorageRepository):
                 ctx.tenant_id,
                 space_id,
                 excluded_hop1,
+                *entity_acl_params,
                 *neighbor_params,
             ],
         )
@@ -3832,6 +3843,7 @@ class PostgresRepository(StorageRepository):
                 WHERE l.tenant_id = %s
                   AND l.space_id = %s
                   AND NOT (m.id = ANY(%s))
+                  AND {link_entity_guard_sql}
                   AND {neighbor_where}
                 ORDER BY l.weight DESC, m.recorded_at DESC, m.id ASC
                 """,
@@ -3841,6 +3853,7 @@ class PostgresRepository(StorageRepository):
                     ctx.tenant_id,
                     space_id,
                     excluded_hop2,
+                    *entity_acl_params,
                     *neighbor_params,
                 ],
             )

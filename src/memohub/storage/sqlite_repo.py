@@ -3357,13 +3357,7 @@ class SqliteRepository(StorageRepository):
                         raise PermissionError(
                             f"Entity write ACL denied for space {entity.space_id!r}"
                         )
-                if (
-                    entity.visibility == Visibility.RESTRICTED
-                    and not is_personal_space
-                    and space_row is not None
-                    and "admin" not in ctx.roles
-                    and space_row["owner_id"] != ctx.user_id
-                ):
+                if entity.visibility == Visibility.RESTRICTED and "admin" not in ctx.roles:
                     uri_match_sql = _sqlite_entity_uri_prefix_match_sql("?")
                     uri_ok = conn.execute(
                         f"""
@@ -3603,6 +3597,17 @@ class SqliteRepository(StorageRepository):
 
         temp_sql, temp_params = _temporal_clause(as_of)
         acl_sql, acl_params = _memory_graph_acl_clause(ctx, write=False)
+        entity_acl_sql, entity_acl_params = _entity_acl_clause(ctx, write=False)
+        link_entity_guard_sql = f"""(
+            l.entity_id = ''
+            OR EXISTS (
+                SELECT 1 FROM entities e
+                WHERE e.id = l.entity_id
+                  AND e.tenant_id = l.tenant_id
+                  AND e.space_id = l.space_id
+                  AND {entity_acl_sql}
+            )
+        )"""
 
         if seeds_prevalidated:
             authorized_seed_ids = unique_seeds
@@ -3659,6 +3664,7 @@ class SqliteRepository(StorageRepository):
                     FROM memory_links l
                     WHERE l.tenant_id = ? AND l.space_id = ?
                       AND l.from_memory_id IN ({frontier_ph})
+                      AND {link_entity_guard_sql}
                     UNION ALL
                     SELECT l.to_memory_id AS _parent_id,
                            l.from_memory_id AS _neighbor_id,
@@ -3666,6 +3672,7 @@ class SqliteRepository(StorageRepository):
                     FROM memory_links l
                     WHERE l.tenant_id = ? AND l.space_id = ?
                       AND l.to_memory_id IN ({frontier_ph})
+                      AND {link_entity_guard_sql}
                 )
                 SELECT m.*, he._parent_id, he._edge_weight
                 FROM hop_edges he
@@ -3676,9 +3683,11 @@ class SqliteRepository(StorageRepository):
                     ctx.tenant_id,
                     space_id,
                     *frontier_ids,
+                    *entity_acl_params,
                     ctx.tenant_id,
                     space_id,
                     *frontier_ids,
+                    *entity_acl_params,
                     *base_params,
                     *sorted_excludes,
                 ],

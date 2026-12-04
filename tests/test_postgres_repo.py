@@ -1696,21 +1696,71 @@ async def test_postgres_upsert_entity_acl_bucket_and_atomic_conflict() -> None:
     assert not any("INSERT INTO entities" in sql for sql, _ in pool.executed)
     _assert_sql_placeholders_balanced(pool)
 
-    # 4. Private entity in team space succeeds without team write ACL, normalizes name & scope,
-    #    and uses atomic ON CONFLICT mention_count + 1 RETURNING *
+    # 3b. Non-admin space owner WITHOUT explicit restricted URI ACL MUST also be denied
+    pool.executed.clear()
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "alice", "has_write_acl": False},
+            None,  # restricted URI write ACL denied even for space owner
+        ]
+    )
+    with pytest.raises(PermissionError):
+        await repo.upsert_entity(
+            alice,
+            EntityRecord(
+                id="ent_rest_owner_denied",
+                tenant_id="t_graph",
+                space_id="team:eng",
+                visibility=Visibility.RESTRICTED,
+                user_id="alice",
+                uri_path="mem://team/eng/finance/q1.md",
+                name="Budget",
+                canonical_name="budget",
+            ),
+        )
+    assert not any("INSERT INTO entities" in sql for sql, _ in pool.executed)
+    _assert_sql_placeholders_balanced(pool)
+
+    # 3c. Unprivileged member on uninitialized space (space_row is None) MUST be denied RESTRICTED
+    pool.executed.clear()
+    pool.fetchone_queue.extend(
+        [
+            None,  # space_row is None
+            None,  # restricted URI write ACL denied
+        ]
+    )
+    with pytest.raises(PermissionError):
+        await repo.upsert_entity(
+            alice,
+            EntityRecord(
+                id="ent_rest_uninit_denied",
+                tenant_id="t_graph",
+                space_id="team:uninit",
+                visibility=Visibility.RESTRICTED,
+                user_id="alice",
+                uri_path="mem://team/uninit/finance/q1.md",
+                name="Budget",
+                canonical_name="budget",
+            ),
+        )
+    assert not any("INSERT INTO entities" in sql for sql, _ in pool.executed)
+    _assert_sql_placeholders_balanced(pool)
+
+    # 4. Private entity ignores spoofed owner_scope, strips name/entity_type, succeeds without
+    #    team write ACL, and uses atomic ON CONFLICT mention_count + 1 RETURNING *
     pool.executed.clear()
     priv_ent = EntityRecord(
         id="ent_priv_1",
         tenant_id="t_graph",
         space_id="team:eng",
         visibility=Visibility.PRIVATE,
-        owner_scope="",
+        owner_scope="user:victim",
         user_id="alice",
         agent_id="agent_a",
         uri_path="mem://team/eng/private/note.md",
         name="  ProjectAuroraSecret  ",
         canonical_name="",
-        entity_type="project",
+        entity_type="   ",
         mention_count=1,
         created_at=t0,
         updated_at=t0,
@@ -1718,7 +1768,9 @@ async def test_postgres_upsert_entity_acl_bucket_and_atomic_conflict() -> None:
     stored_priv = priv_ent.model_copy(
         update={
             "owner_scope": "user:alice",
+            "name": "ProjectAuroraSecret",
             "canonical_name": "projectaurorasecret",
+            "entity_type": "concept",
             "mention_count": 2,
         }
     )
@@ -1731,7 +1783,9 @@ async def test_postgres_upsert_entity_acl_bucket_and_atomic_conflict() -> None:
     saved = await repo.upsert_entity(alice, priv_ent)
     assert saved.id == "ent_priv_1"
     assert saved.owner_scope == "user:alice"
+    assert saved.name == "ProjectAuroraSecret"
     assert saved.canonical_name == "projectaurorasecret"
+    assert saved.entity_type == "concept"
     assert saved.mention_count == 2
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_graph",))
     insert_sql, insert_params = pool.executed[2]
@@ -1742,19 +1796,24 @@ async def test_postgres_upsert_entity_acl_bucket_and_atomic_conflict() -> None:
     assert "mention_count = entities.mention_count + 1" in insert_sql
     assert "RETURNING *" in insert_sql
     assert "user:alice" in insert_params
+    assert "user:victim" not in insert_params
+    assert "ProjectAuroraSecret" in insert_params
+    assert "  ProjectAuroraSecret  " not in insert_params
+    assert "concept" in insert_params
     assert "projectaurorasecret" in insert_params
     _assert_sql_placeholders_balanced(pool)
 
-    # 5. Restricted entity normalizes leaf uri_path into directory bucket & owner_scope
+    # 5. Restricted entity with explicit URI write ACL normalizes leaf uri_path & owner_scope
     pool.executed.clear()
     rest_ent = EntityRecord(
         id="ent_rest_1",
         tenant_id="t_graph",
         space_id="team:eng",
         visibility=Visibility.RESTRICTED,
+        owner_scope="uri:mem://team/eng/spoofed",
         user_id="alice",
         uri_path="mem://team/eng/finance/q1.md",
-        name="Q1 Forecast",
+        name="  Q1 Forecast  ",
         canonical_name="Q1 Forecast",
         created_at=t0,
         updated_at=t0,
@@ -1763,21 +1822,24 @@ async def test_postgres_upsert_entity_acl_bucket_and_atomic_conflict() -> None:
         update={
             "uri_path": "mem://team/eng/finance",
             "owner_scope": "uri:mem://team/eng/finance",
+            "name": "Q1 Forecast",
             "canonical_name": "q1 forecast",
         }
     )
     pool.fetchone_queue.extend(
         [
             {"kind": "team", "owner_id": "alice", "has_write_acl": True},
+            {"ok": 1},  # explicit restricted URI write ACL granted
             _fake_entity_row(stored_rest),
         ]
     )
     saved_rest = await repo.upsert_entity(alice, rest_ent)
     assert saved_rest.uri_path == "mem://team/eng/finance"
     assert saved_rest.owner_scope == "uri:mem://team/eng/finance"
-    rest_insert_params = pool.executed[2][1]
+    rest_insert_params = pool.executed[3][1]
     assert "mem://team/eng/finance" in rest_insert_params
     assert "uri:mem://team/eng/finance" in rest_insert_params
+    assert "uri:mem://team/eng/spoofed" not in rest_insert_params
     _assert_sql_placeholders_balanced(pool)
 
 
@@ -2069,6 +2131,8 @@ async def test_postgres_expand_graph_neighbors_per_hop_sql_pushdown_and_weights(
     for hop_sql, hop_params in ((hop1_sql, hop1_params), (hop2_sql, hop2_params)):
         assert "FROM memory_links l" in hop_sql
         assert "JOIN memory_items m" in hop_sql
+        assert "FROM entities e" in hop_sql
+        assert "(e.visibility = 'private' AND e.user_id = %s)" in hop_sql
         assert "(m.visibility = 'private' AND m.user_id = %s)" in hop_sql
         assert "m.status != 'deleted' AND m.valid_from <= %s" in hop_sql
         assert "m.fact_type = ANY(%s)" in hop_sql
@@ -2224,6 +2288,8 @@ async def test_postgres_cascade_erase_subject_11_table_links_and_orphan_entities
     items_idx = next(i for i, s in enumerate(delete_sqls) if "DELETE FROM memory_items" in s)
     entities_idx = next(i for i, s in enumerate(delete_sqls) if "DELETE FROM entities" in s)
     assert links_idx < items_idx < entities_idx
+    assert "OR entity_id IN (" in delete_sqls[links_idx]
+    assert "visibility = 'private'" in delete_sqls[links_idx]
     assert "visibility = 'private' AND user_id = %s" in delete_sqls[entities_idx]
     assert "FROM memory_links l" in delete_sqls[entities_idx]
     assert "jsonb_array_elements_text(" in delete_sqls[entities_idx]

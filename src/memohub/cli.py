@@ -552,6 +552,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
                     os.getenv("MEMOHUB_LLM_API_KEY", ""),
                     os.getenv("MEMOHUB_EMBEDDING_API_KEY", ""),
                     os.getenv("MEMOHUB_JUDGE_API_KEY", ""),
+                    os.getenv("MEMOHUB_RERANK_API_KEY", ""),
                 ),
             )
         print(f"Error: {detail}", file=sys.stderr)

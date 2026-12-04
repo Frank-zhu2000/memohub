@@ -2758,6 +2758,40 @@ async def assert_light_graph_and_erasure_contract(
     assert e_priv_bob.id != e_priv_alice.id
     assert e_priv_bob.owner_scope == "user:bob"
 
+    # Owner-scope anti-spoofing + display_name/entity_type whitespace normalization:
+    # Bob passing spoofed owner_scope="user:alice" MUST be recomputed to "user:bob"
+    # and collide with Bob's own bucket — NEVER returning or mutating Alice's private entity!
+    e_priv_bob_spoof = await repo.upsert_entity(
+        bob,
+        EntityRecord(
+            id="ent_priv_spoof_attempt",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            visibility=Visibility.PRIVATE,
+            owner_scope="user:alice",
+            user_id="bob",
+            agent_id="agent_bob",
+            uri_path="mem://team/graph/private/bob_spoof.md",
+            name="  ProjectAuroraSecret  ",
+            canonical_name="projectaurorasecret",
+            entity_type="   ",
+            created_at=t2,
+            updated_at=t2,
+        ),
+    )
+    assert e_priv_bob_spoof.id == e_priv_bob.id
+    assert e_priv_bob_spoof.id != e_priv_alice.id
+    assert e_priv_bob_spoof.owner_scope == "user:bob"
+    assert e_priv_bob_spoof.user_id == "bob"
+    assert e_priv_bob_spoof.mention_count == 2
+    alice_check_ents, _, _ = await repo.query_graph(
+        alice, "team:graph", entity_name="ProjectAuroraSecret", hops=0
+    )
+    assert [e.id for e in alice_check_ents] == [e_priv_alice.id]
+    assert alice_check_ents[0].mention_count == 1
+
+    # Restricted write ACL (AGENTS.md §2.3): non-admin space owner without explicit URI write ACL
+    # and unprivileged member on an uninitialized space (space_row is None) MUST be denied!
     e_restricted_fin = await repo.upsert_entity(
         admin,
         EntityRecord(
@@ -2777,6 +2811,37 @@ async def assert_light_graph_and_erasure_contract(
     )
     assert e_restricted_fin.uri_path == "mem://team/graph/finance"
     assert e_restricted_fin.owner_scope == "uri:mem://team/graph/finance"
+
+    with pytest.raises(PermissionError):
+        await repo.upsert_entity(
+            owner,
+            EntityRecord(
+                id="ent_rest_owner_denied",
+                tenant_id="tenant_graph",
+                space_id="team:graph",
+                visibility=Visibility.RESTRICTED,
+                user_id="owner",
+                agent_id="agent_owner",
+                uri_path="mem://team/graph/finance/q4.md",
+                name="LedgerVault",
+                canonical_name="ledgervault",
+            ),
+        )
+    with pytest.raises(PermissionError):
+        await repo.upsert_entity(
+            carol,
+            EntityRecord(
+                id="ent_rest_uninit_denied",
+                tenant_id="tenant_graph",
+                space_id="team:uninit_rest",
+                visibility=Visibility.RESTRICTED,
+                user_id="carol",
+                agent_id="agent_carol",
+                uri_path="mem://team/uninit_rest/secret/doc.md",
+                name="UninitSecret",
+                canonical_name="uninitsecret",
+            ),
+        )
 
     e_restricted_legal = await repo.upsert_entity(
         admin,
@@ -3378,6 +3443,108 @@ async def assert_light_graph_and_erasure_contract(
     assert any(lnk.id == "lnk_seed_old" for lnk in past_links)
     assert any(lnk.id == "lnk_old_to_team" for lnk in past_links)
 
+    # 7b. Per-hop SQL ACL on l.entity_id: edges between TEAM memories tagged with a PRIVATE or
+    # unauthorized RESTRICTED entity_id MUST NOT be traversed in expand_graph_neighbors or
+    # query_graph (zero phantom disconnected nodes!).
+    for mid, text in (
+        ("g_ent_acl_seed", "Entity ACL link seed"),
+        ("g_ent_acl_priv_dst", "Team node behind Alice private entity edge"),
+        ("g_ent_acl_fin_dst", "Team node behind Finance restricted entity edge"),
+        ("g_ent_acl_legal_dst", "Team node behind Legal restricted entity edge"),
+    ):
+        await _put_mem(
+            alice,
+            mid,
+            user_id="alice",
+            agent_id="agent_alice",
+            visibility=Visibility.TEAM,
+            uri_path=f"mem://team/graph/ent_acl/{mid}.md",
+            text=text,
+            valid_from=t1,
+            recorded_at=t3,
+        )
+    await repo.upsert_memory_link(
+        alice,
+        MemoryLink(
+            id="lnk_ent_acl_priv",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            from_memory_id="g_ent_acl_seed",
+            to_memory_id="g_ent_acl_priv_dst",
+            link_type=LinkType.ENTITY_COOCCURRENCE,
+            entity_id=e_priv_alice.id,
+            weight=1.0,
+            created_at=t3,
+        ),
+    )
+    await repo.upsert_memory_link(
+        admin,
+        MemoryLink(
+            id="lnk_ent_acl_fin",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            from_memory_id="g_ent_acl_seed",
+            to_memory_id="g_ent_acl_fin_dst",
+            link_type=LinkType.ENTITY_COOCCURRENCE,
+            entity_id=e_restricted_fin.id,
+            weight=1.0,
+            created_at=t3,
+        ),
+    )
+    await repo.upsert_memory_link(
+        admin,
+        MemoryLink(
+            id="lnk_ent_acl_legal",
+            tenant_id="tenant_graph",
+            space_id="team:graph",
+            from_memory_id="g_ent_acl_seed",
+            to_memory_id="g_ent_acl_legal_dst",
+            link_type=LinkType.ENTITY_COOCCURRENCE,
+            entity_id=e_restricted_legal.id,
+            weight=1.0,
+            created_at=t3,
+        ),
+    )
+    # Owner (no restricted URI ACL, not Alice) sees ZERO neighbors and ZERO phantom nodes
+    assert (
+        await repo.expand_graph_neighbors(owner, "team:graph", ["g_ent_acl_seed"], hops=1) == []
+    )
+    _, owner_ea_links, owner_ea_nodes = await repo.query_graph(
+        owner, "team:graph", memory_id="g_ent_acl_seed", hops=1
+    )
+    assert owner_ea_links == []
+    assert [n.id for n in owner_ea_nodes] == ["g_ent_acl_seed"]
+
+    # Bob (ACL on finance/ only) traverses ONLY e_restricted_fin; zero priv/legal phantoms
+    bob_ea_exp = await repo.expand_graph_neighbors(bob, "team:graph", ["g_ent_acl_seed"], hops=1)
+    assert [m.id for m, _, _ in bob_ea_exp] == ["g_ent_acl_fin_dst"]
+    _, bob_ea_links, bob_ea_nodes = await repo.query_graph(
+        bob, "team:graph", memory_id="g_ent_acl_seed", hops=1
+    )
+    assert {n.id for n in bob_ea_nodes} == {"g_ent_acl_seed", "g_ent_acl_fin_dst"}
+    assert [lnk.id for lnk in bob_ea_links] == ["lnk_ent_acl_fin"]
+
+    # Admin traverses restricted finance & legal, NEVER Alice's private entity edge!
+    admin_ea_exp = await repo.expand_graph_neighbors(
+        admin, "team:graph", ["g_ent_acl_seed"], hops=1
+    )
+    assert {m.id for m, _, _ in admin_ea_exp} == {"g_ent_acl_fin_dst", "g_ent_acl_legal_dst"}
+    _, admin_ea_links, admin_ea_nodes = await repo.query_graph(
+        admin, "team:graph", memory_id="g_ent_acl_seed", hops=1
+    )
+    assert {n.id for n in admin_ea_nodes} == {
+        "g_ent_acl_seed",
+        "g_ent_acl_fin_dst",
+        "g_ent_acl_legal_dst",
+    }
+    assert {lnk.id for lnk in admin_ea_links} == {"lnk_ent_acl_fin", "lnk_ent_acl_legal"}
+
+    # Alice can traverse her own e_priv_alice edge (plus her mem://team/graph/ ACL edges)
+    alice_ea_exp = await repo.expand_graph_neighbors(
+        alice, "team:graph", ["g_ent_acl_seed"], hops=1
+    )
+    assert "g_ent_acl_priv_dst" in {m.id for m, _, _ in alice_ea_exp}
+
     # 8. 11-table cascade_erase_subject: zero residue & shared-entity preservation
     e_admin = RequestContext(
         tenant_id="tenant_graph_erase", user_id="boss", agent_id="claude", roles=["admin"]
@@ -3593,13 +3760,65 @@ async def assert_light_graph_and_erasure_contract(
             entity_id=ent_shared_team.id,
         ),
     )
+    # Surviving-memories link tagged with Alice's PRIVATE entity_id MUST also be wiped when
+    # Alice is erased (even though neither endpoint belongs to Alice)!
+    await repo.upsert_memory_link(
+        e_alice,
+        MemoryLink(
+            id="lnk_ge_bb_priv_ref",
+            tenant_id="tenant_graph_erase",
+            space_id="team:g_erase",
+            from_memory_id="ge_b_team_1",
+            to_memory_id="ge_b_team_2",
+            link_type=LinkType.ENTITY_COOCCURRENCE,
+            entity_id=ent_a_priv.id,
+        ),
+    )
 
-    # Admin global erase of Alice (space_id=None): wipes team:g_erase Alice links/entities,
-    # PRESERVES ent_shared_team (still referenced by Bob) AND PRESERVES personal:alice!
+    # Admin global erase of Alice (space_id=None): wipes team:g_erase Alice links/entities
+    # (including lnk_ge_bb_priv_ref referencing ent_a_priv), PRESERVES ent_shared_team & personal!
     admin_ge = await repo.cascade_erase_subject(e_admin, None, "alice")
     assert admin_ge["items"] == 2
-    assert admin_ge["memory_links"] == 2  # lnk_ge_aa + lnk_ge_ab
+    assert admin_ge["memory_links"] == 3  # lnk_ge_aa + lnk_ge_ab + lnk_ge_bb_priv_ref
     assert admin_ge["entities"] == 2  # ent_a_priv + ent_a_solo_team (NOT ent_shared_team!)
+
+    # Zero-memory subject with a private entity referenced by surviving memories' link:
+    # erasing that subject MUST wipe BOTH the dangling link and the private entity!
+    e_dora = RequestContext(
+        tenant_id="tenant_graph_erase", user_id="dora", agent_id="claude", roles=["member"]
+    )
+    ent_dora_priv = await repo.upsert_entity(
+        e_dora,
+        EntityRecord(
+            id="ent_ge_dora_priv",
+            tenant_id="tenant_graph_erase",
+            space_id="team:g_erase",
+            visibility=Visibility.PRIVATE,
+            user_id="dora",
+            name="DoraZeroMemSecret",
+            canonical_name="dorazeromemsecret",
+        ),
+    )
+    await repo.upsert_memory_link(
+        e_dora,
+        MemoryLink(
+            id="lnk_ge_bb_dora_priv",
+            tenant_id="tenant_graph_erase",
+            space_id="team:g_erase",
+            from_memory_id="ge_b_team_1",
+            to_memory_id="ge_b_team_2",
+            link_type=LinkType.ENTITY_COOCCURRENCE,
+            entity_id=ent_dora_priv.id,
+        ),
+    )
+    dora_erased = await repo.cascade_erase_subject(e_admin, "team:g_erase", "dora")
+    assert dora_erased["items"] == 0
+    assert dora_erased["memory_links"] == 1
+    assert dora_erased["entities"] == 1
+    assert (
+        await repo.query_graph(e_dora, "team:g_erase", entity_name="DoraZeroMemSecret")
+        == ([], [], [])
+    )
 
     # Bob still sees ent_shared_team, his 2 memories, and lnk_ge_bb; Alice's entities are gone
     bob_ents, bob_links, bob_nodes = await repo.query_graph(e_bob, "team:g_erase", hops=1)

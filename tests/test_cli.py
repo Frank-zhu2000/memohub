@@ -874,6 +874,17 @@ def test_cli_doctor_reports_redacted_rerank_flags_and_sanitizes_rerank_key(
     assert rerank_secret not in sanitized
     assert "[REDACTED]" in sanitized
 
+    # 4. _cmd_eval cfg=None fallback path also redacts MEMOHUB_RERANK_API_KEY
+    def _fail_settings() -> Settings:
+        raise ValueError(f"Settings init failed with {rerank_secret}")
+
+    monkeypatch.setattr(cli, "Settings", _fail_settings)
+    rc_eval_err = cli.main(["eval"])
+    assert rc_eval_err == 2
+    eval_err = capsys.readouterr()
+    assert rerank_secret not in (eval_err.out + eval_err.err)
+    assert "[REDACTED]" in eval_err.err
+
 
 def test_cli_eval_judge_requires_live_and_fails_fast_without_primary_llm_call(
     tmp_path: Path,

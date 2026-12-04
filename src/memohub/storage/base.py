@@ -12,6 +12,7 @@ from typing import Any, Literal
 from memohub.exceptions import InvalidInputError
 from memohub.models import (
     AclEntry,
+    ColdArchiveBlob,
     EntityRecord,
     ExtractStatus,
     MemoryItem,
@@ -28,6 +29,7 @@ from memohub.models import (
     SlotSchemaSpec,
     SpaceKind,
     SpaceRecord,
+    SubjectKeyRecord,
     UserProfile,
     Visibility,
 )
@@ -830,3 +832,61 @@ class StorageRepository(ABC):
         limit: int = 100,
     ) -> list[SpaceRecord]:
         """List tenant-scoped active spaces eligible for background Dream consolidation."""
+
+    @abstractmethod
+    async def get_active_subject_key(
+        self, ctx: RequestContext, subject_id: str
+    ) -> SubjectKeyRecord | None:
+        """Fetch the active envelope-encrypted DEK record for (ctx.tenant_id, subject_id)."""
+
+    @abstractmethod
+    async def get_subject_key_by_id(
+        self, ctx: RequestContext, key_id: str
+    ) -> SubjectKeyRecord | None:
+        """Fetch a subject key record (active or destroyed) by ID within ctx.tenant_id."""
+
+    @abstractmethod
+    async def create_subject_key(
+        self, ctx: RequestContext, key: SubjectKeyRecord
+    ) -> SubjectKeyRecord:
+        """Persist a wrapped subject DEK record, auto-incrementing key_version after prior keys."""
+
+    @abstractmethod
+    async def destroy_subject_keys(
+        self, ctx: RequestContext, subject_id: str
+    ) -> int:
+        """Zero wrapped_dek/dek_nonce and mark active subject_keys destroyed (crypto-shredding)."""
+
+    @abstractmethod
+    async def list_archivable_sources(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        older_than_days: int = 0,
+        include_offloaded: bool = True,
+        limit: int = 100,
+    ) -> list[MemorySource]:
+        """List done, unarchived L0 sources eligible for cold archiving (owner/admin only)."""
+
+    @abstractmethod
+    async def mark_source_archived(
+        self,
+        ctx: RequestContext,
+        blob: ColdArchiveBlob,
+        *,
+        placeholder: str,
+    ) -> bool:
+        """Atomically record cold_archive_blobs & replace source content keeping content_hash."""
+
+    @abstractmethod
+    async def get_cold_archive_blobs(
+        self, ctx: RequestContext, source_ids: list[str]
+    ) -> dict[str, ColdArchiveBlob]:
+        """Batch fetch cold archive metadata pointers for source_ids within ctx.tenant_id."""
+
+    @abstractmethod
+    async def list_subject_archive_blobs(
+        self, ctx: RequestContext, space_id: str | None, subject_id: str
+    ) -> list[ColdArchiveBlob]:
+        """List archive blobs slated for deletion when eval_subject_erase_access authorizes."""

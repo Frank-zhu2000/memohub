@@ -21,6 +21,7 @@ from memohub.exceptions import ConflictError, EmbeddingDimensionError, InvalidIn
 from memohub.models import (
     AclEntry,
     AclPermission,
+    ColdArchiveBlob,
     EntityRecord,
     ExtractStatus,
     FactType,
@@ -41,8 +42,11 @@ from memohub.models import (
     SlotValueType,
     SpaceKind,
     SpaceRecord,
+    SubjectKeyRecord,
+    SubjectKeyStatus,
     UserProfile,
     Visibility,
+    compute_subject_key_hash,
     utc_now,
 )
 from memohub.storage.base import (
@@ -724,6 +728,39 @@ def _row_to_link(row: sqlite3.Row) -> MemoryLink:
         entity_id=row["entity_id"] or "",
         weight=float(row["weight"]),
         created_at=_parse_dt(row["created_at"]) or utc_now(),
+    )
+
+
+def _row_to_subject_key(row: sqlite3.Row) -> SubjectKeyRecord:
+    return SubjectKeyRecord(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        subject_id_hash=row["subject_id_hash"],
+        key_version=int(row["key_version"]),
+        kms_provider=row["kms_provider"],
+        kek_id=row["kek_id"],
+        wrapped_dek=row["wrapped_dek"],
+        dek_nonce=row["dek_nonce"],
+        status=SubjectKeyStatus(row["status"]),
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
+        destroyed_at=_parse_dt(row["destroyed_at"]),
+    )
+
+
+def _row_to_cold_archive_blob(row: sqlite3.Row) -> ColdArchiveBlob:
+    return ColdArchiveBlob(
+        source_id=row["source_id"],
+        tenant_id=row["tenant_id"],
+        space_id=row["space_id"],
+        subject_id=row["subject_id"],
+        object_key=row["object_key"],
+        archive_uri=row["archive_uri"],
+        key_id=row["key_id"],
+        ciphertext_sha256=row["ciphertext_sha256"],
+        plaintext_sha256=row["plaintext_sha256"],
+        plaintext_bytes=int(row["plaintext_bytes"]),
+        ciphertext_bytes=int(row["ciphertext_bytes"]),
+        archived_at=_parse_dt(row["archived_at"]) or utc_now(),
     )
 
 
@@ -1954,6 +1991,9 @@ class SqliteRepository(StorageRepository):
                 entities_filter = build_erase_space_filter(
                     "entities", space_id, exclude_personal=exclude_personal, pg=False
                 )
+                blobs_filter = build_erase_space_filter(
+                    "cold_archive_blobs", space_id, exclude_personal=exclude_personal, pg=False
+                )
                 space_scope_params: list[Any] = (
                     [ctx.tenant_id, space_id] if space_id is not None else [ctx.tenant_id]
                 )
@@ -2202,6 +2242,13 @@ class SqliteRepository(StorageRepository):
                     """,
                     [*space_scope_params, subject_id, subject_id],
                 )
+                archive_blobs_cur = conn.execute(
+                    f"""
+                    DELETE FROM cold_archive_blobs
+                    WHERE tenant_id = ? AND subject_id = ?{blobs_filter}
+                    """,
+                    subject_params,
+                )
                 sources_cur = conn.execute(
                     f"""
                     DELETE FROM memory_sources
@@ -2230,6 +2277,31 @@ class SqliteRepository(StorageRepository):
                     """,
                     subject_params,
                 )
+                rem_blobs_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM cold_archive_blobs
+                    WHERE tenant_id = ? AND subject_id = ?
+                    """,
+                    (ctx.tenant_id, subject_id),
+                ).fetchone()
+                remaining_blobs = int(rem_blobs_row["cnt"]) if rem_blobs_row is not None else 0
+                destroyed_keys = 0
+                if remaining_blobs == 0:
+                    subject_hash = compute_subject_key_hash(ctx.tenant_id, subject_id)
+                    keys_cur = conn.execute(
+                        """
+                        UPDATE subject_keys
+                        SET wrapped_dek = '',
+                            dek_nonce = '',
+                            status = 'destroyed',
+                            destroyed_at = COALESCE(destroyed_at, ?)
+                        WHERE tenant_id = ? AND subject_id_hash = ?
+                          AND (status = 'active' OR wrapped_dek != '' OR dek_nonce != '')
+                        """,
+                        (_iso(utc_now()), ctx.tenant_id, subject_hash),
+                    )
+                    destroyed_keys = max(0, int(keys_cur.rowcount))
                 return {
                     "items": items_deleted,
                     "sources": sources_cur.rowcount,
@@ -2240,6 +2312,8 @@ class SqliteRepository(StorageRepository):
                     "reviews": reviews_cur.rowcount,
                     "memory_links": links_cur.rowcount,
                     "entities": entities_cur.rowcount,
+                    "archive_blobs": archive_blobs_cur.rowcount,
+                    "destroyed_keys": destroyed_keys,
                 }
 
     def _fetch_space_write_row(
@@ -4857,3 +4931,321 @@ class SqliteRepository(StorageRepository):
                 (ctx.tenant_id, ctx.user_id, is_admin, ctx.user_id, ctx.user_id, limit),
             ).fetchall()
             return [_row_to_space(r) for r in rows]
+
+    async def get_active_subject_key(
+        self, ctx: RequestContext, subject_id: str
+    ) -> SubjectKeyRecord | None:
+        subject_hash = compute_subject_key_hash(ctx.tenant_id, subject_id)
+        with self._read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM subject_keys
+                WHERE tenant_id = ? AND subject_id_hash = ? AND status = 'active'
+                ORDER BY key_version DESC, created_at DESC
+                LIMIT 1
+                """,
+                (ctx.tenant_id, subject_hash),
+            ).fetchone()
+            return _row_to_subject_key(row) if row is not None else None
+
+    async def get_subject_key_by_id(
+        self, ctx: RequestContext, key_id: str
+    ) -> SubjectKeyRecord | None:
+        with self._read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM subject_keys
+                WHERE tenant_id = ? AND id = ?
+                LIMIT 1
+                """,
+                (ctx.tenant_id, key_id),
+            ).fetchone()
+            return _row_to_subject_key(row) if row is not None else None
+
+    async def create_subject_key(
+        self, ctx: RequestContext, key: SubjectKeyRecord
+    ) -> SubjectKeyRecord:
+        if key.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant subject key creation denied")
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                existing_id = conn.execute(
+                    "SELECT tenant_id FROM subject_keys WHERE id = ? LIMIT 1",
+                    (key.id,),
+                ).fetchone()
+                if existing_id is not None:
+                    if str(existing_id["tenant_id"]) != ctx.tenant_id:
+                        raise PermissionError("Cross-tenant subject key overwrite denied")
+                    raise ConflictError(f"Subject key {key.id!r} already exists")
+                ver_row = conn.execute(
+                    """
+                    SELECT COALESCE(MAX(key_version), 0) AS max_ver
+                    FROM subject_keys
+                    WHERE tenant_id = ? AND subject_id_hash = ?
+                    """,
+                    (ctx.tenant_id, key.subject_id_hash),
+                ).fetchone()
+                max_ver = int(ver_row["max_ver"]) if ver_row is not None else 0
+                assigned_version = max_ver + 1 if max_ver > 0 else max(1, int(key.key_version))
+                conn.execute(
+                    """
+                    INSERT INTO subject_keys (
+                        id, tenant_id, subject_id_hash, key_version,
+                        kms_provider, kek_id, wrapped_dek, dek_nonce,
+                        status, created_at, destroyed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        key.id,
+                        ctx.tenant_id,
+                        key.subject_id_hash,
+                        assigned_version,
+                        key.kms_provider,
+                        key.kek_id,
+                        key.wrapped_dek,
+                        key.dek_nonce,
+                        key.status.value,
+                        _iso(key.created_at),
+                        _iso(key.destroyed_at),
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM subject_keys WHERE tenant_id = ? AND id = ? LIMIT 1",
+                    (ctx.tenant_id, key.id),
+                ).fetchone()
+                assert row is not None
+                return _row_to_subject_key(row)
+
+    async def destroy_subject_keys(
+        self, ctx: RequestContext, subject_id: str
+    ) -> int:
+        if not eval_subject_erase_access(ctx, None, subject_id):
+            raise PermissionError(
+                "Only the subject owner or an authorized tenant admin may destroy subject keys"
+            )
+        subject_hash = compute_subject_key_hash(ctx.tenant_id, subject_id)
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                cur = conn.execute(
+                    """
+                    UPDATE subject_keys
+                    SET wrapped_dek = '',
+                        dek_nonce = '',
+                        status = 'destroyed',
+                        destroyed_at = COALESCE(destroyed_at, ?)
+                    WHERE tenant_id = ? AND subject_id_hash = ?
+                      AND (status = 'active' OR wrapped_dek != '' OR dek_nonce != '')
+                    """,
+                    (_iso(utc_now()), ctx.tenant_id, subject_hash),
+                )
+                return max(0, int(cur.rowcount))
+
+    async def list_archivable_sources(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        older_than_days: int = 0,
+        include_offloaded: bool = True,
+        limit: int = 100,
+    ) -> list[MemorySource]:
+        if (
+            isinstance(older_than_days, bool)
+            or not isinstance(older_than_days, int)
+            or older_than_days < 0
+        ):
+            raise ValueError(f"older_than_days must be >= 0, got {older_than_days!r}")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit!r}")
+        with self._read_conn() as conn:
+            space_row = conn.execute(
+                "SELECT kind, owner_id FROM spaces WHERE tenant_id = ? AND id = ? LIMIT 1",
+                (ctx.tenant_id, space_id),
+            ).fetchone()
+            if not eval_acl_manage_access(ctx, space_id, space_row):
+                raise PermissionError(f"Archive access denied for space {space_id!r}")
+
+            params: list[Any] = [ctx.tenant_id, space_id]
+            age_clause = ""
+            if older_than_days > 0:
+                cutoff_iso = _iso(utc_now() - timedelta(days=older_than_days))
+                if include_offloaded:
+                    age_clause = """
+                      AND (
+                          s.created_at <= ?
+                          OR LOWER(TRIM(s.kind)) = 'tool_log'
+                          OR (
+                              json_valid(s.metadata_json)
+                              AND (
+                                  json_type(s.metadata_json, '$.offloaded') = 'true'
+                                  OR json_extract(s.metadata_json, '$.offloaded') = 1
+                              )
+                          )
+                      )
+                    """
+                else:
+                    age_clause = " AND s.created_at <= ?"
+                params.append(cutoff_iso)
+            params.append(limit)
+            rows = conn.execute(
+                f"""
+                SELECT s.*
+                FROM memory_sources s
+                WHERE s.tenant_id = ?
+                  AND s.space_id = ?
+                  AND s.extract_status = 'done'
+                  AND s.deleted_at IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM cold_archive_blobs b
+                      WHERE b.tenant_id = s.tenant_id
+                        AND b.source_id = s.id
+                  ){age_clause}
+                ORDER BY s.created_at ASC, s.id ASC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [_row_to_source(r) for r in rows]
+
+    async def mark_source_archived(
+        self,
+        ctx: RequestContext,
+        blob: ColdArchiveBlob,
+        *,
+        placeholder: str,
+    ) -> bool:
+        if blob.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant archive write denied")
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                space_row = conn.execute(
+                    "SELECT kind, owner_id FROM spaces WHERE tenant_id = ? AND id = ? LIMIT 1",
+                    (ctx.tenant_id, blob.space_id),
+                ).fetchone()
+                if not eval_acl_manage_access(ctx, blob.space_id, space_row):
+                    raise PermissionError(f"Archive write denied for space {blob.space_id!r}")
+
+                src_row = conn.execute(
+                    """
+                    SELECT id, subject_id, metadata_json
+                    FROM memory_sources
+                    WHERE tenant_id = ? AND space_id = ? AND id = ? AND deleted_at IS NULL
+                    LIMIT 1
+                    """,
+                    (ctx.tenant_id, blob.space_id, blob.source_id),
+                ).fetchone()
+                if src_row is None:
+                    return False
+                if str(src_row["subject_id"]) != blob.subject_id:
+                    raise InvalidInputError(
+                        "ColdArchiveBlob subject_id does not match memory_sources.subject_id"
+                    )
+
+                conn.execute(
+                    """
+                    INSERT INTO cold_archive_blobs (
+                        source_id, tenant_id, space_id, subject_id, object_key,
+                        archive_uri, key_id, ciphertext_sha256, plaintext_sha256,
+                        plaintext_bytes, ciphertext_bytes, archived_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (source_id) DO UPDATE SET
+                        object_key = excluded.object_key,
+                        archive_uri = excluded.archive_uri,
+                        key_id = excluded.key_id,
+                        ciphertext_sha256 = excluded.ciphertext_sha256,
+                        plaintext_sha256 = excluded.plaintext_sha256,
+                        plaintext_bytes = excluded.plaintext_bytes,
+                        ciphertext_bytes = excluded.ciphertext_bytes,
+                        archived_at = excluded.archived_at
+                    WHERE cold_archive_blobs.tenant_id = excluded.tenant_id
+                      AND cold_archive_blobs.space_id = excluded.space_id
+                    """,
+                    (
+                        blob.source_id,
+                        ctx.tenant_id,
+                        blob.space_id,
+                        blob.subject_id,
+                        blob.object_key,
+                        blob.archive_uri,
+                        blob.key_id,
+                        blob.ciphertext_sha256,
+                        blob.plaintext_sha256,
+                        int(blob.plaintext_bytes),
+                        int(blob.ciphertext_bytes),
+                        _iso(blob.archived_at),
+                    ),
+                )
+                raw_meta = json.loads(src_row["metadata_json"]) if src_row["metadata_json"] else {}
+                merged_meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+                merged_meta.update(
+                    {
+                        "archived": True,
+                        "archive_uri": blob.archive_uri,
+                        "archive_key_id": blob.key_id,
+                    }
+                )
+                conn.execute(
+                    """
+                    UPDATE memory_sources
+                    SET content = ?, metadata_json = ?
+                    WHERE tenant_id = ? AND space_id = ? AND id = ? AND deleted_at IS NULL
+                    """,
+                    (
+                        placeholder,
+                        json.dumps(merged_meta, ensure_ascii=False),
+                        ctx.tenant_id,
+                        blob.space_id,
+                        blob.source_id,
+                    ),
+                )
+                return True
+
+    async def get_cold_archive_blobs(
+        self, ctx: RequestContext, source_ids: list[str]
+    ) -> dict[str, ColdArchiveBlob]:
+        unique_ids = list(dict.fromkeys(sid for sid in source_ids if sid))
+        if not unique_ids:
+            return {}
+        placeholders = ",".join("?" for _ in unique_ids)
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM cold_archive_blobs
+                WHERE tenant_id = ? AND source_id IN ({placeholders})
+                """,
+                [ctx.tenant_id, *unique_ids],
+            ).fetchall()
+            return {str(r["source_id"]): _row_to_cold_archive_blob(r) for r in rows}
+
+    async def list_subject_archive_blobs(
+        self, ctx: RequestContext, space_id: str | None, subject_id: str
+    ) -> list[ColdArchiveBlob]:
+        with self._read_conn() as conn:
+            space_row = (
+                conn.execute(
+                    "SELECT kind, owner_id FROM spaces WHERE tenant_id = ? AND id = ? LIMIT 1",
+                    (ctx.tenant_id, space_id),
+                ).fetchone()
+                if space_id is not None
+                else None
+            )
+            if not eval_subject_erase_access(ctx, space_id, subject_id, space_row):
+                return []
+            exclude_personal = space_id is None and ctx.user_id != subject_id
+            blobs_filter = build_erase_space_filter(
+                "cold_archive_blobs", space_id, exclude_personal=exclude_personal, pg=False
+            )
+            params: list[Any] = (
+                [ctx.tenant_id, subject_id, space_id]
+                if space_id is not None
+                else [ctx.tenant_id, subject_id]
+            )
+            rows = conn.execute(
+                f"""
+                SELECT * FROM cold_archive_blobs
+                WHERE tenant_id = ? AND subject_id = ?{blobs_filter}
+                ORDER BY archived_at ASC, source_id ASC
+                """,
+                params,
+            ).fetchall()
+            return [_row_to_cold_archive_blob(r) for r in rows]

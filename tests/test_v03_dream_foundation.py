@@ -494,7 +494,7 @@ def test_build_observation_uri_all_buckets(
 
 
 def test_storage_repository_dream_abstract_contract_has_44_methods() -> None:
-    """StorageRepository exposes all 4 new async Dream methods (44 abstract methods total)."""
+    """StorageRepository exposes all 4 new async Dream methods (52 abstract methods incl. v1.0)."""
     abstracts = StorageRepository.__abstractmethods__
     dream_methods = (
         "list_active_l1_for_dream",
@@ -507,7 +507,7 @@ def test_storage_repository_dream_abstract_contract_has_44_methods() -> None:
         method = getattr(StorageRepository, method_name)
         assert inspect.iscoroutinefunction(method), f"{method_name} must be async def"
 
-    assert len(abstracts) == 44
+    assert len(abstracts) == 52
 
     # Verify exact signatures and defaults
     sig_list_l1 = inspect.signature(StorageRepository.list_active_l1_for_dream)

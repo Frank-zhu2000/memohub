@@ -1,0 +1,14 @@
+{
+  "name": "@memohub/opencode-plugin",
+  "version": "0.2.0",
+  "description": "Zero-dependency OpenCode native ESM thin-shell plugin for MemoHub Core REST API (Fail-Open).",
+  "type": "module",
+  "main": "index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {}
+}

@@ -7,15 +7,19 @@
 ## Requirements
 
 ### Requirement: 同核双模存储与多文件顺序迁移
-系统 SHALL 通过统一的 `StorageRepository` 抽象接口（当前 29 个抽象方法）同时支持 Personal 模式（`SQLite + sqlite-vec + jieba FTS5`）与 Team/Infra 模式（`PostgreSQL 16 + pgvector + GIN FTS`），并在初始化时按文件名顺序执行 `migrations/{sqlite,postgres}/*.sql`（当前包含 `001_init.sql` 与 `002_v02_slots.sql`）。中文全文检索 MUST 统一在 Python 层通过 `jieba` 生成空格分隔的 `fts_tokens`，禁止强绑自定义编译的 `pg_jieba`。
+系统 SHALL 通过统一的 `StorageRepository` 抽象接口同时支持 Personal 模式（`SQLite + sqlite-vec + jieba FTS5`）与 Team/Infra 模式（`PostgreSQL 16 + pgvector + GIN FTS`），并在初始化时按文件名顺序执行 `migrations/{sqlite,postgres}/*.sql`（包含 `001_init.sql`、`002_v02_slots.sql` 与 `003_v02_review_queue.sql`）。中文全文检索 MUST 统一在 Python 层通过 `jieba` 生成空格分隔的 `fts_tokens`，禁止强绑自定义编译的 `pg_jieba`。
 
 #### Scenario: SQLite 与 PostgreSQL 启动迁移双库同构
 - **WHEN** `SqliteRepository.init_schema()` 或 `PostgresRepository.init_schema()` 被调用
-- **THEN** 系统 MUST 顺序执行所有迁移文件，创建核心 7 表（`spaces`、`memory_sources`、`memory_items`、`user_profiles`、`memory_provenance`、`memory_revisions`、`memory_acl`）与 `memory_slots` 表及对应索引
+- **THEN** 系统 MUST 顺序执行所有迁移文件，创建核心 7 表（`spaces`、`memory_sources`、`memory_items`、`user_profiles`、`memory_provenance`、`memory_revisions`、`memory_acl`）、`memory_slots` 与 `review_queue` 表及对应索引
 
 #### Scenario: 双模延迟加载依赖隔离
 - **WHEN** 系统在 Personal 模式下运行（未安装 `psycopg`/`pgvector`）或在 Team 模式下运行（未安装 `sqlite-vec`）
 - **THEN** 应用与 CLI MUST 正常启动并仅加载当前模式所需的存储后端驱动
+
+#### Scenario: SQLite 与 PostgreSQL 顺序执行至 003_v02_review_queue 迁移
+- **WHEN** 双库初始化运行全部迁移脚本
+- **THEN** PostgreSQL MUST 为 `review_queue` 开启 `ENABLE ROW LEVEL SECURITY` 与 `FORCE ROW LEVEL SECURITY`（绑定 `app.tenant_id`）并建立空间/状态/主体/提交者索引
 
 ### Requirement: 租户隔离与 PostgreSQL FORCE RLS 双保险
 系统 MUST 在所有读写查询的 SQL `WHERE` 子句中强制绑定 `tenant_id = ctx.tenant_id`，且 PostgreSQL 所有业务表 MUST 开启 `ENABLE ROW LEVEL SECURITY` 与 `FORCE ROW LEVEL SECURITY`（基于 `current_setting('app.tenant_id', true)`），每次事务访问前 MUST 执行 `SELECT set_config('app.tenant_id', %s, true)`。
@@ -40,8 +44,19 @@
 - **THEN** 系统 MUST 拒绝匹配兄弟前缀，不返回 `finance2` 下的受限记录
 
 ### Requirement: 主体级联擦除零残留（cascade_erase_subject）
-系统 SHALL 提供 `cascade_erase_subject(ctx, space_id, subject_id)`，在校验擦除权限（个人空间仅本人可擦除；跨空间仅本人或同租户 `admin` 且不越权擦除他人个人空间）后，于单事务内彻底清除该主体在 `memory_items`、`memory_sources`、`memory_vec`/向量列、`memory_fts`、`memory_provenance`、`memory_revisions`、`user_profiles` 与 `memory_slots` 中的全部记录，且不误伤对照主体数据。
+系统 SHALL 提供 `cascade_erase_subject(ctx, space_id, subject_id)`，在校验擦除权限（个人空间仅本人可擦除；跨空间仅本人或同租户 `admin` 且不越权擦除他人个人空间）后，于单事务内彻底清除该主体在 `memory_items`、`memory_sources`、`memory_vec`/向量列、`memory_fts`、`memory_provenance`、`memory_revisions`、`user_profiles`、`memory_slots` 与 `review_queue` 中的全部记录，且不误伤对照主体数据。
 
 #### Scenario: 级联擦除后全表与本地投影残留严格为 0
 - **WHEN** 合法调用者对包含事实、原始源、画像与槽位的主体执行 `cascade_erase_subject`
 - **THEN** 所有存储表及 Personal 本地 `.md` 投影中该主体残留记录数 MUST 严格为 `0`，且同空间其他主体数据保持完整
+
+#### Scenario: 级联擦除后含 review_queue 在内全部 9 张表与本地投影残留严格为 0
+- **WHEN** 合法调用者对同时拥有普通记忆、槽位、画像与 `review_queue` 条目（含待审/已批/已驳回/已取消/已撤回）的主体执行 `cascade_erase_subject`
+- **THEN** 擦除返回计数 MUST 包含 `review_queue` 清理数，全部 9 张表及本地投影残留 MUST 严格为 `0`，且同空间其他主体审批条目保持完整
+
+### Requirement: 空间配置持久化与审批人 SQL 权限校验
+`StorageRepository` SHALL 提供对称的 `update_space_config(ctx, space_id, config_patch)` 与 `review_queue` CRUD/原子状态流转方法；所有审批队列查询与操作 MUST 在 SQL `WHERE` 层强制施加 `tenant_id` 隔离、PG `FORCE RLS` 与最小权限校验。
+
+#### Scenario: PostgreSQL 非超管角色下跨租户访问 review_queue 零泄露
+- **WHEN** 在开启 `FORCE ROW LEVEL SECURITY` 的 PostgreSQL 实例中切换至 `tenant_b` 事务查询 `review_queue`
+- **THEN** `tenant_a` 的所有审批条目 MUST 被行级策略屏蔽，返回零条记录

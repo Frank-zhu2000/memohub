@@ -31,7 +31,7 @@ jobs:
         run: uv sync --frozen --extra personal --extra team --extra dev
 
       - name: Ruff lint
-        run: uv run ruff check src tests plugins/claude-code/scripts
+        run: uv run ruff check src tests plugins/claude-code/scripts plugins/cursor/scripts plugins/codex/scripts
 
       - name: Pytest full suite (-W error)
         run: uv run pytest -v -W error

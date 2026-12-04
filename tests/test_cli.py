@@ -563,6 +563,7 @@ def test_cli_openapi_exports_valid_utf8_json_and_entry_point(
     )
     assert proc.returncode == 0
     assert "up" in proc.stdout
+    assert "proxy" in proc.stdout
     assert "doctor" in proc.stdout
     assert "openapi" in proc.stdout
     assert "eval" in proc.stdout
@@ -605,3 +606,160 @@ def test_cli_up_emits_doctor_warnings_to_stderr(
         "Warning: PYTHONUTF8=1 is recommended on Windows for UTF-8 path and stdio safety."
         in err_utf8
     )
+
+
+def test_cli_proxy_check_only_ssrf_rejection_redaction_and_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify `memohub proxy` preflight check, SSRF exit-2 rejection, redaction, and launch."""
+    proxy_secret = "mh-proxy-super-secret-999"
+    core_secret = "mh-core-super-secret-888"
+    llm_secret = "sk-llm-super-secret-777"
+    emb_secret = "sk-emb-super-secret-666"
+    _isolate_env(
+        monkeypatch,
+        tmp_path,
+        llm_key=llm_secret,
+        emb_key=emb_secret,
+        api_key=core_secret,
+    )
+    monkeypatch.setenv("MEMOHUB_PROXY_API_KEY", proxy_secret)
+    monkeypatch.delenv("MEMOHUB_PROXY_ALLOWED_UPSTREAM_HOSTS", raising=False)
+    monkeypatch.delenv("MEMOHUB_PROXY_OPENAI_UPSTREAM", raising=False)
+    monkeypatch.delenv("MEMOHUB_PROXY_ANTHROPIC_UPSTREAM", raising=False)
+
+    # 1. Valid configuration with explicit allowlist -> exit 0, sanitized banner, zero secret leaks
+    rc_ok = cli.main(
+        [
+            "proxy",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8767",
+            "--memohub-url",
+            "http://127.0.0.1:8765",
+            "--openai-upstream",
+            "https://api.openai.com/v1",
+            "--anthropic-upstream",
+            "https://api.anthropic.com",
+            "--allowed-hosts",
+            "api.openai.com,api.anthropic.com",
+            "--recall-timeout-ms",
+            "180",
+            "--check-only",
+        ]
+    )
+    assert rc_ok == 0
+    out_ok = capsys.readouterr()
+    combined_ok = out_ok.out + out_ok.err
+    assert "Check passed: proxy configuration valid." in out_ok.out
+    assert "http://127.0.0.1:8767" in out_ok.out
+    assert "https://api.openai.com/v1" in out_ok.out
+    assert "https://api.anthropic.com" in out_ok.out
+    assert "180ms" in out_ok.out
+    for secret in (proxy_secret, core_secret, llm_secret, emb_secret):
+        assert secret not in combined_ok
+
+    # 2. SSRF non-allowlisted upstream host -> exit 2 and zero secret leakage
+    rc_ssrf = cli.main(
+        [
+            "proxy",
+            "--openai-upstream",
+            "https://evil.internal/v1",
+            "--allowed-hosts",
+            "api.openai.com,api.anthropic.com",
+            "--check-only",
+        ]
+    )
+    assert rc_ssrf == 2
+    out_ssrf = capsys.readouterr()
+    assert "openai_upstream" in out_ssrf.err
+    for secret in (proxy_secret, core_secret, llm_secret, emb_secret):
+        assert secret not in (out_ssrf.out + out_ssrf.err)
+
+    # 3. Malformed / embedded-secret upstream URL -> exit 2 and never echoes secret
+    embedded_pw = "embedded-url-pass-555"
+    rc_bad_url = cli.main(
+        [
+            "proxy",
+            "--openai-upstream",
+            f"https://user:{embedded_pw}@api.openai.com/v1",
+            "--check-only",
+        ]
+    )
+    assert rc_bad_url == 2
+    out_bad = capsys.readouterr()
+    assert "Error:" in out_bad.err
+    for secret in (embedded_pw, proxy_secret, core_secret, llm_secret, emb_secret):
+        assert secret not in (out_bad.out + out_bad.err)
+
+    # 3b. Embedded userinfo credentials in --memohub-url -> exit 2 without echoing secret
+    memohub_pw = "secret-pass"
+    rc_bad_mh_url = cli.main(
+        [
+            "proxy",
+            "--memohub-url",
+            f"http://svc:{memohub_pw}@127.0.0.1:8765",
+            "--check-only",
+        ]
+    )
+    assert rc_bad_mh_url == 2
+    out_bad_mh = capsys.readouterr()
+    assert "Error:" in out_bad_mh.err
+    assert "memohub_url" in out_bad_mh.err
+    for secret in (memohub_pw, proxy_secret, core_secret, llm_secret, emb_secret):
+        assert secret not in (out_bad_mh.out + out_bad_mh.err)
+
+    # 4. Launch mode invokes uvicorn.run with validated FastAPI app & overrides
+    uvicorn_runs: list[tuple[Any, str, int, bool]] = []
+
+    def fake_uvicorn_run(app_obj: Any, *, host: str, port: int, reload: bool = False) -> None:
+        uvicorn_runs.append((app_obj, host, port, reload))
+
+    monkeypatch.setattr(cli.uvicorn, "run", fake_uvicorn_run)
+    rc_run = cli.main(
+        [
+            "proxy",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8779",
+            "--recall-timeout-ms",
+            "150",
+            "--allowed-hosts",
+            "api.openai.com,api.anthropic.com",
+        ]
+    )
+    assert rc_run == 0
+    assert len(uvicorn_runs) == 1
+    proxy_app, run_host, run_port, run_reload = uvicorn_runs[0]
+    assert run_host == "127.0.0.1"
+    assert run_port == 8779
+    assert run_reload is False
+    assert proxy_app.state.config.recall_timeout_ms == 150
+    launch_out = capsys.readouterr()
+    for secret in (proxy_secret, core_secret, llm_secret, emb_secret):
+        assert secret not in (launch_out.out + launch_out.err)
+
+    # 5. Console script `memohub-proxy` registered in pyproject.toml and executable in .venv
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'memohub-proxy = "memohub.proxy.app:main"' in pyproject_text
+    proxy_exe = "memohub-proxy.exe" if sys.platform == "win32" else "memohub-proxy"
+    proxy_script = Path(sys.executable).with_name(proxy_exe)
+    assert proxy_script.is_file(), f"Console script not installed at {proxy_script}"
+    proc = subprocess.run(
+        [str(proxy_script), "--check-only"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env={
+            **os.environ,
+            "PYTHONUTF8": "1",
+            "MEMOHUB_PROXY_ALLOWED_UPSTREAM_HOSTS": "api.openai.com,api.anthropic.com",
+        },
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert "Check passed: proxy configuration valid." in proc.stdout

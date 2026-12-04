@@ -64,6 +64,29 @@ services:
     ports:
       - "127.0.0.1:${MEMOHUB_MCP_PORT:-8766}:8766"
 
+  memohub-proxy:
+    build: .
+    profiles: ["proxy"]
+    restart: unless-stopped
+    depends_on:
+      memohub-api:
+        condition: service_healthy
+    command: ["memohub-proxy", "--host", "0.0.0.0", "--port", "8767"]
+    environment:
+      PYTHONUTF8: "1"
+      MEMOHUB_URL: http://memohub-api:8765
+      MEMOHUB_API_KEY: ${MEMOHUB_API_KEY:?Set MEMOHUB_API_KEY in .env before starting team Compose stack}
+      MEMOHUB_PROXY_TENANT_ID: ${MEMOHUB_PROXY_TENANT_ID:-local}
+      MEMOHUB_PROXY_SPACE_ID: ${MEMOHUB_PROXY_SPACE_ID:-personal:owner}
+      MEMOHUB_PROXY_USER_ID: ${MEMOHUB_PROXY_USER_ID:-owner}
+      MEMOHUB_PROXY_AGENT_ID: ${MEMOHUB_PROXY_AGENT_ID:-llm-proxy}
+      MEMOHUB_PROXY_OPENAI_UPSTREAM: ${MEMOHUB_PROXY_OPENAI_UPSTREAM:-https://api.openai.com/v1}
+      MEMOHUB_PROXY_ANTHROPIC_UPSTREAM: ${MEMOHUB_PROXY_ANTHROPIC_UPSTREAM:-https://api.anthropic.com}
+      MEMOHUB_PROXY_ALLOWED_UPSTREAM_HOSTS: ${MEMOHUB_PROXY_ALLOWED_UPSTREAM_HOSTS:-}
+      MEMOHUB_PROXY_RECALL_TIMEOUT_MS: ${MEMOHUB_PROXY_RECALL_TIMEOUT_MS:-200}
+    ports:
+      - "127.0.0.1:${MEMOHUB_PROXY_PORT:-8767}:8767"
+
 volumes:
   memohub_pgdata:
     name: memohub_pgdata

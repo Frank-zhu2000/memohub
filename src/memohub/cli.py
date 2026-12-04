@@ -24,7 +24,14 @@ import uvicorn
 
 from memohub import __version__
 from memohub.config import Settings
+from memohub.exceptions import ConfigurationError
 from memohub.mcp_server.server import McpServerConfig, build_streamable_http_app
+from memohub.proxy.app import (
+    build_proxy_config_from_args,
+    create_proxy_app,
+    format_proxy_banner,
+    redact_secrets,
+)
 
 _LIBPQ_PASSWORD_RE = re.compile(
     r"(?i)(\bpassword\s*=\s*)(?:'(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\"|\S+)"
@@ -445,6 +452,31 @@ def _cmd_up(args: argparse.Namespace) -> int:
     return _run_api_and_optional_mcp(cfg, with_mcp=args.with_mcp, mcp_cfg=mcp_cfg)
 
 
+def _cmd_proxy(args: argparse.Namespace) -> int:
+    try:
+        cfg = build_proxy_config_from_args(args)
+    except (ConfigurationError, ValueError) as exc:
+        sanitized = redact_secrets(
+            str(exc),
+            (
+                os.getenv("MEMOHUB_PROXY_API_KEY", ""),
+                os.getenv("MEMOHUB_API_KEY", ""),
+                os.getenv("MEMOHUB_LLM_API_KEY", ""),
+                os.getenv("MEMOHUB_EMBEDDING_API_KEY", ""),
+            ),
+        )
+        print(f"Error: {sanitized}", file=sys.stderr)
+        return 2
+
+    print(format_proxy_banner(cfg, check_only=bool(args.check_only)))
+    if args.check_only:
+        print("Check passed: proxy configuration valid.")
+        return 0
+
+    uvicorn.run(create_proxy_app(cfg), host=cfg.host, port=cfg.port, reload=False)
+    return 0
+
+
 def _cmd_openapi(args: argparse.Namespace) -> int:
     output = Path(args.output) if args.output else None
     payload = export_openapi_schema(output, indent=args.indent)
@@ -509,6 +541,19 @@ def build_parser() -> argparse.ArgumentParser:
     up_parser.add_argument("--docker-up", action="store_true", default=False)
     up_parser.add_argument("--check-only", action="store_true", default=False)
 
+    proxy_parser = subparsers.add_parser(
+        "proxy",
+        help="Start zero-code OpenAI/Anthropic LLM Proxy thin shell",
+    )
+    proxy_parser.add_argument("--host", default=None)
+    proxy_parser.add_argument("--port", type=int, default=None)
+    proxy_parser.add_argument("--memohub-url", default=None)
+    proxy_parser.add_argument("--openai-upstream", default=None)
+    proxy_parser.add_argument("--anthropic-upstream", default=None)
+    proxy_parser.add_argument("--allowed-hosts", default=None)
+    proxy_parser.add_argument("--recall-timeout-ms", type=int, default=None)
+    proxy_parser.add_argument("--check-only", action="store_true", default=False)
+
     doctor_parser = subparsers.add_parser(
         "doctor",
         help="Inspect runtime dependencies, UTF-8 settings, and API key readiness",
@@ -546,6 +591,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "up":
         return _cmd_up(args)
+    if args.command == "proxy":
+        return _cmd_proxy(args)
     if args.command == "doctor":
         return _cmd_doctor(args)
     if args.command == "openapi":

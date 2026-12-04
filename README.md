@@ -8,20 +8,22 @@
 
 ```text
 memohub/
-├── pyproject.toml                   # Python 3.11+ 工程配置（memohub / memohub-api / memohub-mcp）
-├── .env.example                     # Personal / Team 双模与云端模型环境变量模板
+├── pyproject.toml                   # Python 3.11+ 工程配置（memohub / memohub-api / memohub-mcp / memohub-proxy）
+├── .env.example                     # Personal / Team 双模、云端模型与 LLM Proxy 环境变量模板
 ├── Dockerfile                       # Team/Infra 非 root 容器镜像（Python 3.12 + uv + PYTHONUTF8=1）
 ├── .dockerignore                    # 排除 .env / data/ / *.db / tests/ / .venv/
-├── docker-compose.yml               # Team 单栈编排（pgvector + memohub-api + 可选 mcp profile，仅命名卷）
+├── docker-compose.yml               # Team 单栈编排（pgvector + memohub-api + 可选 mcp/proxy profile，仅命名卷）
 ├── src/memohub/
-│   ├── cli.py                       # 一键运维薄壳 CLI（up / doctor / openapi / eval）
+│   ├── cli.py                       # 一键运维薄壳 CLI（up / proxy / doctor / openapi / eval）
 │   ├── config.py                    # 双模配置（MEMOHUB_MODE=personal|team）
 │   ├── models.py                    # 核心领域模型（双时间轴、双层 Profile、四档 ACL、mem:// URI）
 │   ├── eval_runner.py               # 40 题双语 Q1–Q5 基准评测执行器（离线 CI / --live 云端）
 │   ├── storage/                     # Repository 抽象 + SQLite(sqlite-vec) / PostgreSQL(pgvector+RLS)
 │   ├── core/                        # 写入守卫、云端小模型/Embedding 路由、引擎主干、mem:// & MD 投影器
 │   ├── api/                         # FastAPI 薄壳入口（/v1/* + /compat/mem0/*）
-│   └── mcp_server/                  # mcp 2.x 薄壳服务（memory_profile/recall/retain/browse/forget）
+│   ├── mcp_server/                  # mcp 2.x 薄壳服务（memory_profile/recall/retain/browse/forget）
+│   ├── proxy/                       # 零代码 OpenAI/Anthropic 透明 LLM Proxy 薄壳（:8767，SSE 实时透传 + Fail-Open）
+│   └── adapters/                    # 零重依赖框架薄壳（AgentScope LongTermMemory 适配器）
 ├── evals/
 │   └── q1_q5_benchmark.json         # 40 题中英双语 Q1–Q5 评测集（偏好/更新/时序/守卫/ACL 与擦除）
 ├── docs/
@@ -34,11 +36,11 @@ memohub/
 │   ├── mcp.team.json                # Team 模式（streamable-http）模板
 │   ├── README.md
 │   └── skills/memohub-memory/SKILL.md
-└── plugins/claude-code/             # Claude Code 原生 Hook 薄壳插件（SessionStart / UserPromptSubmit / Stop）
-    ├── .claude-plugin/plugin.json
-    ├── hooks/hooks.json
-    ├── README.md
-    └── scripts/memohub_hook.py
+└── plugins/
+    ├── claude-code/                 # Claude Code 原生 Hook 薄壳插件（SessionStart / UserPromptSubmit / Stop）
+    ├── cursor/                      # Cursor 原生 Hook 薄壳插件（sessionStart / beforeSubmitPrompt / stop）
+    ├── codex/                       # Codex CLI 原生 notify 薄壳 + config.example.toml MCP 模板
+    └── opencode/                    # OpenCode 零依赖原生 ESM 插件（native fetch + AbortSignal.timeout）
 ```
 
 ## 快速启动（MVP v0.1）
@@ -86,16 +88,23 @@ docker compose up -d
 
 # 2) 若需同时启用容器内 Streamable HTTP MCP 网关（默认仅绑定 127.0.0.1:8766）
 docker compose --profile mcp up -d
+
+# 3) 若需启用零代码 OpenAI/Anthropic 透明 LLM Proxy（默认仅绑定 127.0.0.1:8767）
+docker compose --profile proxy up -d
 ```
 
-### 4. 独立启动薄壳 MCP Server（`memohub-mcp`）
+### 4. 独立启动薄壳 MCP Server（`memohub-mcp`）与零代码 LLM Proxy（`memohub proxy`）
 
 ```powershell
-# Personal 模式（stdio）
+# Personal 模式 MCP（stdio）
 $env:PYTHONUTF8=1; uv run memohub-mcp --transport stdio
 
-# Team / Infra 模式（Streamable HTTP，端点 http://127.0.0.1:8766/mcp）
+# Team / Infra 模式 MCP（Streamable HTTP，端点 http://127.0.0.1:8766/mcp）
 $env:PYTHONUTF8=1; uv run memohub-mcp --transport streamable-http --host 127.0.0.1 --port 8766 --path /mcp
+
+# 零代码透明 LLM Proxy 预检与启动（OpenAI /v1/chat/completions + Anthropic /v1/messages，默认 :8767）
+$env:PYTHONUTF8=1; uv run memohub proxy --check-only
+$env:PYTHONUTF8=1; uv run memohub proxy --host 127.0.0.1 --port 8767
 ```
 
 - **Team `streamable-http` 鉴权与部署边界**：`memohub-mcp` 从自身进程环境变量读取 `MEMOHUB_API_KEY`、`MEMOHUB_URL`、`MEMOHUB_TENANT_ID`、`MEMOHUB_USER_ID` 与 `MEMOHUB_SPACE_ID`。当设置 `MEMOHUB_API_KEY` 时，`/mcp` 端点会强制校验入站请求头 `Authorization: Bearer <MEMOHUB_API_KEY>`（与 `packages/agent-plugin/mcp.team.json` 保持一致，未授权请求直接返回 `401`）。若需将 `memohub-mcp` 暴露至 `127.0.0.1` 之外，**务必部署在终止 TLS 的反向代理之后**。
@@ -107,6 +116,14 @@ $env:PYTHONUTF8=1; uv run memohub-mcp --transport streamable-http --host 127.0.0
   claude --plugin-dir "<path-to-memohub>/plugins/claude-code"
   ```
   详见 [plugins/claude-code/README.md](plugins/claude-code/README.md)。
+- **Cursor 原生 Hook（纯标准库，Fail-Open）**：
+  挂载 [plugins/cursor/](plugins/cursor/README.md)（`hooks.json` 覆盖 `sessionStart` / `beforeSubmitPrompt` / `stop`，`-X utf8` + 双引号路径）。
+- **Codex CLI 原生 Notify + MCP 模板**：
+  参考 [plugins/codex/config.example.toml](plugins/codex/config.example.toml) 与 [plugins/codex/README.md](plugins/codex/README.md) 配置 `notify` 回合捕获与 `[mcp_servers.memohub]`。
+- **OpenCode 零依赖原生 ESM 插件**：
+  导入 [plugins/opencode/index.mjs](plugins/opencode/README.md)（`dependencies: {}`，纯原生 `fetch` + `AbortSignal.timeout`，暴露 `beforePrompt` / `afterTurn` / `experimental.chat.system.transform`）。
+- **AgentScope 零强依赖 Python 薄壳**：
+  无需安装 `agentscope` 即可使用 `from memohub.adapters import MemoHubAgentScopeMemory`（`src/memohub/adapters/agentscope.py`，支持异步 `record_to_memory` / `retrieve_from_memory` / `record` / `retrieve` / `get_profile` 与同步 `record_sync` / `retrieve_sync`，默认 `fail_open=True`）。
 - **便携 Agent Plugins 1.0（Cursor / Antigravity / Codex / OpenCode / Claude Code）**：
   挂载 [packages/agent-plugin/](packages/agent-plugin/README.md)（含 `mcp.json` / `mcp.team.json` 与 `skills/memohub-memory/SKILL.md`）。若在外部配置中引用本地目录，请始终对路径加双引号并设置 `PYTHONUTF8=1`。
 
@@ -133,8 +150,8 @@ $env:PYTHONUTF8=1; uv run memohub-mcp --transport streamable-http --host 127.0.0
 # 全量单测与端到端门禁（0 warnings）
 $env:PYTHONUTF8=1; uv run pytest -v -W error
 
-# 全仓库 Lint 检查（含 Claude Code Hook 脚本）
-$env:PYTHONUTF8=1; uv run ruff check src tests plugins/claude-code/scripts
+# 全仓库 Lint 检查（含 Claude Code / Cursor / Codex Hook 脚本）
+$env:PYTHONUTF8=1; uv run ruff check src tests plugins/claude-code/scripts plugins/cursor/scripts plugins/codex/scripts
 
 # 可选：真机 PostgreSQL+pgvector+FORCE RLS 契约套件（启动 docker compose postgres 后执行）
 $env:PYTHONUTF8=1; $env:MEMOHUB_TEST_POSTGRES_DSN="postgresql://memohub:memohub@127.0.0.1:5432/memohub"; uv run pytest -m postgres -v -W error

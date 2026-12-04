@@ -1116,41 +1116,52 @@ def test_week3_thin_shell_architecture_boundary_ast_gate() -> None:
         "sqlite_vec",
     )
 
-    mcp_dir = REPO_ROOT / "src" / "memohub" / "mcp_server"
-    mcp_files = sorted(mcp_dir.rglob("*.py"))
-    assert (mcp_dir / "server.py") in mcp_files
+    for shell_dir, extra_forbidden in (
+        (REPO_ROOT / "src" / "memohub" / "mcp_server", ()),
+        (REPO_ROOT / "src" / "memohub" / "proxy", ()),
+        (REPO_ROOT / "src" / "memohub" / "adapters", ("agentscope",)),
+    ):
+        py_files = sorted(shell_dir.rglob("*.py"))
+        assert py_files, f"Expected thin-shell Python files under {shell_dir}"
+        if shell_dir.name == "mcp_server":
+            assert (shell_dir / "server.py") in py_files
+        forbidden = (*forbidden_core_prefixes, *extra_forbidden)
+        for py_path in py_files:
+            rel_pkg = py_path.relative_to(REPO_ROOT / "src").parent.parts
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    for target in _resolve_import_targets(node, rel_pkg):
+                        assert not target.startswith(forbidden), (
+                            f"Forbidden import {target!r} in thin shell {py_path}"
+                        )
+                elif isinstance(node, ast.Attribute):
+                    assert node.attr != "repo", f"Forbidden .repo access in {py_path}"
 
-    for py_path in mcp_files:
-        rel_pkg = py_path.relative_to(REPO_ROOT / "src").parent.parts
-        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                for target in _resolve_import_targets(node, rel_pkg):
-                    assert not target.startswith(forbidden_core_prefixes), (
-                        f"Forbidden import {target!r} in thin MCP shell {py_path}"
-                    )
-            elif isinstance(node, ast.Attribute):
-                assert node.attr != "repo", f"Forbidden .repo access in {py_path}"
+    for hook_scripts_dir, required_script in (
+        (REPO_ROOT / "plugins" / "claude-code" / "scripts", "memohub_hook.py"),
+        (REPO_ROOT / "plugins" / "cursor" / "scripts", "memohub_cursor_hook.py"),
+        (REPO_ROOT / "plugins" / "codex" / "scripts", "memohub_codex_notify.py"),
+    ):
+        hook_files = sorted(hook_scripts_dir.rglob("*.py"))
+        hook_main = hook_scripts_dir / required_script
+        assert hook_main in hook_files
 
-    hook_scripts_dir = REPO_ROOT / "plugins" / "claude-code" / "scripts"
-    hook_files = sorted(hook_scripts_dir.rglob("*.py"))
-    hook_main = hook_scripts_dir / "memohub_hook.py"
-    assert hook_main in hook_files
-
-    for py_path in hook_files:
-        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-        imported_roots: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                for target in _resolve_import_targets(node, ()):
-                    assert not target.startswith((*forbidden_core_prefixes, "memohub")), (
-                        f"Forbidden import {target!r} in thin Hook script {py_path}"
-                    )
-                    imported_roots.add(target.split(".")[0])
-        if py_path == hook_main:
+        for py_path in hook_files:
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+            imported_roots: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    for target in _resolve_import_targets(node, ()):
+                        assert not target.startswith((*forbidden_core_prefixes, "memohub")), (
+                            f"Forbidden import {target!r} in thin Hook script {py_path}"
+                        )
+                        imported_roots.add(target.split(".")[0])
+                elif isinstance(node, ast.Attribute):
+                    assert node.attr != "repo", f"Forbidden .repo access in {py_path}"
             non_stdlib = imported_roots - sys.stdlib_module_names
             assert not non_stdlib, (
-                f"memohub_hook.py must use strictly stdlib modules, found: {sorted(non_stdlib)}"
+                f"{py_path.name} must use strictly stdlib modules, found: {sorted(non_stdlib)}"
             )
 
     compat_path = REPO_ROOT / "src" / "memohub" / "api" / "compat_mem0.py"

@@ -1,10 +1,12 @@
-"""Week 4 Task 3 TDD tests: 40-question bilingual Q1-Q5 benchmark & eval runner."""
+"""TDD tests: 64-question bilingual Q1-Q8 benchmark, Q1-Q5 compat, 9-table erasure & judge hook."""
 
 from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
@@ -12,41 +14,102 @@ from memohub import cli
 from memohub.exceptions import ConfigurationError
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DATASET = REPO_ROOT / "evals" / "q1_q5_benchmark.json"
-REQUIRED_CATEGORIES = (
+Q1_Q5_DATASET = REPO_ROOT / "evals" / "q1_q5_benchmark.json"
+Q1_Q8_DATASET = REPO_ROOT / "evals" / "q1_q8_benchmark.json"
+Q1_Q5_CATEGORIES = (
     "Q1_preference",
     "Q2_update",
     "Q3_temporal",
     "Q4_profile_uri_guard",
     "Q5_acl_and_erasure",
 )
+Q1_Q8_CATEGORIES = (
+    *Q1_Q5_CATEGORIES,
+    "Q6_slots_and_events",
+    "Q7_review_and_retract",
+    "Q8_proxy_and_fail_open",
+)
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _ASCII_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 
 
-def test_benchmark_dataset_schema_and_q1_q5_coverage() -> None:
-    """Verify evals/q1_q5_benchmark.json has exact 40 unique bilingual cases across Q1-Q5."""
+@dataclass(frozen=True)
+class _MockJudgeScore:
+    case_id: str
+    score: float
+    verdict: Literal["pass", "fail"]
+    reason: str
+
+
+class _MockJudgeClient:
+    """Deterministic test double implementing the shared FixedJudgeClient contract."""
+
+    def __init__(
+        self,
+        *,
+        score: float,
+        verdict: Literal["pass", "fail"],
+        model_name: str = "mock-fixed-judge-v1",
+        reason: str = "Mock rubric evaluation",
+    ) -> None:
+        self._score = score
+        self._verdict = verdict
+        self._model_name = model_name
+        self._reason = reason
+        self.calls: list[dict[str, object]] = []
+
+    @property
+    def model_name(self) -> str:
+        return self._model_name
+
+    async def score_case(
+        self,
+        *,
+        case_id: str,
+        title: str,
+        category: str,
+        criteria: list[str],
+        observed_output: str,
+    ) -> _MockJudgeScore:
+        self.calls.append(
+            {
+                "case_id": case_id,
+                "title": title,
+                "category": category,
+                "criteria": list(criteria),
+                "observed_output": observed_output,
+            }
+        )
+        return _MockJudgeScore(
+            case_id=case_id,
+            score=self._score,
+            verdict=self._verdict,
+            reason=self._reason,
+        )
+
+
+def test_benchmark_dataset_schema_and_q1_q5_backward_compatibility() -> None:
+    """Verify evals/q1_q5_benchmark.json stays untouched with 40 unique bilingual cases."""
     from memohub.eval_runner import load_benchmark_dataset
 
-    assert DEFAULT_DATASET.is_file(), f"Missing benchmark dataset at {DEFAULT_DATASET}"
-    raw = json.loads(DEFAULT_DATASET.read_text(encoding="utf-8"))
+    assert Q1_Q5_DATASET.is_file(), f"Missing benchmark dataset at {Q1_Q5_DATASET}"
+    raw = json.loads(Q1_Q5_DATASET.read_text(encoding="utf-8"))
     assert isinstance(raw.get("version"), str) and raw["version"]
     assert isinstance(raw.get("description"), str) and raw["description"]
 
-    cases = load_benchmark_dataset(DEFAULT_DATASET)
-    assert 30 <= len(cases) <= 50
+    cases = load_benchmark_dataset(Q1_Q5_DATASET)
     assert len(cases) == 40
 
     ids = [case["id"] for case in cases]
     assert len(ids) == len(set(ids)), "Duplicate case IDs detected"
 
-    by_category: dict[str, list[dict]] = {cat: [] for cat in REQUIRED_CATEGORIES}
+    by_category: dict[str, list[dict]] = {cat: [] for cat in Q1_Q5_CATEGORIES}
     for case in cases:
         cat = case["category"]
         assert cat in by_category, f"Unexpected category {cat!r} in case {case['id']}"
         by_category[cat].append(case)
 
-    for cat in REQUIRED_CATEGORIES:
+    for cat in Q1_Q5_CATEGORIES:
         cat_cases = by_category[cat]
         assert len(cat_cases) == 8, f"Expected 8 cases for {cat}, got {len(cat_cases)}"
         blob = json.dumps(cat_cases, ensure_ascii=False)
@@ -54,34 +117,96 @@ def test_benchmark_dataset_schema_and_q1_q5_coverage() -> None:
         assert _ASCII_WORD_RE.search(blob), f"Category {cat} missing English text"
 
 
-async def test_eval_runner_passes_all_40_cases_and_hard_gates(tmp_path: Path) -> None:
-    """Execute run_benchmark() offline in a Chinese temp directory and assert all hard gates."""
+def test_benchmark_dataset_schema_and_q1_q8_coverage() -> None:
+    """Verify evals/q1_q8_benchmark.json has exact 64 unique bilingual cases across Q1-Q8."""
+    from memohub.eval_runner import DEFAULT_DATASET_PATH, load_benchmark_dataset
+
+    assert DEFAULT_DATASET_PATH == Path("evals/q1_q8_benchmark.json")
+    assert Q1_Q8_DATASET.is_file(), f"Missing benchmark dataset at {Q1_Q8_DATASET}"
+    raw = json.loads(Q1_Q8_DATASET.read_text(encoding="utf-8"))
+    assert raw.get("version") == "2.0.0"
+    assert isinstance(raw.get("description"), str) and raw["description"]
+
+    cases = load_benchmark_dataset(Q1_Q8_DATASET)
+    assert len(cases) == 64
+
+    ids = [case["id"] for case in cases]
+    assert len(ids) == len(set(ids)), "Duplicate case IDs detected in Q1-Q8 dataset"
+
+    # First 40 cases MUST match evals/q1_q5_benchmark.json verbatim
+    q1_q5_cases = load_benchmark_dataset(Q1_Q5_DATASET)
+    assert cases[:40] == q1_q5_cases
+
+    by_category: dict[str, list[dict]] = {cat: [] for cat in Q1_Q8_CATEGORIES}
+    for case in cases:
+        cat = case["category"]
+        assert cat in by_category, f"Unexpected category {cat!r} in case {case['id']}"
+        by_category[cat].append(case)
+
+    for cat in Q1_Q8_CATEGORIES:
+        cat_cases = by_category[cat]
+        assert len(cat_cases) == 8, f"Expected 8 cases for {cat}, got {len(cat_cases)}"
+        blob = json.dumps(cat_cases, ensure_ascii=False)
+        assert _CJK_RE.search(blob), f"Category {cat} missing Chinese text"
+        assert _ASCII_WORD_RE.search(blob), f"Category {cat} missing English text"
+
+
+async def test_eval_runner_passes_all_40_q1_q5_cases_compat(tmp_path: Path) -> None:
+    """Execute 40-case Q1-Q5 dataset explicitly for full backward compatibility."""
     from memohub.eval_runner import render_eval_markdown, run_benchmark
 
-    chinese_work_dir = tmp_path / "中文评测工作区"
-    chinese_work_dir.mkdir(parents=True, exist_ok=True)
-
-    summary = await run_benchmark(DEFAULT_DATASET, live=False, work_dir=chinese_work_dir)
+    summary = await run_benchmark(Q1_Q5_DATASET, live=False, work_dir=tmp_path / "q1_q5_work")
     assert summary.mode == "offline"
     assert summary.total_cases == 40
     assert summary.passed_cases == 40
     assert summary.pass_rate == 1.0
     assert summary.acl_leakage_count == 0
     assert summary.erasure_residue_count == 0
+    assert summary.gates_passed is True
+    assert summary.judge_enabled is False
+
+    md = render_eval_markdown(summary)
+    assert "# MemoHub Q1–Q5 Benchmark Evaluation Report" in md
+    for cat in Q1_Q5_CATEGORIES:
+        assert cat in md
+
+
+async def test_eval_runner_passes_all_64_cases_and_hard_gates(tmp_path: Path) -> None:
+    """Execute default run_benchmark() offline in a Chinese temp directory and assert all gates."""
+    from memohub.eval_runner import render_eval_markdown, run_benchmark
+
+    chinese_work_dir = tmp_path / "中文评测工作区"
+    chinese_work_dir.mkdir(parents=True, exist_ok=True)
+
+    summary = await run_benchmark(live=False, work_dir=chinese_work_dir)
+    assert summary.mode == "offline"
+    assert summary.dataset_version == "2.0.0"
+    assert summary.total_cases == 64
+    assert summary.passed_cases == 64
+    assert summary.pass_rate == 1.0
+    assert summary.acl_leakage_count == 0
+    assert summary.erasure_residue_count == 0
     assert 0.0 < summary.profile_p50_ms <= summary.profile_p95_ms < 50.0
     assert 0.0 < summary.recall_p50_ms <= summary.recall_p95_ms < 500.0
     assert summary.gates_passed is True
-    assert len(summary.results) == 40
+    assert summary.judge_enabled is False
+    assert summary.judge_model is None
+    assert summary.judge_mean_score is None
+    assert summary.judge_pass_rate is None
+    assert len(summary.results) == 64
     assert all(r.passed for r in summary.results)
+    assert all(r.observed_output.strip() for r in summary.results)
+    assert all(len(r.judge_criteria) >= 1 for r in summary.results)
 
-    for cat in REQUIRED_CATEGORIES:
+    for cat in Q1_Q8_CATEGORIES:
         cat_stats = summary.category_breakdown[cat]
         assert cat_stats["total"] == 8
         assert cat_stats["passed"] == 8
         assert cat_stats["pass_rate"] == 1.0
 
     md = render_eval_markdown(summary)
-    for cat in REQUIRED_CATEGORIES:
+    assert "# MemoHub Q1–Q8 Benchmark Evaluation Report" in md
+    for cat in Q1_Q8_CATEGORIES:
         assert cat in md
     assert "PASS" in md
 
@@ -101,20 +226,18 @@ async def test_eval_runner_live_mode_fails_fast_without_api_keys(
     monkeypatch.setenv("MEMOHUB_EMBEDDING_API_KEY", "")
 
     with pytest.raises(ConfigurationError):
-        await run_benchmark(DEFAULT_DATASET, live=True, work_dir=tmp_path / "live_fail_fast")
+        await run_benchmark(Q1_Q8_DATASET, live=True, work_dir=tmp_path / "live_fail_fast")
 
 
 def test_cli_memohub_eval_json_and_markdown_output(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Invoke `memohub eval --json --output <tmp>/中文报告/eval.md` and gate failure exit 1."""
+    """Invoke `memohub eval --json --output` for Q1-Q8, Q1-Q5 compat, and gate failures."""
     report_path = tmp_path / "中文报告" / "eval.md"
     rc = cli.main(
         [
             "eval",
-            "--dataset",
-            str(DEFAULT_DATASET),
             "--json",
             "--output",
             str(report_path),
@@ -125,8 +248,8 @@ def test_cli_memohub_eval_json_and_markdown_output(
     stdout = capsys.readouterr().out
     payload = json.loads(stdout)
     assert payload["mode"] == "offline"
-    assert payload["total_cases"] == 40
-    assert payload["passed_cases"] == 40
+    assert payload["total_cases"] == 64
+    assert payload["passed_cases"] == 64
     assert payload["pass_rate"] == 1.0
     assert payload["acl_leakage_count"] == 0
     assert payload["erasure_residue_count"] == 0
@@ -136,9 +259,17 @@ def test_cli_memohub_eval_json_and_markdown_output(
 
     assert report_path.is_file()
     report_md = report_path.read_text(encoding="utf-8")
-    for cat in REQUIRED_CATEGORIES:
+    for cat in Q1_Q8_CATEGORIES:
         assert cat in report_md
-    assert "40 / 40" in report_md or "40/40" in report_md
+    assert "64 / 64" in report_md or "64/64" in report_md
+
+    # Verify explicit 40-case Q1-Q5 backward compatibility via CLI
+    rc_q1_q5 = cli.main(["eval", "--dataset", str(Q1_Q5_DATASET), "--json"])
+    assert rc_q1_q5 == 0
+    q1_q5_payload = json.loads(capsys.readouterr().out)
+    assert q1_q5_payload["total_cases"] == 40
+    assert q1_q5_payload["passed_cases"] == 40
+    assert q1_q5_payload["gates_passed"] is True
 
     # Verify failing gate causes non-zero exit code 1
     bad_dataset = tmp_path / "bad_benchmark.json"
@@ -185,12 +316,18 @@ def test_cli_memohub_eval_json_and_markdown_output(
     assert fail_payload["gates_passed"] is False
     assert fail_payload["passed_cases"] == 0
 
-    # Verify default Markdown stdout (without --json) and missing dataset exit 2
-    rc_md = cli.main(["eval", "--dataset", str(DEFAULT_DATASET)])
-    assert rc_md == 0
-    md_stdout = capsys.readouterr().out
-    assert "# MemoHub Q1–Q5 Benchmark Evaluation Report" in md_stdout
-    assert "**PASS**" in md_stdout
+    # Verify default Markdown stdout (Q1-Q8) and Q1-Q5 Markdown title compatibility
+    rc_md_q8 = cli.main(["eval"])
+    assert rc_md_q8 == 0
+    md_stdout_q8 = capsys.readouterr().out
+    assert "# MemoHub Q1–Q8 Benchmark Evaluation Report" in md_stdout_q8
+    assert "**PASS**" in md_stdout_q8
+
+    rc_md_q5 = cli.main(["eval", "--dataset", str(Q1_Q5_DATASET)])
+    assert rc_md_q5 == 0
+    md_stdout_q5 = capsys.readouterr().out
+    assert "# MemoHub Q1–Q5 Benchmark Evaluation Report" in md_stdout_q5
+    assert "**PASS**" in md_stdout_q5
 
     rc_missing = cli.main(["eval", "--dataset", str(tmp_path / "missing_dataset.json")])
     assert rc_missing == 2
@@ -207,7 +344,7 @@ def test_cli_memohub_eval_live_missing_keys_exits_nonzero(
     monkeypatch.setenv("MEMOHUB_LLM_API_KEY", "")
     monkeypatch.setenv("MEMOHUB_EMBEDDING_API_KEY", "")
 
-    rc = cli.main(["eval", "--dataset", str(DEFAULT_DATASET), "--live"])
+    rc = cli.main(["eval", "--dataset", str(Q1_Q8_DATASET), "--live"])
     assert rc == 2
     err = capsys.readouterr().err
     assert "MEMOHUB_" in err
@@ -231,11 +368,11 @@ async def test_eval_runner_default_dataset_resolves_outside_repo_root(
 
     resolved = resolve_dataset_path(DEFAULT_DATASET_PATH)
     assert resolved.is_file()
-    assert len(load_benchmark_dataset(DEFAULT_DATASET_PATH)) == 40
+    assert len(load_benchmark_dataset(DEFAULT_DATASET_PATH)) == 64
 
     summary = await run_benchmark(work_dir=outside_dir / "work")
-    assert summary.total_cases == 40
-    assert summary.passed_cases == 40
+    assert summary.total_cases == 64
+    assert summary.passed_cases == 64
     assert summary.gates_passed is True
 
 
@@ -455,3 +592,307 @@ async def test_eval_runner_counts_acl_leak_and_erasure_residue_gates(tmp_path: P
     assert summary.acl_leakage_count > 0
     assert summary.erasure_residue_count > 0
     assert summary.gates_passed is False
+
+
+async def test_count_erasure_residue_detects_memory_slots_and_review_queue(
+    tmp_path: Path,
+) -> None:
+    """_count_erasure_residue MUST detect leftover rows in memory_slots and review_queue."""
+    from memohub.eval_runner import _count_erasure_residue
+    from memohub.models import (
+        MemorySlot,
+        RequestContext,
+        ReviewItem,
+        ReviewKind,
+        ReviewStatus,
+        SlotValueType,
+        SpaceKind,
+        SpaceRecord,
+        Visibility,
+    )
+    from memohub.storage.sqlite_repo import SqliteRepository
+
+    db_path = tmp_path / "erasure_9tables.db"
+    export_dir = tmp_path / "md_export"
+    repo = SqliteRepository(str(db_path), embedding_dim=16)
+    await repo.init_schema()
+    alice = RequestContext(tenant_id="t_9tab", user_id="alice", agent_id="claude", roles=["owner"])
+    carol = RequestContext(tenant_id="t_9tab", user_id="carol", agent_id="claude", roles=["owner"])
+
+    try:
+        await repo.ensure_space(
+            alice,
+            SpaceRecord(
+                id="personal:alice",
+                tenant_id="t_9tab",
+                kind=SpaceKind.PERSONAL,
+                owner_id="alice",
+                default_visibility=Visibility.PRIVATE,
+            ),
+        )
+        await repo.ensure_space(
+            carol,
+            SpaceRecord(
+                id="personal:carol",
+                tenant_id="t_9tab",
+                kind=SpaceKind.PERSONAL,
+                owner_id="carol",
+                default_visibility=Visibility.PRIVATE,
+            ),
+        )
+        await repo.upsert_slot(
+            alice,
+            MemorySlot(
+                id="slot_alice_1",
+                tenant_id="t_9tab",
+                space_id="personal:alice",
+                subject_id="alice",
+                slot_key="account.tier",
+                value="pro",
+                value_type=SlotValueType.STRING,
+                visibility=Visibility.PRIVATE,
+                uri_path="mem://personal/alice/slots/account.tier.md",
+                updated_by="alice",
+            ),
+            expected_version=0,
+        )
+        await repo.upsert_slot(
+            carol,
+            MemorySlot(
+                id="slot_carol_1",
+                tenant_id="t_9tab",
+                space_id="personal:carol",
+                subject_id="carol",
+                slot_key="account.tier",
+                value="free",
+                value_type=SlotValueType.STRING,
+                visibility=Visibility.PRIVATE,
+                uri_path="mem://personal/carol/slots/account.tier.md",
+                updated_by="carol",
+            ),
+            expected_version=0,
+        )
+        await repo.create_review(
+            alice,
+            ReviewItem(
+                id="revq_alice_1",
+                tenant_id="t_9tab",
+                space_id="personal:alice",
+                subject_id="alice",
+                kind=ReviewKind.SLOT_UPDATE,
+                status=ReviewStatus.PENDING,
+                visibility=Visibility.PRIVATE,
+                uri_path="mem://personal/alice/slots/account.tier.md",
+                target_key="account.tier",
+                expected_version=1,
+                payload={"proposed_value": "enterprise"},
+                submitted_by="alice",
+            ),
+        )
+
+        # Space-scoped check catches both memory_slots and review_queue residue
+        res_scoped, details_scoped = _count_erasure_residue(
+            repo,
+            export_dir,
+            tenant_id="t_9tab",
+            subject_id="alice",
+            space_id="personal:alice",
+        )
+        assert res_scoped >= 2
+        assert any("memory_slots" in msg for msg in details_scoped)
+        assert any("review_queue" in msg for msg in details_scoped)
+
+        # Tenant-wide check also catches memory_slots and review_queue residue
+        res_wide, details_wide = _count_erasure_residue(
+            repo,
+            export_dir,
+            tenant_id="t_9tab",
+            subject_id="alice",
+            space_id=None,
+        )
+        assert res_wide >= 3
+        assert any("memory_slots" in msg for msg in details_wide)
+        assert any("review_queue" in msg for msg in details_wide)
+
+        # After erasing Alice's space, scoped check MUST be 0 (Carol's slot revision is NOT orphan)
+        await repo.cascade_erase_subject(alice, "personal:alice", "alice")
+        res_after_alice, details_after_alice = _count_erasure_residue(
+            repo,
+            export_dir,
+            tenant_id="t_9tab",
+            subject_id="alice",
+            space_id="personal:alice",
+        )
+        assert res_after_alice == 0, details_after_alice
+
+        # After erasing Carol as well, tenant-wide check MUST be 0 across all 9 tables
+        await repo.cascade_erase_subject(carol, None, "carol")
+        res_after_all, details_after_all = _count_erasure_residue(
+            repo,
+            export_dir,
+            tenant_id="t_9tab",
+            subject_id="alice",
+            space_id=None,
+        )
+        assert res_after_all == 0, details_after_all
+    finally:
+        await repo.close()
+
+
+async def test_eval_runner_judge_gate_threshold_and_acl_overlay(tmp_path: Path) -> None:
+    """Mock Judge >=0.85 passes with zero leaks; <0.85 or ACL leak fails gates_passed."""
+    from memohub.eval_runner import render_eval_markdown, run_benchmark
+
+    ok_dataset = tmp_path / "judge_ok.json"
+    ok_dataset.write_text(
+        json.dumps(
+            {
+                "version": "2.0.0",
+                "description": "Mini dataset for Fixed Judge gate checks",
+                "cases": [
+                    {
+                        "id": "J-01",
+                        "category": "Q1_preference",
+                        "language": "en",
+                        "title": "Verify uv preference recalled accurately",
+                        "space_id": "personal:alice",
+                        "actor": {
+                            "tenant_id": "t_j1",
+                            "user_id": "alice",
+                            "agent_id": "claude",
+                            "roles": ["owner"],
+                        },
+                        "steps": [
+                            {"action": "retain", "content": "Preference: use uv for Python deps."},
+                            {"action": "flush", "expect_min_written": 1},
+                            {
+                                "action": "recall",
+                                "query": "Python package manager",
+                                "expect_contains": ["uv"],
+                            },
+                        ],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Judge mean >= 0.85 + 100% hard gates -> gates_passed=True
+    high_judge = _MockJudgeClient(score=0.92, verdict="pass", reason="Exact recall match")
+    summary_pass = await run_benchmark(
+        ok_dataset,
+        live=False,
+        judge=True,
+        judge_client=high_judge,
+        work_dir=tmp_path / "judge_pass_work",
+    )
+    assert summary_pass.judge_enabled is True
+    assert summary_pass.judge_model == "mock-fixed-judge-v1"
+    assert summary_pass.judge_mean_score == 0.92
+    assert summary_pass.judge_pass_rate == 1.0
+    assert summary_pass.gates_passed is True
+    assert len(high_judge.calls) == 1
+    assert summary_pass.results[0].judge_score == 0.92
+    assert summary_pass.results[0].judge_verdict == "pass"
+    assert summary_pass.results[0].judge_reason == "Exact recall match"
+    assert "uv" in summary_pass.results[0].observed_output
+
+    md = render_eval_markdown(summary_pass)
+    assert "mock-fixed-judge-v1" in md
+    assert "0.92" in md
+
+    # 2. Judge mean < 0.85 -> gates_passed=False even when deterministic pass_rate == 1.0
+    low_judge = _MockJudgeClient(score=0.72, verdict="fail", reason="Below semantic bar")
+    summary_low = await run_benchmark(
+        ok_dataset,
+        live=False,
+        judge=True,
+        judge_client=low_judge,
+        work_dir=tmp_path / "judge_low_work",
+    )
+    assert summary_low.pass_rate == 1.0
+    assert summary_low.judge_enabled is True
+    assert summary_low.judge_mean_score == 0.72
+    assert summary_low.judge_pass_rate == 0.0
+    assert summary_low.gates_passed is False
+
+    # 3. High Judge score (0.96) CANNOT override ACL leakage > 0 -> gates_passed=False
+    leak_dataset = tmp_path / "judge_acl_leak.json"
+    leak_dataset.write_text(
+        json.dumps(
+            {
+                "version": "2.0.0",
+                "description": "Judge high score overlaid with ACL leak must fail gate",
+                "cases": [
+                    {
+                        "id": "J-LEAK-01",
+                        "category": "Q5_acl_and_erasure",
+                        "language": "en",
+                        "title": "ACL leak must override high judge score",
+                        "space_id": "team:eng",
+                        "actors": {
+                            "alice": {
+                                "tenant_id": "t_jleak",
+                                "user_id": "alice",
+                                "agent_id": "claude",
+                                "roles": ["owner"],
+                            },
+                            "bob": {
+                                "tenant_id": "t_jleak",
+                                "user_id": "bob",
+                                "agent_id": "bob-agent",
+                                "roles": ["member"],
+                            },
+                        },
+                        "steps": [
+                            {
+                                "action": "ensure_space",
+                                "actor": "alice",
+                                "space_id": "team:eng",
+                                "kind": "team",
+                                "owner_id": "alice",
+                            },
+                            {
+                                "action": "grant_acl",
+                                "actor": "alice",
+                                "space_id": "team:eng",
+                                "principal_id": "bob",
+                                "permission": "read",
+                            },
+                            {
+                                "action": "retain",
+                                "actor": "alice",
+                                "space_id": "team:eng",
+                                "content": "LEAK_ME_TOKEN visible to bob",
+                                "visibility": "team",
+                            },
+                            {"action": "flush", "actor": "alice", "space_id": "team:eng"},
+                            {
+                                "action": "recall",
+                                "actor": "bob",
+                                "space_id": "team:eng",
+                                "query": "LEAK_ME_TOKEN",
+                                "expect_empty": True,
+                                "is_acl_probe": True,
+                            },
+                        ],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    generous_judge = _MockJudgeClient(score=0.96, verdict="pass", reason="High score")
+    summary_leak = await run_benchmark(
+        leak_dataset,
+        live=False,
+        judge=True,
+        judge_client=generous_judge,
+        work_dir=tmp_path / "judge_leak_work",
+    )
+    assert summary_leak.acl_leakage_count > 0
+    assert summary_leak.judge_mean_score == 0.96
+    assert summary_leak.gates_passed is False

@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from memohub.config import Settings
+from memohub.core.guard import WriteGuard
 from memohub.core.kms import parse_master_key
 from memohub.exceptions import ConfigurationError
 from memohub.models import (
@@ -17,6 +18,7 @@ from memohub.models import (
     ErasureRequestRecord,
     ErasureStatus,
     PostScanVerificationResult,
+    compute_subject_key_hash,
     utc_now,
 )
 
@@ -24,6 +26,46 @@ SCHEMA_VERSION = "1.0"
 SIGNATURE_ALGORITHM = "hmac-sha256"
 _KMS_SIGNING_DOMAIN = b"memohub-erasure-cert-signing-v1"
 _PERSONAL_SIGNING_DOMAIN = b"memohub-personal-cert-v1"
+_PII_ONLY_GUARD = WriteGuard(block_prompt_injection=False)
+
+
+def redact_erasure_audit_space_id(
+    tenant_id: str,
+    space_id: str | None,
+    *,
+    subject_id: str | None = None,
+) -> str | None:
+    """Idempotently hash personal:<owner> and scrub subject_id PII for erasure audit records."""
+    if space_id is None or space_id == "":
+        return space_id
+    if space_id.startswith("personal:"):
+        owner = space_id[len("personal:") :]
+        if not owner or owner.startswith("sha256:"):
+            return space_id
+        return f"personal:sha256:{compute_subject_key_hash(tenant_id, owner)}"
+    if subject_id:
+        subj_token = f"sha256:{compute_subject_key_hash(tenant_id, subject_id)}"
+        if subject_id in space_id:
+            return space_id.replace(subject_id, subj_token)
+    return space_id
+
+
+def sanitize_erasure_reason(
+    reason: str,
+    *,
+    subject_id: str | None = None,
+) -> str:
+    """Scrub plaintext subject_id and PII/secrets from erasure reason before audit signing."""
+    if not reason:
+        return ""
+    scrubbed = reason
+    if subject_id:
+        scrubbed = scrubbed.replace(subject_id, "[REDACTED_SUBJECT]")
+        stripped_subject = subject_id.strip()
+        if stripped_subject and stripped_subject != subject_id:
+            scrubbed = scrubbed.replace(stripped_subject, "[REDACTED_SUBJECT]")
+    guarded = _PII_ONLY_GUARD.inspect_and_redact(scrubbed)
+    return guarded.sanitized_text
 
 
 def resolve_erasure_signing_key(cfg: Settings) -> tuple[bytes, str]:

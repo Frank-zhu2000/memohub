@@ -66,11 +66,13 @@ def _make_inmemory_s3(
     bucket: str = _S3_BUCKET,
     *,
     block_delete_keys: set[str] | None = None,
+    fail_delete_keys: set[str] | None = None,
 ) -> tuple[dict[str, bytes], list[tuple[str, str]], S3CompatibleArchiveBackend]:
     store: dict[str, bytes] = {}
     calls: list[tuple[str, str]] = []
     prefix = f"/{bucket}/"
     blocked = block_delete_keys if block_delete_keys is not None else set()
+    failing = fail_delete_keys if fail_delete_keys is not None else set()
 
     async def _handler(request: httpx.Request) -> httpx.Response:
         _verify_aws_sigv4(
@@ -92,6 +94,8 @@ def _make_inmemory_s3(
                 return httpx.Response(404, text="NoSuchKey")
             return httpx.Response(200, content=store[key])
         if request.method == "DELETE":
+            if key in failing:
+                return httpx.Response(500, text="InternalError")
             if key not in store:
                 return httpx.Response(404)
             if key in blocked:
@@ -444,7 +448,7 @@ async def test_e2e_dry_run_preview_all_stores_zero_side_effects_and_403_probe_gu
                 expected_unique_db + redis_keys_before + len(md_files_before)
             )
 
-            # 2. Backward-compatible DELETE ?dry_run=true returns matching counts with 0 mutations
+            # 2. Backward-compatible DELETE ?dry_run=true returns complete preview breakdown
             del_resp = await client.delete(
                 f"/v1/subjects/{subject_id}/erasure",
                 params={"dry_run": "true"},
@@ -454,7 +458,12 @@ async def test_e2e_dry_run_preview_all_stores_zero_side_effects_and_403_probe_gu
             del_body = del_resp.json()
             assert del_body["dry_run"] is True
             assert del_body["subject_id"] == subject_id
-            assert del_body["erased"] == db_counts
+            assert del_body["erased"] == {
+                **db_counts,
+                "s3_archive_objects": preview["s3_archive_objects"],
+                "redis_cache_keys": preview["redis_cache_keys"],
+                "md_files": preview["md_files"],
+            }
 
             # 3. Unauthorized dry_run probes MUST be blocked with HTTP 403
             bob_post_probe = await client.post(
@@ -1262,3 +1271,351 @@ def test_delete_erasure_default_backward_compatible_sync_client(
         app.dependency_overrides.clear()
         asyncio.run(engine.aclose())
         asyncio.run(repo.close())
+
+
+# ---------------------------------------------------------------------------
+# 7. Zero Plaintext PII on personal:{subject_id} Space & Unredacted Reason
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_e2e_personal_space_and_reason_redact_all_plaintext_subject_pii(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Canonical personal:{subject_id} and PII-bearing reason MUST never persist plaintext PII."""
+    db_path = tmp_path / "m2_personal_pii.db"
+    md_dir = tmp_path / "md_personal_pii"
+    subject_id = "alice_pii_personal_99"
+    phone_pii = "13800138000"
+    tenant_id = "t_m2_pii"
+    expected_hash = compute_subject_key_hash(tenant_id, subject_id)
+    expected_audit_space = f"personal:sha256:{expected_hash}"
+
+    cfg = Settings(
+        _env_file=None,
+        mode="personal",
+        sqlite_path=str(db_path),
+        embedding_dim=16,
+        buffer_turns=10,
+        erasure_cert_signing_key=_CERT_SECRET,
+        md_export_dir=str(md_dir),
+        enable_md_projection=True,
+    )
+    repo = SqliteRepository(str(db_path), embedding_dim=16)
+    await repo.init_schema()
+    engine = MemoHubEngine(
+        cfg=cfg,
+        repo=repo,
+        guard=WriteGuard(block_prompt_injection=True),
+        router=FakeModelRouter(dim=16, extractor=_entity_extractor),
+        projector=UriProjector(str(md_dir), enable_local_md=True),
+    )
+
+    monkeypatch.setattr(app_module.settings, "mode", "personal")
+    app.dependency_overrides[get_engine] = lambda: engine
+    app.dependency_overrides[get_request_context] = _header_request_context
+
+    subj_ctx = RequestContext(
+        tenant_id=tenant_id, user_id=subject_id, agent_id="claude", roles=["owner"]
+    )
+    personal_space = f"personal:{subject_id}"
+    try:
+        await engine.start()
+        await engine.retain(
+            subj_ctx,
+            personal_space,
+            RetainRequest(
+                content="STATIC: Private personal preference",
+                visibility=Visibility.PRIVATE,
+            ),
+        )
+        assert await engine.flush_buffer(subj_ctx, personal_space, subject_id) == 1
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://memohub-test",
+        ) as client:
+            # 1. dry_run preview on personal:{subject_id} also redacts space_id in response
+            dry_resp = await client.post(
+                f"/v1/subjects/{subject_id}/erasure",
+                headers=_headers(tenant_id, subject_id, roles="owner"),
+                json={
+                    "space_id": personal_space,
+                    "dry_run": True,
+                    "reason": f"erase {subject_id} {phone_pii}",
+                },
+            )
+            assert dry_resp.status_code == 200, dry_resp.text
+            dry_body = dry_resp.json()
+            assert dry_body["space_id"] == expected_audit_space
+            assert dry_body["preview"]["space_id"] == expected_audit_space
+            assert dry_body["preview"]["db_counts"]["items"] == 1
+            assert dry_body["preview"]["md_files"] >= 1
+            assert subject_id not in json.dumps(dry_body, ensure_ascii=False)
+
+            # 2. Full erasure on personal:{subject_id} with raw PII in reason
+            exec_resp = await client.post(
+                f"/v1/subjects/{subject_id}/erasure",
+                headers=_headers(tenant_id, subject_id, roles="owner"),
+                json={
+                    "space_id": personal_space,
+                    "dry_run": False,
+                    "reason": f"erase {subject_id} {phone_pii}",
+                },
+            )
+            assert exec_resp.status_code == 200, exec_resp.text
+            exec_body = exec_resp.json()
+            req_id = exec_body["request_id"]
+            assert exec_body["space_id"] == expected_audit_space
+            assert exec_body["post_scan"]["verified_zero"] is True
+            assert exec_body["post_scan"]["md_files_residue"] == 0
+            assert not (md_dir / "personal" / subject_id).exists()
+
+            cert = exec_body["certificate"]
+            assert cert["space_id"] == expected_audit_space
+            assert "[REDACTED_SUBJECT]" in cert["reason"]
+            assert subject_id not in json.dumps(exec_body, ensure_ascii=False)
+            assert phone_pii not in json.dumps(exec_body, ensure_ascii=False)
+            assert subject_id not in json.dumps(cert, ensure_ascii=False)
+            assert phone_pii not in json.dumps(cert, ensure_ascii=False)
+
+            # 3. Entire SQLite erasure_requests row MUST contain ZERO subject_id or phone PII
+            conn = sqlite3.connect(str(db_path))
+            try:
+                raw_row = conn.execute(
+                    "SELECT * FROM erasure_requests WHERE id = ?", (req_id,)
+                ).fetchone()
+                assert raw_row is not None
+                row_text = "\n".join(str(col) for col in raw_row)
+                assert subject_id not in row_text, f"subject_id leaked: {row_text}"
+                assert phone_pii not in row_text, f"phone PII leaked: {row_text}"
+                assert expected_audit_space in row_text
+            finally:
+                conn.close()
+
+            # 4. Listing by raw personal:{subject_id} OR redacted personal:sha256:{hash} matches
+            for query_space in (personal_space, expected_audit_space):
+                for hdrs in (
+                    _headers(tenant_id, subject_id, roles="owner"),
+                    _headers(tenant_id, "dpo_admin", roles="admin"),
+                ):
+                    lst = await client.get(
+                        "/v1/erasure-requests",
+                        params={"space_id": query_space},
+                        headers=hdrs,
+                    )
+                    assert lst.status_code == 200, lst.text
+                    assert [r["id"] for r in lst.json()["requests"]] == [req_id]
+                    assert subject_id not in lst.text
+                    assert phone_pii not in lst.text
+
+            # 5. :verify passes with valid=True, tampered=False, verified_zero_residue=True
+            ver = await client.post(
+                f"/v1/erasure-requests/{req_id}:verify",
+                headers=_headers(tenant_id, "dpo_admin", roles="admin"),
+            )
+            assert ver.status_code == 200, ver.text
+            assert ver.json()["valid"] is True
+            assert ver.json()["tampered"] is False
+            assert ver.json()["verified_zero_residue"] is True
+    finally:
+        app.dependency_overrides.clear()
+        await engine.stop()
+        await engine.aclose()
+        await repo.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Disabled Archive 503 Guard & Transient S3 DELETE 502 Lossless Retry
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_e2e_disabled_archive_503_guard_and_transient_s3_delete_502_lossless_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Existing cold blobs fail fast 503 if archive disabled; S3 502 keeps DB intact for retry."""
+    db_path = tmp_path / "m2_s3_safety.db"
+    subject_id = "alice_s3_guard_55"
+    tenant_id = "t_m2_s3"
+    team_space = "team:s3_guard"
+
+    cfg_enabled = Settings(
+        _env_file=None,
+        mode="team",
+        api_key="s3-guard-key",
+        sqlite_path=str(db_path),
+        embedding_dim=16,
+        buffer_turns=10,
+        enable_archive=True,
+        kms_master_key=_MASTER_HEX,
+        kms_key_id="kek-s3-guard",
+        erasure_cert_signing_key=_CERT_SECRET,
+        enable_md_projection=False,
+    )
+    repo = SqliteRepository(str(db_path), embedding_dim=16)
+    await repo.init_schema()
+    fail_delete_keys: set[str] = set()
+    s3_store, _s3_calls, archive = _make_inmemory_s3(fail_delete_keys=fail_delete_keys)
+    kms = LocalMasterKeyProvider(_MASTER_HEX, kek_id="kek-s3-guard")
+
+    engine_enabled = MemoHubEngine(
+        cfg=cfg_enabled,
+        repo=repo,
+        guard=WriteGuard(block_prompt_injection=True),
+        router=FakeModelRouter(dim=16, extractor=_entity_extractor),
+        projector=UriProjector(str(tmp_path / "md"), enable_local_md=False),
+        kms=kms,
+        archive=archive,
+    )
+
+    cfg_disabled = Settings(
+        _env_file=None,
+        mode="team",
+        api_key="s3-guard-key",
+        sqlite_path=str(db_path),
+        embedding_dim=16,
+        buffer_turns=10,
+        enable_archive=False,
+        erasure_cert_signing_key=_CERT_SECRET,
+        enable_md_projection=False,
+    )
+    engine_disabled = MemoHubEngine(
+        cfg=cfg_disabled,
+        repo=repo,
+        guard=WriteGuard(block_prompt_injection=True),
+        router=FakeModelRouter(dim=16, extractor=_entity_extractor),
+        projector=UriProjector(str(tmp_path / "md"), enable_local_md=False),
+    )
+
+    monkeypatch.setattr(app_module.settings, "mode", "team")
+    monkeypatch.setattr(app_module.settings, "api_key", "s3-guard-key")
+    app.dependency_overrides[get_request_context] = _header_request_context
+
+    admin_ctx = RequestContext(
+        tenant_id=tenant_id, user_id="dpo_admin", agent_id="claude", roles=["admin"]
+    )
+    subj_ctx = RequestContext(
+        tenant_id=tenant_id, user_id=subject_id, agent_id="claude", roles=["owner"]
+    )
+
+    try:
+        await engine_enabled.start()
+        await repo.ensure_space(
+            admin_ctx,
+            SpaceRecord(
+                id=team_space,
+                tenant_id=tenant_id,
+                kind=SpaceKind.TEAM,
+                owner_id="dpo_admin",
+                default_visibility=Visibility.TEAM,
+            ),
+        )
+        await engine_enabled.grant_acl(
+            admin_ctx,
+            team_space,
+            AclGrantRequest(principal_id=subject_id, permission=AclPermission.WRITE),
+        )
+        await engine_enabled.retain(
+            subj_ctx,
+            team_space,
+            RetainRequest(content="Archived note alpha for S3 safety", visibility=Visibility.TEAM),
+        )
+        await engine_enabled.retain(
+            subj_ctx,
+            team_space,
+            RetainRequest(content="Archived note beta for S3 safety", visibility=Visibility.TEAM),
+        )
+        assert await engine_enabled.flush_buffer(subj_ctx, team_space, subject_id) == 2
+        arch = await engine_enabled.archive_space_sources(
+            admin_ctx, team_space, ArchiveRequest(older_than_days=0)
+        )
+        assert arch.archived_count == 2
+        blobs = await repo.list_subject_archive_blobs(subj_ctx, team_space, subject_id)
+        assert len(blobs) == 2
+        assert len(s3_store) == 2
+        pre_counts = await repo.preview_subject_erasure(subj_ctx, team_space, subject_id)
+
+        hdrs = _headers(tenant_id, subject_id, roles="owner", api_key="s3-guard-key")
+
+        # Part A: With enable_archive=False, BOTH POST and DELETE fail fast 503 BEFORE DB mutation
+        app.dependency_overrides[get_engine] = lambda: engine_disabled
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://memohub-team",
+        ) as client:
+            post_503 = await client.post(
+                f"/v1/subjects/{subject_id}/erasure",
+                headers=hdrs,
+                json={"space_id": team_space, "dry_run": False, "reason": "gdpr"},
+            )
+            assert post_503.status_code == 503, post_503.text
+            assert "MEMOHUB_ENABLE_ARCHIVE=false" in post_503.json()["detail"]
+
+            del_503 = await client.delete(
+                f"/v1/subjects/{subject_id}/erasure",
+                params={"space_id": team_space},
+                headers=hdrs,
+            )
+            assert del_503.status_code == 503, del_503.text
+
+        # Confirm zero DB/S3/DEK mutations and zero false certificates issued
+        assert await repo.preview_subject_erasure(subj_ctx, team_space, subject_id) == pre_counts
+        assert len(s3_store) == 2
+        assert await repo.list_erasure_requests(admin_ctx) == []
+
+        # Part B: Transient S3 500 on 2nd blob returns 502 & preserves DB pointers for clean retry
+        app.dependency_overrides[get_engine] = lambda: engine_enabled
+        fail_delete_keys.add(blobs[1].object_key)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://memohub-team",
+        ) as client:
+            fail_502 = await client.post(
+                f"/v1/subjects/{subject_id}/erasure",
+                headers=hdrs,
+                json={"space_id": team_space, "dry_run": False, "reason": "gdpr_retry"},
+            )
+            assert fail_502.status_code == 502, fail_502.text
+
+            # DB cold_archive_blobs, items, and active DEK MUST still be 100% intact for retry!
+            assert (
+                await repo.preview_subject_erasure(subj_ctx, team_space, subject_id)
+                == pre_counts
+            )
+            assert len(await repo.list_subject_archive_blobs(subj_ctx, team_space, subject_id)) == 2
+            assert await repo.list_erasure_requests(admin_ctx) == []
+            assert blobs[1].object_key in s3_store
+
+            # Clear transient S3 fault and retry -> idempotent 404 + 204, 0 residue
+            fail_delete_keys.clear()
+            retry_ok = await client.post(
+                f"/v1/subjects/{subject_id}/erasure",
+                headers=hdrs,
+                json={"space_id": team_space, "dry_run": False, "reason": "gdpr_retry"},
+            )
+            assert retry_ok.status_code == 200, retry_ok.text
+            retry_body = retry_ok.json()
+            assert retry_body["post_scan"]["verified_zero"] is True
+            assert retry_body["post_scan"]["total_residue"] == 0
+            assert retry_body["post_scan"]["s3_archive_objects_residue"] == 0
+            assert retry_body["certificate"]["status"] == "completed"
+            assert retry_body["certificate"]["key_destroyed"] is True
+            assert len(s3_store) == 0
+
+            ver = await client.post(
+                f"/v1/erasure-requests/{retry_body['request_id']}:verify",
+                headers=hdrs,
+            )
+            assert ver.status_code == 200
+            assert ver.json()["valid"] is True
+            assert ver.json()["tampered"] is False
+            assert ver.json()["verified_zero_residue"] is True
+    finally:
+        app.dependency_overrides.clear()
+        await engine_enabled.stop()
+        await engine_enabled.aclose()
+        await engine_disabled.aclose()
+        await repo.close()

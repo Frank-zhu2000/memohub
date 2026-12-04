@@ -36,7 +36,9 @@ from memohub.core.cold_archive import (
 from memohub.core.dream_worker import DreamWorker
 from memohub.core.erasure import (
     build_and_sign_deletion_certificate,
+    redact_erasure_audit_space_id,
     resolve_erasure_signing_key,
+    sanitize_erasure_reason,
     verify_deletion_certificate,
 )
 from memohub.core.guard import WriteGuard
@@ -2759,13 +2761,24 @@ class MemoHubEngine:
         blobs_to_delete = await self.repo.list_subject_archive_blobs(
             ctx, space_id, subject_id
         )
-        counts = await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
-        await self.cache.invalidate_subject(ctx.tenant_id, space_id, subject_id)
+        unique_blob_keys = list(
+            dict.fromkeys(b.object_key for b in blobs_to_delete if b.object_key)
+        )
+        if unique_blob_keys and not self.archive.enabled:
+            raise ConfigurationError(
+                "Cannot erase subject with existing cold-archived blobs while "
+                "MEMOHUB_ENABLE_ARCHIVE=false; enable cold archive backend to purge "
+                "S3 objects safely."
+            )
+        # Purge physical S3 objects BEFORE mutating DB so transient S3 errors leave
+        # cold_archive_blobs intact for lossless idempotent retries.
         deleted_s3 = (
-            await self.archive.delete_objects([b.object_key for b in blobs_to_delete])
-            if blobs_to_delete
+            await self.archive.delete_objects(unique_blob_keys)
+            if unique_blob_keys
             else 0
         )
+        counts = await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
+        await self.cache.invalidate_subject(ctx.tenant_id, space_id, subject_id)
         if (
             should_erase_md
             and not has_personal_in_tenant
@@ -2835,8 +2848,11 @@ class MemoHubEngine:
         )
         total_affected = db_unique_rows + redis_keys + md_files
 
+        audit_space_id = redact_erasure_audit_space_id(
+            ctx.tenant_id, target_space_id, subject_id=validated_subject
+        )
         return ErasureImpactPreview(
-            space_id=target_space_id,
+            space_id=audit_space_id,
             subject_id_hash=compute_subject_key_hash(ctx.tenant_id, validated_subject),
             db_counts=normalized_db_counts,
             redis_cache_keys=redis_keys,
@@ -2873,12 +2889,15 @@ class MemoHubEngine:
                 "may execute subject erasure"
             )
 
+        audit_space_id = redact_erasure_audit_space_id(
+            ctx.tenant_id, target_space_id, subject_id=validated_subject
+        )
         if req.dry_run:
             preview = await self.preview_erasure(ctx, target_space_id, validated_subject)
             return ErasureExecuteResponse(
                 dry_run=True,
                 subject_id_hash=preview.subject_id_hash,
-                space_id=target_space_id,
+                space_id=audit_space_id,
                 preview=preview,
             )
 
@@ -2920,13 +2939,17 @@ class MemoHubEngine:
                 redis_residue = await self.cache.count_subject_keys(
                     ctx.tenant_id, target_space_id, validated_subject
                 )
+                unique_blob_keys = list(
+                    dict.fromkeys(b.object_key for b in pre_blobs if b.object_key)
+                )
                 s3_residue = 0
-                if self.archive.enabled and pre_blobs:
-                    for object_key in dict.fromkeys(
-                        b.object_key for b in pre_blobs if b.object_key
-                    ):
-                        if await self.archive.head_object(object_key):
-                            s3_residue += 1
+                if unique_blob_keys:
+                    if not self.archive.enabled:
+                        s3_residue += len(unique_blob_keys)
+                    else:
+                        for object_key in unique_blob_keys:
+                            if await self.archive.head_object(object_key):
+                                s3_residue += 1
                 md_residue = (
                     self._count_personal_md_files(ctx, target_space_id, validated_subject)
                     if (should_erase_md and has_personal_in_tenant)
@@ -2965,14 +2988,17 @@ class MemoHubEngine:
                     if ctx.user_id == validated_subject
                     else ctx.user_id
                 )
+                sanitized_reason = sanitize_erasure_reason(
+                    req.reason, subject_id=validated_subject
+                )
                 issued_at = utc_now()
                 cert, canonical_payload = build_and_sign_deletion_certificate(
                     request_id=request_id,
                     tenant_id=ctx.tenant_id,
-                    space_id=target_space_id,
+                    space_id=audit_space_id,
                     subject_id_hash=subject_id_hash,
                     requested_by=audit_requested_by,
-                    reason=req.reason,
+                    reason=sanitized_reason,
                     erased_counts=counts,
                     destroyed_key_ids=destroyed_key_ids,
                     post_scan=post_scan,
@@ -3002,7 +3028,7 @@ class MemoHubEngine:
                 return ErasureExecuteResponse(
                     dry_run=False,
                     subject_id_hash=subject_id_hash,
-                    space_id=target_space_id,
+                    space_id=audit_space_id,
                     request_id=saved_record.id,
                     erased=dict(cert.erased_counts),
                     post_scan=post_scan,
@@ -3030,7 +3056,14 @@ class MemoHubEngine:
         limit: int = 50,
     ) -> list[ErasureRequestRecord]:
         """List caller-visible erasure request audit records."""
-        return await self.repo.list_erasure_requests(ctx, space_id=space_id, limit=limit)
+        effective_space_id = (
+            redact_erasure_audit_space_id(ctx.tenant_id, space_id)
+            if space_id is not None and space_id != ""
+            else space_id
+        )
+        return await self.repo.list_erasure_requests(
+            ctx, space_id=effective_space_id, limit=limit
+        )
 
     async def verify_erasure_certificate(
         self, ctx: RequestContext, request_id: str

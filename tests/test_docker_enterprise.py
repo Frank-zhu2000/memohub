@@ -91,6 +91,12 @@ def test_docker_compose_enterprise_profile_redis_and_minio_named_volumes() -> No
     assert "127.0.0.1:${MEMOHUB_MINIO_CONSOLE_PORT:-9001}:9001" in minio_svc["ports"]
     assert minio_svc["volumes"] == ["memohub_miniodata:/data"]
 
+    api_env = services["memohub-api"]["environment"]
+    assert (
+        api_env["MEMOHUB_ERASURE_CERT_SIGNING_KEY"]
+        == "${MEMOHUB_ERASURE_CERT_SIGNING_KEY:-}"
+    )
+
     # Every service port binding defaults to 127.0.0.1 and every volume is a declared named volume
     allowed_volumes = set(top_volumes.keys())
     for svc_name, svc in services.items():

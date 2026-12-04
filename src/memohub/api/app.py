@@ -1278,7 +1278,13 @@ async def archive_space_sources(
         "revisions, dual-layer profile, cold archive blobs, subject DEKs, and Personal Markdown "
         "files for `subject_id`. Pass `dry_run=true` for a read-only zero-side-effect preview."
     ),
-    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422},
+    responses={
+        401: _ERR_401,
+        403: _ERR_403,
+        422: _ERR_422,
+        502: _ERR_502,
+        503: _ERR_503,
+    },
 )
 async def erase_subject(
     subject_id: str,
@@ -1291,7 +1297,12 @@ async def erase_subject(
         preview = await engine.preview_erasure(ctx, space_id, subject_id)
         return EraseSubjectResponse(
             subject_id=subject_id,
-            erased=preview.db_counts,
+            erased={
+                **preview.db_counts,
+                "s3_archive_objects": preview.s3_archive_objects,
+                "redis_cache_keys": preview.redis_cache_keys,
+                "md_files": preview.md_files,
+            },
             dry_run=True,
         )
     counts = await engine.erase_subject(ctx, space_id, subject_id)

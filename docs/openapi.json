@@ -9187,6 +9187,26 @@
               }
             },
             "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Cold archive object storage error or cryptographic integrity check failure."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, S3, or erasure certificate signing configuration."
           }
         },
         "security": [

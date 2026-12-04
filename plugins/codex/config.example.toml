@@ -1,0 +1,19 @@
+# Codex CLI (~/.codex/config.toml) MemoHub integration template.
+# Replace <path-to-memohub> with your local MemoHub repository path.
+# Keep quoted paths and PYTHONUTF8 = "1" for Windows UTF-8 safety.
+
+notify = ["python", "-X", "utf8", "<path-to-memohub>/plugins/codex/scripts/memohub_codex_notify.py"]
+
+[mcp_servers.memohub]
+command = "uv"
+args = ["--directory", "<path-to-memohub>", "run", "memohub-mcp", "--transport", "stdio"]
+
+[mcp_servers.memohub.env]
+PYTHONUTF8 = "1"
+MEMOHUB_URL = "http://127.0.0.1:8765"
+MEMOHUB_TENANT_ID = "local"
+MEMOHUB_SPACE_ID = "personal:owner"
+MEMOHUB_USER_ID = "owner"
+MEMOHUB_AGENT_ID = "codex"
+# Team mode: uncomment and configure your Bearer API key in environment / local config
+# MEMOHUB_API_KEY = "change-me-in-team-mode"

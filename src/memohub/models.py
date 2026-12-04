@@ -266,6 +266,7 @@ class RetainResponse(BaseModel):
 class RecallFilters(BaseModel):
     fact_types: list[FactType] | None = None
     visibilities: list[Visibility] | None = None
+    layers: list[MemoryLayer] | None = None
     min_confidence: float | None = None
     user_id: str | None = None
     agent_id: str | None = None
@@ -529,3 +530,61 @@ class GraphQueryResponse(BaseModel):
     entities: list[EntityRecord] = Field(default_factory=list)
     links: list[MemoryLink] = Field(default_factory=list)
     nodes: list[GraphNodeSummary] = Field(default_factory=list)
+
+
+class ConsolidatedObservation(BaseModel):
+    """Single synthesized L2 observation candidate returned by consolidation LLM."""
+
+    text: str
+    summary_l0: str = ""
+    parent_indices: list[int] = Field(default_factory=list)
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+
+
+class ConsolidationResult(BaseModel):
+    """Structured consolidation output returned by ModelRouter.consolidate."""
+
+    observations: list[ConsolidatedObservation] = Field(default_factory=list)
+
+
+class DreamRequest(BaseModel):
+    """Request payload for triggering visibility-bucketed Dream consolidation."""
+
+    min_facts: int | None = Field(default=None, ge=2, le=50)
+    dry_run: bool = False
+    visibility: Visibility | None = None
+
+
+class DreamBucketSummary(BaseModel):
+    """Per-visibility-bucket execution summary returned in DreamResponse."""
+
+    visibility: Visibility
+    owner_scope: str
+    active_l1_count: int = 0
+    deduped_count: int = 0
+    decay_updated_count: int = 0
+    observation_id: str | None = None
+    status: Literal[
+        "consolidated",
+        "skipped_idempotent",
+        "skipped_below_threshold",
+        "dry_run",
+        "aborted_conflict",
+        "aborted_erasure",
+        "no_output",
+    ]
+
+
+class DreamResponse(BaseModel):
+    """Aggregate response returned by POST /v1/spaces/{space_id}/dream."""
+
+    space_id: str
+    dry_run: bool = False
+    buckets_scanned: int = 0
+    deduped_facts: int = 0
+    decay_updated: int = 0
+    observations_created: int = 0
+    skipped_buckets: int = 0
+    aborted_buckets: int = 0
+    buckets: list[DreamBucketSummary] = Field(default_factory=list)
+    latency_ms: float = 0.0

@@ -2357,6 +2357,281 @@
         "title": "RecallResponse",
         "type": "object"
       },
+      "ReflectCitation": {
+        "description": "Verified provenance citation mapped back from a 1..M integer evidence index.",
+        "properties": {
+          "excerpt": {
+            "default": "",
+            "title": "Excerpt",
+            "type": "string"
+          },
+          "index": {
+            "minimum": 1.0,
+            "title": "Index",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "memory",
+              "observation",
+              "slot",
+              "profile",
+              "source"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "memory_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Memory Id"
+          },
+          "slot_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slot Key"
+          },
+          "source_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Id"
+          },
+          "uri_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Uri Path"
+          },
+          "visibility": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Visibility"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "index",
+          "kind"
+        ],
+        "title": "ReflectCitation",
+        "type": "object"
+      },
+      "ReflectRequest": {
+        "description": "Request payload for bounded <=3-hop read-only-by-default Reflect synthesis Q&A.",
+        "properties": {
+          "as_of": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "As Of"
+          },
+          "budget_tokens": {
+            "default": 3072,
+            "maximum": 16384.0,
+            "minimum": 128.0,
+            "title": "Budget Tokens",
+            "type": "integer"
+          },
+          "enable_rerank": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enable Rerank"
+          },
+          "filters": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RecallFilters"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "include_profile": {
+            "default": true,
+            "title": "Include Profile",
+            "type": "boolean"
+          },
+          "include_slots": {
+            "default": true,
+            "title": "Include Slots",
+            "type": "boolean"
+          },
+          "max_hops": {
+            "default": 2,
+            "maximum": 3.0,
+            "minimum": 0.0,
+            "title": "Max Hops",
+            "type": "integer"
+          },
+          "query": {
+            "minLength": 1,
+            "title": "Query",
+            "type": "string"
+          },
+          "save_as_observation": {
+            "default": false,
+            "title": "Save As Observation",
+            "type": "boolean"
+          },
+          "subject_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject Id"
+          },
+          "top_k": {
+            "default": 8,
+            "maximum": 30.0,
+            "minimum": 1.0,
+            "title": "Top K",
+            "type": "integer"
+          },
+          "uri_prefix": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Uri Prefix"
+          },
+          "visibility": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Visibility"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "title": "ReflectRequest",
+        "type": "object"
+      },
+      "ReflectResponse": {
+        "description": "Response returned by POST /v1/spaces/{space_id}/reflect.",
+        "properties": {
+          "answer": {
+            "title": "Answer",
+            "type": "string"
+          },
+          "citations": {
+            "items": {
+              "$ref": "#/components/schemas/ReflectCitation"
+            },
+            "title": "Citations",
+            "type": "array"
+          },
+          "degraded": {
+            "default": false,
+            "title": "Degraded",
+            "type": "boolean"
+          },
+          "evidence_count": {
+            "default": 0,
+            "title": "Evidence Count",
+            "type": "integer"
+          },
+          "hops_executed": {
+            "default": 0,
+            "title": "Hops Executed",
+            "type": "integer"
+          },
+          "latency_ms": {
+            "default": 0.0,
+            "title": "Latency Ms",
+            "type": "number"
+          },
+          "review_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Id"
+          },
+          "saved_observation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Saved Observation Id"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          },
+          "used_tokens_estimate": {
+            "default": 0,
+            "title": "Used Tokens Estimate",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "space_id",
+          "answer"
+        ],
+        "title": "ReflectResponse",
+        "type": "object"
+      },
       "RetainRequest": {
         "properties": {
           "content": {
@@ -6052,6 +6327,124 @@
         ]
       }
     },
+    "/v1/spaces/{space_id}/reflect": {
+      "post": {
+        "description": "Execute bounded <=3-hop SQL-ACL-enforced evidence collection (Profile, Slots, RRF + 1-2 hop light graph, `L2_observation`, and optional hop-3 L0 provenance) within `budget_tokens` and `as_of`, synthesize a grounded answer with anti-hallucination `1..M` citations (strictly read-only by default), and enforce privacy anti-laundering, WriteGuard, ACL, and `review_policy` guards when `save_as_observation=true`.",
+        "operationId": "reflect_v1_spaces__space_id__reflect_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReflectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReflectResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WriteBlockedErrorResponse"
+                }
+              }
+            },
+            "description": "Blocked by WriteGuard (prompt injection) or invalid input."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing required cloud LLM, Embedding, or Rerank API configuration."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Bounded drill-down Q&A synthesis over authorized memory",
+        "tags": [
+          "reflect"
+        ]
+      }
+    },
     "/v1/spaces/{space_id}/retain": {
       "post": {
         "description": "Run synchronous WriteGuard PII redaction and prompt-injection checks, persist the L0 source with MD5 deduplication, and enqueue it in the DB-backed per-user extraction buffer.",
@@ -8043,6 +8436,10 @@
     {
       "description": "Visibility-bucketed Dream consolidation: same-bucket redundant L1 deduplication, time-decay weight refresh, and L2_observation synthesis.",
       "name": "dream"
+    },
+    {
+      "description": "Bounded <=3-hop read-only-by-default drill-down Q&A (`reflect`) with verified `1..M` citations and privacy-guarded optional `L2_observation` write-back.",
+      "name": "reflect"
     },
     {
       "description": "Thin Mem0 v1 / SDK v3 compatibility router delegating exclusively to `MemoHubEngine`.",

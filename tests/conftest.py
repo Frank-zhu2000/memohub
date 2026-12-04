@@ -15,6 +15,7 @@ from memohub.models import (
     ExtractedFact,
     ExtractionResult,
     FactType,
+    ReflectSynthesisResult,
 )
 from memohub.storage.base import normalize_entity_name
 
@@ -191,15 +192,22 @@ class FakeModelRouter:
             ConsolidationResult | Awaitable[ConsolidationResult],
         ]
         | None = None,
+        reflect_fn: Callable[
+            [str, list[tuple[int, str]]],
+            ReflectSynthesisResult | Awaitable[ReflectSynthesisResult],
+        ]
+        | None = None,
     ) -> None:
         self.dim = dim
         self.extractor = extractor
         self.consolidator = consolidator
+        self.reflect_fn = reflect_fn
         self.model_name = model_name
         self.embed_calls: list[list[str]] = []
         self.extract_calls: list[tuple[str, list[tuple[int, str]]]] = []
         self.extract_reference_times: list[datetime | None] = []
         self.consolidate_calls: list[tuple[list[tuple[int, str]], list[str] | None]] = []
+        self.reflect_calls: list[tuple[str, list[tuple[int, str]]]] = []
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         self.embed_calls.append(list(texts))
@@ -263,4 +271,47 @@ class FakeModelRouter:
                     confidence=0.9,
                 )
             ]
+        )
+
+    async def reflect(
+        self,
+        query: str,
+        evidence: list[tuple[int, str]],
+    ) -> ReflectSynthesisResult:
+        self.reflect_calls.append((query, list(evidence)))
+        if self.reflect_fn is not None:
+            out = self.reflect_fn(query, evidence)
+            if inspect.isawaitable(out):
+                return await out
+            return out
+        if not evidence:
+            return ReflectSynthesisResult(
+                answer="No authorized memory evidence found for this query.",
+                cited_indices=[],
+                confidence=0.0,
+            )
+        cleaned = [(idx, txt.strip()) for idx, txt in evidence if txt and txt.strip()]
+        if not cleaned:
+            return ReflectSynthesisResult(
+                answer="No authorized memory evidence found for this query.",
+                cited_indices=[],
+                confidence=0.0,
+            )
+        has_cjk = bool(re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", query)) or any(
+            re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", txt) for _, txt in cleaned
+        )
+        snippets = [f"[{idx}] {txt[:140]}" for idx, txt in cleaned]
+        if has_cjk:
+            answer = (
+                f"基于已授权记忆证据，针对「{query.strip()}」的综合结论："
+                + "；".join(snippets)
+            )
+        else:
+            answer = f"Grounded synthesis for '{query.strip()}': " + "; ".join(snippets)
+        if len(answer) > 900:
+            answer = answer[:897].rstrip() + "..."
+        return ReflectSynthesisResult(
+            answer=answer,
+            cited_indices=[idx for idx, _ in cleaned],
+            confidence=0.9,
         )

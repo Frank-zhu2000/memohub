@@ -8,8 +8,9 @@ import json
 import logging
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -23,7 +24,7 @@ from memohub.core.buffer_worker import (
 from memohub.core.dream_worker import DreamWorker
 from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
-from memohub.core.recall_assembler import assemble_recall_with_slots
+from memohub.core.recall_assembler import assemble_recall_with_slots, estimate_tokens
 from memohub.core.rerank_client import RerankClient
 from memohub.core.slot_service import (
     _validate_subject_id,
@@ -38,6 +39,7 @@ from memohub.exceptions import ConfigurationError, InvalidInputError, WriteBlock
 from memohub.models import (
     AclEntry,
     AclGrantRequest,
+    AclPermission,
     BusinessEventKind,
     BusinessEventRequest,
     BusinessEventResponse,
@@ -58,8 +60,12 @@ from memohub.models import (
     MemorySource,
     MemoryStatus,
     ProfileUpdateRequest,
+    RecallFilters,
     RecallRequest,
     RecallResponse,
+    ReflectCitation,
+    ReflectRequest,
+    ReflectResponse,
     RequestContext,
     RetainRequest,
     RetainResponse,
@@ -82,10 +88,13 @@ from memohub.models import (
 )
 from memohub.storage.base import (
     StorageRepository,
+    build_observation_uri,
     compute_entity_owner_scope,
+    effective_review_policy,
     eval_subject_erase_access,
     normalize_restricted_uri_bucket,
     recall_filters_are_empty,
+    requires_review,
 )
 
 logger = logging.getLogger(__name__)
@@ -103,6 +112,123 @@ def _infer_space_defaults(space_id: str) -> tuple[SpaceKind, Visibility]:
 
 def _normalize_utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+@dataclass(frozen=True)
+class _ReflectEvidence:
+    index: int
+    kind: Literal["memory", "observation", "slot", "profile", "source"]
+    prompt_text: str
+    excerpt: str
+    visibility: Visibility | None = None
+    memory_id: str | None = None
+    slot_key: str | None = None
+    source_id: str | None = None
+    uri_path: str | None = None
+    restricted_bucket: str | None = None
+    memory_item: MemoryItem | None = None
+    agent_id: str | None = None
+
+
+def _item_restricted_bucket(item: MemoryItem) -> str:
+    """Normalize restricted URI bucket consistently across L1 facts and L2 observations."""
+    bucket_dir = normalize_restricted_uri_bucket(item.uri_path)
+    if item.layer == MemoryLayer.L2_OBSERVATION:
+        if bucket_dir == "mem://observations":
+            return "mem://"
+        if bucket_dir.endswith("/observations"):
+            return bucket_dir[: -len("/observations")] or "mem://"
+    return bucket_dir
+
+
+def _resolve_reflect_save_visibility(
+    *,
+    is_personal: bool,
+    requested_visibility: Visibility | None,
+    evidence_entries: list[_ReflectEvidence],
+    caller_agent_id: str,
+) -> Visibility:
+    """Enforce whole-evidence-set privacy anti-laundering guard for save_as_observation=True."""
+    fed_visibilities = {
+        ev.visibility for ev in evidence_entries if ev.visibility is not None
+    }
+    restricted_buckets = {
+        ev.restricted_bucket
+        for ev in evidence_entries
+        if ev.visibility == Visibility.RESTRICTED and ev.restricted_bucket is not None
+    }
+    agent_ids = {
+        ev.agent_id
+        for ev in evidence_entries
+        if ev.visibility == Visibility.AGENT and ev.agent_id
+    }
+
+    if is_personal:
+        if requested_visibility not in (None, Visibility.PRIVATE):
+            raise PermissionError(
+                "Personal space reflections may only be saved with PRIVATE visibility"
+            )
+        return Visibility.PRIVATE
+
+    if Visibility.PRIVATE in fed_visibilities:
+        if requested_visibility not in (None, Visibility.PRIVATE):
+            raise PermissionError(
+                "Cannot save reflection grounded in private evidence as shared visibility"
+            )
+        return Visibility.PRIVATE
+
+    if Visibility.RESTRICTED in fed_visibilities:
+        if requested_visibility == Visibility.TEAM:
+            raise PermissionError(
+                "Cannot save reflection grounded in restricted evidence as team visibility"
+            )
+        if requested_visibility == Visibility.AGENT:
+            raise PermissionError(
+                "Cannot save reflection grounded in restricted evidence as agent visibility"
+            )
+        if requested_visibility == Visibility.PRIVATE:
+            return Visibility.PRIVATE
+        if requested_visibility == Visibility.RESTRICTED:
+            if Visibility.AGENT in fed_visibilities:
+                raise PermissionError(
+                    "Cannot mix agent and restricted evidence into a shared restricted observation"
+                )
+            if len(restricted_buckets) != 1:
+                raise PermissionError(
+                    "Cannot save reflection mixing multiple restricted URI buckets "
+                    "as restricted visibility"
+                )
+            return Visibility.RESTRICTED
+        if len(restricted_buckets) == 1 and Visibility.AGENT not in fed_visibilities:
+            return Visibility.RESTRICTED
+        return Visibility.PRIVATE
+
+    if Visibility.AGENT in fed_visibilities:
+        if requested_visibility == Visibility.TEAM:
+            raise PermissionError(
+                "Cannot save reflection grounded in agent evidence as team visibility"
+            )
+        if requested_visibility == Visibility.RESTRICTED:
+            raise PermissionError(
+                "Cannot save reflection grounded in agent evidence as restricted visibility"
+            )
+        if requested_visibility == Visibility.PRIVATE:
+            return Visibility.PRIVATE
+        if requested_visibility == Visibility.AGENT:
+            if agent_ids and agent_ids != {caller_agent_id}:
+                raise PermissionError(
+                    "Cannot save reflection grounded in another agent's evidence"
+                )
+            return Visibility.AGENT
+        if fed_visibilities == {Visibility.AGENT} and (
+            not agent_ids or agent_ids == {caller_agent_id}
+        ):
+            return Visibility.AGENT
+        return Visibility.PRIVATE
+
+    if requested_visibility is not None:
+        return requested_visibility
+    return Visibility.TEAM
 
 
 class MemoHubEngine:
@@ -1074,6 +1200,713 @@ class MemoHubEngine:
             reranked=reranked,
         )
 
+    async def _should_route_to_review(
+        self,
+        ctx: RequestContext,
+        space: SpaceRecord | None,
+        space_id: str,
+        target_visibility: Visibility,
+    ) -> bool:
+        review_policy = effective_review_policy(space, space_id)
+        require_self_approval = bool(
+            space.config.get("review_require_self_approval", False)
+            if space is not None
+            else False
+        )
+        actor_is_approver = await self.repo.is_space_approver(ctx, space_id)
+        return requires_review(
+            review_policy,
+            target_visibility,
+            is_slot_conflict=False,
+            actor_is_approver=actor_is_approver,
+            require_self_approval=require_self_approval,
+        )
+
+    async def _assert_restricted_bucket_writable(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        target_bucket_uri: str,
+        obs_uri: str,
+        owner_scope: str,
+    ) -> None:
+        if "admin" in ctx.roles:
+            return
+        if not await self.repo.can_write_space(ctx, space_id):
+            raise PermissionError(
+                f"Write ACL denied for restricted bucket {target_bucket_uri!r} "
+                f"in space {space_id!r}"
+            )
+        try:
+            acls = await self.repo.list_acl(ctx, space_id)
+        except PermissionError:
+            writable_l1 = await self.repo.list_active_l1_for_dream(
+                ctx, space_id, visibility=Visibility.RESTRICTED
+            )
+            has_bucket_write = any(
+                compute_entity_owner_scope(
+                    m.visibility,
+                    user_id=m.user_id,
+                    agent_id=m.agent_id,
+                    uri_path=m.uri_path,
+                )
+                == owner_scope
+                for m in writable_l1
+            )
+            if not has_bucket_write:
+                raise PermissionError(
+                    f"Write ACL denied for restricted bucket {target_bucket_uri!r} "
+                    f"in space {space_id!r}"
+                ) from None
+            return
+
+        norm_bucket = normalize_restricted_uri_bucket(target_bucket_uri)
+        for entry in acls:
+            if entry.principal_id != ctx.user_id:
+                continue
+            if entry.permission not in (AclPermission.WRITE, AclPermission.ADMIN):
+                continue
+            prefix = entry.resource_uri_prefix.strip()
+            if prefix == "mem://":
+                return
+            norm_prefix = prefix.rstrip("/")
+            if (obs_uri == prefix or obs_uri.startswith(f"{norm_prefix}/")) and (
+                norm_bucket == norm_prefix or norm_bucket.startswith(f"{norm_prefix}/")
+            ):
+                return
+        raise PermissionError(
+            f"Write ACL denied for restricted bucket {target_bucket_uri!r} in space {space_id!r}"
+        )
+
+    async def reflect(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        req: ReflectRequest,
+    ) -> ReflectResponse:
+        """Bounded <=3-hop read-only-by-default drill-down Q&A over authorized memory."""
+        t0 = time.perf_counter()
+        query = req.query.strip()
+        if not query:
+            raise InvalidInputError("Reflect query must be a non-empty string")
+        if req.subject_id is not None:
+            _validate_subject_id(req.subject_id)
+        normalized_as_of = _normalize_utc(req.as_of) if req.as_of is not None else None
+
+        # Step 1: Bounded <=3-hop authorized evidence collection
+        recall_hops = min(req.max_hops, 2)
+        recall_resp = await self.recall(
+            ctx,
+            space_id,
+            RecallRequest(
+                query=query,
+                subject_id=req.subject_id,
+                as_of=normalized_as_of,
+                budget_tokens=req.budget_tokens,
+                top_k=req.top_k,
+                include_profile=req.include_profile,
+                include_slots=req.include_slots,
+                uri_prefix=req.uri_prefix,
+                filters=req.filters,
+                graph_hops=recall_hops,
+                enable_rerank=req.enable_rerank,
+            ),
+        )
+        degraded = recall_resp.degraded
+        hops_executed = 0
+        if recall_resp.graph_expanded_count > 0:
+            hops_executed = min(req.max_hops, 2)
+
+        collected_items: list[MemoryItem] = list(recall_resp.items)
+        seen_item_ids: set[str] = {m.id for m in collected_items}
+        allows_obs_layer = (
+            req.filters is None
+            or req.filters.layers is None
+            or MemoryLayer.L2_OBSERVATION in req.filters.layers
+        )
+        if (
+            req.max_hops >= 2
+            and not any(m.layer == MemoryLayer.L2_OBSERVATION for m in collected_items)
+            and allows_obs_layer
+            and not recall_filters_are_empty(req.filters)
+        ):
+            obs_filters = (
+                req.filters.model_copy(update={"layers": [MemoryLayer.L2_OBSERVATION]})
+                if req.filters is not None
+                else RecallFilters(layers=[MemoryLayer.L2_OBSERVATION])
+            )
+            timeout_s = max(self.cfg.recall_timeout_ms, 1) / 1000.0
+
+            async def _search_observations() -> list[MemoryItem]:
+                query_vec = (await self.router.embed([query]))[0]
+                return await self.repo.hybrid_search(
+                    ctx=ctx,
+                    space_id=space_id,
+                    query=query,
+                    query_embedding=query_vec,
+                    as_of=normalized_as_of,
+                    uri_prefix=req.uri_prefix,
+                    top_k=min(4, req.top_k),
+                    filters=obs_filters,
+                )
+
+            try:
+                extra_obs = await asyncio.wait_for(_search_observations(), timeout=timeout_s)
+            except (TimeoutError, httpx.TimeoutException):
+                degraded = True
+                extra_obs = []
+            for obs in extra_obs:
+                if obs.id not in seen_item_ids and obs.layer == MemoryLayer.L2_OBSERVATION:
+                    seen_item_ids.add(obs.id)
+                    collected_items.append(obs)
+
+        space = await self.repo.get_space(ctx, space_id)
+        is_personal = (
+            space.kind == SpaceKind.PERSONAL
+            if space is not None
+            else (space_id == "personal" or space_id.startswith("personal:"))
+        )
+
+        evidence_entries: list[_ReflectEvidence] = []
+        used_tokens = 0
+
+        # 1a. Profile evidence (respecting historical as_of and visibility filters)
+        profile = recall_resp.profile
+        if (
+            profile is not None
+            and (profile.static_facts or profile.dynamic_context)
+            and (
+                normalized_as_of is None
+                or _normalize_utc(profile.updated_at) <= normalized_as_of
+            )
+        ):
+            profile_vis = Visibility.PRIVATE if is_personal else Visibility.TEAM
+            if (
+                req.filters is None
+                or req.filters.visibilities is None
+                or profile_vis in req.filters.visibilities
+            ):
+                parts: list[str] = []
+                if profile.static_facts:
+                    parts.append("Static: " + "; ".join(profile.static_facts))
+                if profile.dynamic_context:
+                    parts.append("Dynamic: " + "; ".join(profile.dynamic_context))
+                profile_text = " | ".join(parts)
+                prompt_text = f"[profile:{profile.subject_id}] {profile_text}"
+                tok = estimate_tokens(prompt_text) + 4
+                if used_tokens + tok <= req.budget_tokens:
+                    profile_uri = (
+                        f"mem://personal/{profile.subject_id}/profile/persona.md"
+                        if is_personal
+                        else None
+                    )
+                    evidence_entries.append(
+                        _ReflectEvidence(
+                            index=len(evidence_entries) + 1,
+                            kind="profile",
+                            prompt_text=prompt_text,
+                            excerpt=profile_text[:240],
+                            visibility=profile_vis,
+                            uri_path=profile_uri,
+                        )
+                    )
+                    used_tokens += tok
+
+        # 1b. Structured Slot evidence
+        for slot in recall_resp.slots:
+            if (
+                req.filters is not None
+                and req.filters.visibilities is not None
+                and slot.visibility not in req.filters.visibilities
+            ):
+                continue
+            val_json = json.dumps(slot.value, ensure_ascii=False)
+            prompt_text = f"[slot:{slot.slot_key}] ({slot.uri_path}) {slot.slot_key} = {val_json}"
+            tok = estimate_tokens(prompt_text) + 4
+            if used_tokens + tok > req.budget_tokens:
+                continue
+            evidence_entries.append(
+                _ReflectEvidence(
+                    index=len(evidence_entries) + 1,
+                    kind="slot",
+                    prompt_text=prompt_text,
+                    excerpt=f"{slot.slot_key} = {val_json}"[:240],
+                    visibility=slot.visibility,
+                    slot_key=slot.slot_key,
+                    source_id=slot.source_id,
+                    uri_path=slot.uri_path,
+                    restricted_bucket=(
+                        normalize_restricted_uri_bucket(slot.uri_path)
+                        if slot.visibility == Visibility.RESTRICTED
+                        else None
+                    ),
+                    agent_id=slot.agent_id if slot.visibility == Visibility.AGENT else None,
+                )
+            )
+            used_tokens += tok
+
+        # 1c. Recalled L1 facts, light-graph neighbors, and L2 observations
+        included_memory_items: list[MemoryItem] = []
+        included_any_observation = False
+        for item in collected_items:
+            kind: Literal["memory", "observation"] = (
+                "observation" if item.layer == MemoryLayer.L2_OBSERVATION else "memory"
+            )
+            tag = "observation" if kind == "observation" else f"memory:{item.fact_type.value}"
+            prompt_text = (
+                f"[{tag}] ({item.uri_path}, "
+                f"valid_from={_normalize_utc(item.valid_from).isoformat()}) {item.text}"
+            )
+            tok = estimate_tokens(prompt_text) + 4
+            if used_tokens + tok > req.budget_tokens:
+                continue
+            evidence_entries.append(
+                _ReflectEvidence(
+                    index=len(evidence_entries) + 1,
+                    kind=kind,
+                    prompt_text=prompt_text,
+                    excerpt=item.text.strip()[:240],
+                    visibility=item.visibility,
+                    memory_id=item.id,
+                    uri_path=item.uri_path,
+                    restricted_bucket=(
+                        _item_restricted_bucket(item)
+                        if item.visibility == Visibility.RESTRICTED
+                        else None
+                    ),
+                    memory_item=item,
+                    agent_id=item.agent_id if item.visibility == Visibility.AGENT else None,
+                )
+            )
+            used_tokens += tok
+            included_memory_items.append(item)
+            if kind == "observation":
+                included_any_observation = True
+
+        if req.max_hops >= 2 and included_any_observation:
+            hops_executed = max(hops_executed, 2)
+
+        # 1d. Hop-3 bounded L0 provenance drill-down (top 3 included memory items, <=1 source each)
+        if req.max_hops == 3 and included_memory_items:
+            seen_source_ids: set[str] = set()
+            added_any_source = False
+            for item in included_memory_items[:3]:
+                sources = await self.repo.get_provenance(ctx, item.id)
+                for src in sources:
+                    if src.id in seen_source_ids:
+                        continue
+                    if (
+                        normalized_as_of is not None
+                        and _normalize_utc(src.occurred_at) > normalized_as_of
+                    ):
+                        continue
+                    if src.trust_level == "untrusted":
+                        continue
+                    if src.visibility == Visibility.PRIVATE and src.subject_id != ctx.user_id:
+                        continue
+                    if src.visibility == Visibility.AGENT and src.agent_id != ctx.agent_id:
+                        continue
+                    if (
+                        src.visibility == Visibility.RESTRICTED
+                        and item.visibility != Visibility.RESTRICTED
+                        and "admin" not in ctx.roles
+                    ):
+                        continue
+                    if (
+                        req.filters is not None
+                        and req.filters.visibilities is not None
+                        and src.visibility not in req.filters.visibilities
+                    ):
+                        continue
+                    compact_src = " ".join(src.content.split())
+                    if not compact_src:
+                        continue
+                    src_excerpt = (
+                        compact_src[:397].rstrip() + "..."
+                        if len(compact_src) > 400
+                        else compact_src
+                    )
+                    prompt_text = (
+                        f"[source:{src.id}] (memory={item.id}, "
+                        f"occurred_at={_normalize_utc(src.occurred_at).isoformat()}) "
+                        f"{src_excerpt}"
+                    )
+                    tok = estimate_tokens(prompt_text) + 4
+                    if used_tokens + tok > req.budget_tokens:
+                        continue
+                    src_restricted_bucket: str | None = None
+                    if src.visibility == Visibility.RESTRICTED:
+                        if src.uri_hint and src.uri_hint.strip():
+                            src_restricted_bucket = normalize_restricted_uri_bucket(src.uri_hint)
+                        else:
+                            src_restricted_bucket = _item_restricted_bucket(item)
+                    evidence_entries.append(
+                        _ReflectEvidence(
+                            index=len(evidence_entries) + 1,
+                            kind="source",
+                            prompt_text=prompt_text,
+                            excerpt=src_excerpt,
+                            visibility=src.visibility,
+                            memory_id=item.id,
+                            source_id=src.id,
+                            uri_path=src.uri_hint or item.uri_path,
+                            restricted_bucket=src_restricted_bucket,
+                            agent_id=src.agent_id if src.visibility == Visibility.AGENT else None,
+                        )
+                    )
+                    used_tokens += tok
+                    seen_source_ids.add(src.id)
+                    added_any_source = True
+                    break
+            if added_any_source:
+                hops_executed = 3
+
+        # Zero authorized evidence -> clean empty response, zero LLM call, zero DB write
+        if not evidence_entries:
+            return ReflectResponse(
+                space_id=space_id,
+                answer="No authorized memory evidence found for this query.",
+                citations=[],
+                evidence_count=0,
+                hops_executed=hops_executed,
+                saved_observation_id=None,
+                review_id=None,
+                used_tokens_estimate=0,
+                degraded=degraded,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
+
+        # Capture subject erasure epochs prior to LLM await when write-back is requested
+        captured_epochs: dict[str, tuple[int, int]] = {}
+        if req.save_as_observation:
+            involved_subjects = {ctx.user_id}
+            if req.subject_id:
+                involved_subjects.add(req.subject_id)
+            for ev in evidence_entries:
+                if ev.memory_item is not None and ev.memory_item.user_id:
+                    involved_subjects.add(ev.memory_item.user_id)
+            captured_epochs = self.worker.capture_subject_epochs(
+                ctx.tenant_id, space_id, involved_subjects
+            )
+
+        # Step 2: Integer-index anti-hallucination synthesis
+        evidence_lines = [(ev.index, ev.prompt_text) for ev in evidence_entries]
+        evidence_map = {ev.index: ev for ev in evidence_entries}
+        synthesis = await self.router.reflect(query, evidence_lines)
+
+        citations: list[ReflectCitation] = []
+        seen_cited: set[int] = set()
+        for raw_idx in synthesis.cited_indices:
+            if (
+                isinstance(raw_idx, int)
+                and not isinstance(raw_idx, bool)
+                and raw_idx in evidence_map
+                and raw_idx not in seen_cited
+            ):
+                seen_cited.add(raw_idx)
+                ev = evidence_map[raw_idx]
+                citations.append(
+                    ReflectCitation(
+                        index=ev.index,
+                        kind=ev.kind,
+                        memory_id=ev.memory_id,
+                        slot_key=ev.slot_key,
+                        source_id=ev.source_id,
+                        uri_path=ev.uri_path,
+                        visibility=ev.visibility,
+                        excerpt=ev.excerpt,
+                    )
+                )
+
+        answer_text = synthesis.answer.strip()
+        if not req.save_as_observation:
+            return ReflectResponse(
+                space_id=space_id,
+                answer=answer_text,
+                citations=citations,
+                evidence_count=len(evidence_entries),
+                hops_executed=hops_executed,
+                saved_observation_id=None,
+                review_id=None,
+                used_tokens_estimate=used_tokens,
+                degraded=degraded,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
+
+        # Step 3: Explicit save_as_observation=True privacy & governance guard
+        # 3.1 Whole-evidence-set privacy anti-laundering guard (ALL fed evidence, not only cited)
+        target_visibility = _resolve_reflect_save_visibility(
+            is_personal=is_personal,
+            requested_visibility=req.visibility,
+            evidence_entries=evidence_entries,
+            caller_agent_id=ctx.agent_id,
+        )
+
+        restricted_buckets = {
+            ev.restricted_bucket
+            for ev in evidence_entries
+            if ev.visibility == Visibility.RESTRICTED and ev.restricted_bucket is not None
+        }
+        obs_id = f"obs_{uuid.uuid4().hex[:12]}"
+        obs_user_id = ctx.user_id
+        obs_agent_id = ctx.agent_id
+        target_bucket_uri = (
+            next(iter(restricted_buckets))
+            if (target_visibility == Visibility.RESTRICTED and len(restricted_buckets) == 1)
+            else (
+                normalize_restricted_uri_bucket(req.uri_prefix or "mem://")
+                if target_visibility == Visibility.RESTRICTED
+                else "mem://"
+            )
+        )
+        obs_uri = build_observation_uri(
+            space_id,
+            target_visibility,
+            user_id=obs_user_id,
+            agent_id=obs_agent_id,
+            uri_path=target_bucket_uri,
+            obs_id=obs_id,
+        )
+        owner_scope = compute_entity_owner_scope(
+            target_visibility,
+            user_id=obs_user_id,
+            agent_id=obs_agent_id,
+            uri_path=target_bucket_uri,
+        )
+
+        # 3.2 Space & target visibility Write ACL
+        if is_personal and not await self.repo.can_write_space(ctx, space_id):
+            raise PermissionError(f"Write access denied for personal space {space_id!r}")
+        if target_visibility == Visibility.PRIVATE:
+            if not obs_user_id or not obs_user_id.strip():
+                raise PermissionError("PRIVATE observation write requires caller user_id")
+        elif target_visibility == Visibility.AGENT:
+            if not obs_agent_id or not obs_agent_id.strip():
+                raise PermissionError("AGENT observation write requires caller agent_id")
+        elif target_visibility == Visibility.TEAM:
+            if not await self.repo.can_write_space(ctx, space_id):
+                raise PermissionError(f"Write access denied for team space {space_id!r}")
+        elif target_visibility == Visibility.RESTRICTED:
+            await self._assert_restricted_bucket_writable(
+                ctx, space_id, target_bucket_uri, obs_uri, owner_scope
+            )
+
+        # 3.3 WriteGuard sanitization / prompt-injection block
+        guarded = self.guard.inspect_and_redact(answer_text)
+        sanitized_answer = guarded.sanitized_text.strip()
+        if guarded.trust_level == "untrusted" or not sanitized_answer:
+            return ReflectResponse(
+                space_id=space_id,
+                answer=sanitized_answer or answer_text,
+                citations=citations,
+                evidence_count=len(evidence_entries),
+                hops_executed=hops_executed,
+                saved_observation_id=None,
+                review_id=None,
+                used_tokens_estimate=used_tokens,
+                degraded=degraded,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
+
+        same_bucket_parents: list[MemoryItem] = []
+        seen_parent_ids: set[str] = set()
+        for ev in evidence_entries:
+            m = ev.memory_item
+            if m is None or m.id in seen_parent_ids:
+                continue
+            if m.status != MemoryStatus.ACTIVE or m.valid_to is not None:
+                continue
+            if m.visibility != target_visibility:
+                continue
+            p_scope = compute_entity_owner_scope(
+                m.visibility,
+                user_id=m.user_id,
+                agent_id=m.agent_id,
+                uri_path=m.uri_path,
+            )
+            if p_scope == owner_scope:
+                seen_parent_ids.add(m.id)
+                same_bucket_parents.append(m)
+
+        same_bucket_parent_ids = sorted(p.id for p in same_bucket_parents)
+        parent_source_pairs = [
+            (p.id, sid) for p in same_bucket_parents for sid in p.source_ids if sid
+        ]
+        unique_source_ids = list(dict.fromkeys(sid for _, sid in parent_source_pairs))
+        obs_attrs: dict[str, Any] = {
+            "bucket_scope": owner_scope,
+            "reflect_query": query,
+            "parent_memory_ids": same_bucket_parent_ids,
+            "decay_weight": 1.0,
+        }
+        now = utc_now()
+        content_hash = _fact_md5(sanitized_answer)
+
+        # 3.4 Space review_policy routing
+        if await self._should_route_to_review(ctx, space, space_id, target_visibility):
+            if self.worker.has_subject_epoch_changed(ctx.tenant_id, space_id, captured_epochs):
+                return ReflectResponse(
+                    space_id=space_id,
+                    answer=sanitized_answer,
+                    citations=citations,
+                    evidence_count=len(evidence_entries),
+                    hops_executed=hops_executed,
+                    saved_observation_id=None,
+                    review_id=None,
+                    used_tokens_estimate=used_tokens,
+                    degraded=degraded,
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                )
+            review = ReviewItem(
+                id=f"revq_{uuid.uuid4().hex[:12]}",
+                tenant_id=ctx.tenant_id,
+                space_id=space_id,
+                subject_id=obs_user_id,
+                kind=ReviewKind.MEMORY_ITEM,
+                status=ReviewStatus.PENDING,
+                visibility=target_visibility,
+                uri_path=obs_uri,
+                target_key=content_hash,
+                payload={
+                    "text": sanitized_answer,
+                    "summary_l0": sanitized_answer[:80],
+                    "fact_type": FactType.WORLD.value,
+                    "layer": MemoryLayer.L2_OBSERVATION.value,
+                    "uri_subpath": "observations",
+                    "uri_path": obs_uri,
+                    "content_hash": content_hash,
+                    "valid_from": now.isoformat(),
+                    "mentioned_at": now.isoformat(),
+                    "confidence": synthesis.confidence,
+                    "source_ids": unique_source_ids,
+                    "attrs": obs_attrs,
+                    "reflect_query": query,
+                    "extractor_model": getattr(self.router, "model_name", self.cfg.llm_model),
+                    "prompt_version": self.cfg.prompt_version,
+                },
+                submitted_by=ctx.user_id,
+                submitted_agent_id=ctx.agent_id,
+                created_at=now,
+            )
+            async with self.worker.subject_sync_guard(ctx.tenant_id, space_id, obs_user_id):
+                if self.worker.has_subject_epoch_changed(ctx.tenant_id, space_id, captured_epochs):
+                    created_review: ReviewItem | None = None
+                else:
+                    created_review = await self.repo.create_review(ctx, review)
+            return ReflectResponse(
+                space_id=space_id,
+                answer=sanitized_answer,
+                citations=citations,
+                evidence_count=len(evidence_entries),
+                hops_executed=hops_executed,
+                saved_observation_id=None,
+                review_id=created_review.id if created_review is not None else None,
+                used_tokens_estimate=used_tokens,
+                degraded=degraded,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
+
+        # 3.5 Direct persistence (embedding outside tx, never superseding existing Dream obs)
+        vec = (await self.router.embed([sanitized_answer]))[0]
+        if self.worker.has_subject_epoch_changed(ctx.tenant_id, space_id, captured_epochs):
+            return ReflectResponse(
+                space_id=space_id,
+                answer=sanitized_answer,
+                citations=citations,
+                evidence_count=len(evidence_entries),
+                hops_executed=hops_executed,
+                saved_observation_id=None,
+                review_id=None,
+                used_tokens_estimate=used_tokens,
+                degraded=degraded,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
+
+        mentioned_at = (
+            max(_normalize_utc(p.mentioned_at) for p in same_bucket_parents)
+            if same_bucket_parents
+            else now
+        )
+        obs_item = MemoryItem(
+            id=obs_id,
+            tenant_id=ctx.tenant_id,
+            space_id=space_id,
+            user_id=obs_user_id,
+            agent_id=obs_agent_id,
+            visibility=target_visibility,
+            uri_path=obs_uri,
+            layer=MemoryLayer.L2_OBSERVATION,
+            fact_type=FactType.WORLD,
+            text=sanitized_answer,
+            summary_l0=sanitized_answer[:80],
+            content_hash=content_hash,
+            attrs=obs_attrs,
+            valid_from=now,
+            recorded_at=now,
+            mentioned_at=mentioned_at,
+            confidence=synthesis.confidence,
+            proof_count=max(1, len(same_bucket_parents)),
+            status=MemoryStatus.ACTIVE,
+            source_ids=unique_source_ids,
+            extractor_model=getattr(self.router, "model_name", self.cfg.llm_model),
+            prompt_version=self.cfg.prompt_version,
+            version=1,
+        )
+
+        saved_obs_id: str | None = None
+        if same_bucket_parents:
+            expected_parent_versions = {p.id: int(p.version) for p in same_bucket_parents}
+            committed = await self.repo.commit_dream_observation(
+                ctx,
+                obs_item,
+                vec,
+                bucket_scope=owner_scope,
+                expected_parent_versions=expected_parent_versions,
+                parent_source_pairs=parent_source_pairs,
+                supersede_existing_in_bucket=False,
+            )
+            saved_obs_id = committed.id if committed is not None else None
+        else:
+            committed = await self.repo.upsert_memory(ctx, obs_item, vec)
+            saved_obs_id = committed.id
+
+        if (
+            saved_obs_id is not None
+            and self.cfg.mode == "personal"
+            and self.projector.enable_local_md
+            and is_personal
+            and _is_canonical_personal_space(space_id, ctx.user_id)
+        ):
+            async with self.worker.subject_sync_guard(ctx.tenant_id, space_id, ctx.user_id):
+                if not self.worker.has_subject_epoch_changed(
+                    ctx.tenant_id, space_id, captured_epochs
+                ):
+                    all_active = await self.repo.list_by_uri(ctx, space_id, "mem://")
+                    active_obs = [
+                        m
+                        for m in all_active
+                        if m.layer == MemoryLayer.L2_OBSERVATION
+                        and m.status == MemoryStatus.ACTIVE
+                        and m.valid_to is None
+                        and m.user_id == ctx.user_id
+                    ]
+                    self.projector.sync_personal_observations_md(
+                        space_id, ctx.user_id, active_obs
+                    )
+
+        return ReflectResponse(
+            space_id=space_id,
+            answer=sanitized_answer,
+            citations=citations,
+            evidence_count=len(evidence_entries),
+            hops_executed=hops_executed,
+            saved_observation_id=saved_obs_id,
+            review_id=None,
+            used_tokens_estimate=used_tokens,
+            degraded=degraded,
+            latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        )
+
     async def query_graph(
         self,
         ctx: RequestContext,
@@ -1729,7 +2562,16 @@ class MemoHubEngine:
                 else valid_from
             )
             fact_type = FactType(str(rev.payload.get("fact_type") or FactType.WORLD.value))
-            memory_id = f"mem_{uuid.uuid4().hex[:12]}"
+            raw_layer = str(rev.payload.get("layer") or MemoryLayer.L1_FACT.value)
+            item_layer = (
+                MemoryLayer.L2_OBSERVATION
+                if raw_layer == MemoryLayer.L2_OBSERVATION.value
+                else MemoryLayer.L1_FACT
+            )
+            raw_attrs = rev.payload.get("attrs")
+            item_attrs = dict(raw_attrs) if isinstance(raw_attrs, dict) else {}
+            id_prefix = "obs" if item_layer == MemoryLayer.L2_OBSERVATION else "mem"
+            memory_id = f"{id_prefix}_{uuid.uuid4().hex[:12]}"
             uri_path = str(rev.payload.get("uri_path") or rev.uri_path or "")
             if not uri_path:
                 uri_path = f"mem://team/{space_id}/experiences/{memory_id}.md"
@@ -1741,11 +2583,12 @@ class MemoHubEngine:
                 agent_id=rev.submitted_agent_id or ctx.agent_id,
                 visibility=rev.visibility,
                 uri_path=uri_path,
-                layer=MemoryLayer.L1_FACT,
+                layer=item_layer,
                 fact_type=fact_type,
                 text=guarded_text,
                 summary_l0=str(rev.payload.get("summary_l0") or guarded_text[:80]),
                 content_hash=str(rev.payload.get("content_hash") or _fact_md5(guarded_text)),
+                attrs=item_attrs,
                 valid_from=valid_from,
                 recorded_at=now,
                 mentioned_at=mentioned_at,

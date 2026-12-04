@@ -235,7 +235,7 @@ def test_docker_compose_uses_named_volume_only_and_team_stack() -> None:
     assert "memohub_pgdata" in top_volumes
 
     services = doc.get("services", {})
-    assert {"postgres", "memohub-api", "memohub-mcp"}.issubset(services.keys())
+    assert {"postgres", "memohub-api", "memohub-mcp", "memohub-proxy"}.issubset(services.keys())
 
     pg = services["postgres"]
     assert pg["image"] == "pgvector/pgvector:pg16"
@@ -295,6 +295,48 @@ def test_docker_compose_uses_named_volume_only_and_team_stack() -> None:
         == "${MEMOHUB_API_KEY:?Set MEMOHUB_API_KEY in .env before starting team Compose stack}"
     )
     assert "127.0.0.1:${MEMOHUB_MCP_PORT:-8766}:8766" in mcp["ports"]
+
+    proxy = services["memohub-proxy"]
+    assert proxy.get("build") == "."
+    assert proxy.get("profiles") == ["proxy"]
+    assert proxy.get("restart") == "unless-stopped"
+    assert proxy["depends_on"]["memohub-api"]["condition"] == "service_healthy"
+    assert not proxy.get("volumes"), "memohub-proxy must not mount host volumes"
+    proxy_cmd = " ".join(proxy["command"])
+    assert "memohub-proxy" in proxy_cmd
+    assert "--host 0.0.0.0" in proxy_cmd
+    assert "--port 8767" in proxy_cmd
+    proxy_env = proxy["environment"]
+    assert str(proxy_env["PYTHONUTF8"]) == "1"
+    assert proxy_env["MEMOHUB_URL"] == "http://memohub-api:8765"
+    assert (
+        proxy_env["MEMOHUB_API_KEY"]
+        == "${MEMOHUB_API_KEY:?Set MEMOHUB_API_KEY in .env before starting team Compose stack}"
+    )
+    for env_key in (
+        "MEMOHUB_PROXY_TENANT_ID",
+        "MEMOHUB_PROXY_SPACE_ID",
+        "MEMOHUB_PROXY_USER_ID",
+        "MEMOHUB_PROXY_AGENT_ID",
+        "MEMOHUB_PROXY_OPENAI_UPSTREAM",
+        "MEMOHUB_PROXY_ANTHROPIC_UPSTREAM",
+        "MEMOHUB_PROXY_ALLOWED_UPSTREAM_HOSTS",
+        "MEMOHUB_PROXY_RECALL_TIMEOUT_MS",
+    ):
+        assert env_key in proxy_env, f"Missing {env_key} in memohub-proxy environment"
+    assert "127.0.0.1:${MEMOHUB_PROXY_PORT:-8767}:8767" in proxy["ports"]
+
+    # .env.example documents MEMOHUB_PROXY_* variables without plaintext secrets
+    env_example_text = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    for required_var in (
+        "MEMOHUB_PROXY_HOST",
+        "MEMOHUB_PROXY_PORT",
+        "MEMOHUB_PROXY_OPENAI_UPSTREAM",
+        "MEMOHUB_PROXY_ANTHROPIC_UPSTREAM",
+        "MEMOHUB_PROXY_ALLOWED_UPSTREAM_HOSTS",
+        "MEMOHUB_PROXY_RECALL_TIMEOUT_MS",
+    ):
+        assert required_var in env_example_text, f"Missing {required_var} in .env.example"
 
     # Strictly zero host bind mounts anywhere
     for svc_name, svc in services.items():

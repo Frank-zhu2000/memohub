@@ -36,6 +36,7 @@ dev = [
 memohub = "memohub.cli:main"
 memohub-api = "memohub.api.app:main"
 memohub-mcp = "memohub.mcp_server.server:main"
+memohub-proxy = "memohub.proxy.app:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/memohub"]

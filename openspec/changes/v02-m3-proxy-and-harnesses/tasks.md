@@ -7,8 +7,8 @@
 
 ## 2. CLI `memohub proxy`、`.env.example` 与 Docker Compose `proxy` Profile（TDD）
 
-- [ ] 2.1 在 `tests/test_cli.py` 与 `tests/test_openapi_and_docker.py` 补充失败测试（RED）：覆盖 `memohub proxy --check-only`（合法配置退出码 `0` 且输出脱敏、非白名单主机退出码 `2`、缺失或畸形上游报错且不泄密钥）以及 `docker-compose.yml` 中 `memohub-proxy` 服务（`profiles: ["proxy"]`、`PYTHONUTF8: "1"`、依赖健康 `memohub-api`、回环绑定、零宿主机挂载）。
-- [ ] 2.2 更新 `src/memohub/cli.py`（新增 `proxy` 子命令）、`pyproject.toml`（注册 `memohub-proxy` 入口）、`.env.example`（补充 `MEMOHUB_PROXY_*` 配置说明）与 `docker-compose.yml`（新增 `memohub-proxy` 服务），运行 `$env:PYTHONUTF8=1; uv run pytest tests/test_cli.py tests/test_openapi_and_docker.py -v -W error` 确认全绿（GREEN）。
+- [x] 2.1 在 `tests/test_cli.py` 与 `tests/test_openapi_and_docker.py` 补充失败测试（RED）：覆盖 `memohub proxy --check-only`（合法配置退出码 `0` 且输出脱敏、非白名单主机退出码 `2`、缺失或畸形上游报错且不泄密钥）以及 `docker-compose.yml` 中 `memohub-proxy` 服务（`profiles: ["proxy"]`、`PYTHONUTF8: "1"`、依赖健康 `memohub-api`、回环绑定、零宿主机挂载）。
+- [x] 2.2 更新 `src/memohub/cli.py`（新增 `proxy` 子命令）、`pyproject.toml`（注册 `memohub-proxy` 入口）、`.env.example`（补充 `MEMOHUB_PROXY_*` 配置说明）与 `docker-compose.yml`（新增 `memohub-proxy` 服务），运行 `$env:PYTHONUTF8=1; uv run pytest tests/test_cli.py tests/test_openapi_and_docker.py -v -W error` 确认全绿（GREEN）。
 
 ## 3. 4 套多端原生薄壳适配器（Cursor / Codex / OpenCode / AgentScope）（TDD）
 

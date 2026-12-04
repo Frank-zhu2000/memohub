@@ -2,8 +2,8 @@
 
 ## 1. 依赖、配置与双库 005 迁移契约（TDD）
 
-- [ ] 1.1 在 `pyproject.toml` 核心依赖加入 `cryptography>=43.0.0`、在 `team` 可选依赖加入 `redis>=5.2.0` 并更新 `uv.lock`；在 `src/memohub/config.py` 与 `.env.example` 新增 Redis（`enable_redis`、`redis_url`、`redis_cache_ttl_s`、`redis_lock_ttl_ms`）、KMS（`kms_provider`、`kms_master_key`、`kms_key_id`、`kms_http_url`、`kms_http_token`、`kms_timeout_s`）与 S3 冷归档（`enable_archive`、`archive_s3_endpoint`、`archive_s3_region`、`archive_s3_bucket`、`archive_s3_access_key`、`archive_s3_secret_key`、`archive_s3_prefix`、`archive_s3_path_style`、`archive_after_days`、`archive_timeout_s`）配置项。
-- [ ] 1.2 在 `src/memohub/exceptions.py` 与 `src/memohub/models.py` 新增 `ArchiveIntegrityError`、`CryptoShreddedError`、`SubjectKeyRecord`、`ColdArchiveBlob`、`ArchiveRequest`、`ArchiveResponse` 及 `compute_subject_key_hash(tenant_id, subject_id)` 辅助函数。
+- [x] 1.1 在 `pyproject.toml` 核心依赖加入 `cryptography>=43.0.0`、在 `team` 可选依赖加入 `redis>=5.2.0` 并更新 `uv.lock`；在 `src/memohub/config.py` 与 `.env.example` 新增 Redis（`enable_redis`、`redis_url`、`redis_cache_ttl_s`、`redis_lock_ttl_ms`）、KMS（`kms_provider`、`kms_master_key`、`kms_key_id`、`kms_http_url`、`kms_http_token`、`kms_timeout_s`）与 S3 冷归档（`enable_archive`、`archive_s3_endpoint`、`archive_s3_region`、`archive_s3_bucket`、`archive_s3_access_key`、`archive_s3_secret_key`、`archive_s3_prefix`、`archive_s3_path_style`、`archive_after_days`、`archive_timeout_s`）配置项。
+- [x] 1.2 在 `src/memohub/exceptions.py` 与 `src/memohub/models.py` 新增 `ArchiveIntegrityError`、`CryptoShreddedError`、`SubjectKeyRecord`、`ColdArchiveBlob`、`ArchiveRequest`、`ArchiveResponse` 及 `compute_subject_key_hash(tenant_id, subject_id)` 辅助函数。
 - [ ] 1.3 先在 `tests/storage_contract.py` 与 `tests/test_postgres_repo.py` 编写失败测试（覆盖 `subject_keys` 与 `cold_archive_blobs` CRUD、跨租户 `FORCE RLS` 阻断、`mark_source_archived` 并发擦除保护及 13 表 `cascade_erase_subject` 零残留 + `DEK` 覆写销毁），再新增 `src/memohub/storage/migrations/{sqlite,postgres}/005_v10_enterprise_tiering.sql` 并在 `base.py`、`sqlite_repo.py`、`postgres_repo.py` 与 `src/memohub/eval_runner.py` 实现双库对称方法。
 
 ## 2. KmsProvider 信封加密与异步 S3 SigV4 冷归档后端（TDD）

@@ -98,5 +98,8 @@ class Settings(BaseSettings):
     # Enterprise Right-to-be-Forgotten Deletion Certificate Signing (v1.0-M2)
     erasure_cert_signing_key: str = ""
 
+    # Enterprise Tenant Quotas & Model Pricing (v1.0-M3)
+    model_pricing_json: str = ""
+
 
 settings = Settings()

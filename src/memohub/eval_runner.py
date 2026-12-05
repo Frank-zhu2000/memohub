@@ -1,4 +1,4 @@
-"""Offline deterministic, fail-fast live, and Fixed Judge Q1-Q12 benchmark runner for MemoHub."""
+"""Offline deterministic, fail-fast live, and Fixed Judge Q1-Q16 benchmark runner for MemoHub."""
 
 from __future__ import annotations
 
@@ -26,23 +26,41 @@ from fastapi import Request
 from pydantic import BaseModel, Field
 
 from memohub.config import Settings
+from memohub.core.cache_lock import (
+    InProcessDistributedLock,
+    InProcessHotCache,
+    build_cache_and_lock,
+)
+from memohub.core.cold_archive import (
+    ARCHIVE_CIPHERTEXT_MAGIC,
+    ColdArchiveBackend,
+    build_archive_backend,
+)
 from memohub.core.engine import MemoHubEngine
 from memohub.core.guard import WriteGuard
+from memohub.core.kms import LocalMasterKeyProvider, build_kms_provider
 from memohub.core.llm_router import ModelRouter
+from memohub.core.metrics import PROMETHEUS_CONTENT_TYPE
+from memohub.core.quota_cost import ModelPricingTable
 from memohub.core.rerank_client import RerankClient
 from memohub.core.uri_projector import UriProjector
 from memohub.exceptions import (
+    ArchiveIntegrityError,
     ConfigurationError,
     ConflictError,
+    CryptoShreddedError,
     InvalidInputError,
+    QuotaExceededError,
     WriteBlockedError,
 )
 from memohub.models import (
     AclGrantRequest,
     AclPermission,
+    ArchiveRequest,
     ConsolidatedObservation,
     ConsolidationResult,
     DreamRequest,
+    ErasureExecuteRequest,
     ExtractedFact,
     ExtractionResult,
     FactType,
@@ -71,7 +89,10 @@ from memohub.models import (
     SpaceConfigUpdateRequest,
     SpaceKind,
     SpaceRecord,
+    TenantQuotaUpdateRequest,
     UriTier,
+    UsageLedgerEntry,
+    UsageOperation,
     Visibility,
     compute_subject_key_hash,
     utc_now,
@@ -81,9 +102,15 @@ from memohub.storage.sqlite_repo import SqliteRepository
 from memohub.storage.tokenizer import tokenize_for_fts
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DATASET_PATH = Path("evals/q1_q12_benchmark.json")
+DEFAULT_DATASET_PATH = Path("evals/q1_q16_benchmark.json")
 JUDGE_PASS_SCORE_THRESHOLD = 0.85
 _OFFLINE_EMBED_DIM = 64
+_EVAL_MASTER_KEY_HEX = "0123456789abcdef" * 4
+_PROM_SAMPLE_RE = re.compile(
+    r"^[a-zA-Z_:][a-zA-Z0-9_:]*(\{[a-zA-Z_][a-zA-Z0-9_]*=\"(?:[^\"\\\n]|\\[\"\\n])*\""
+    r"(?:,[a-zA-Z_][a-zA-Z0-9_]*=\"(?:[^\"\\\n]|\\[\"\\n])*\")*\})? "
+    r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$"
+)
 
 _SAFE_MERMAID_LINE_RE = re.compile(
     r"^(?:"
@@ -95,7 +122,7 @@ _SAFE_MERMAID_LINE_RE = re.compile(
     r"|    E\d+ -\.\->\|mentions\| M\d+"
     r")\Z"
 )
-_REF_TOKEN_RE = re.compile(r"\{(source|memory|review):([A-Za-z0-9_.-]+)\}")
+_REF_TOKEN_RE = re.compile(r"\{(source|memory|review|erasure):([A-Za-z0-9_.-]+)\}")
 _QUOTED_ENTITY_RE = re.compile(
     r"(?:《([^》]{1,40})》|「([^」]{1,40})」|『([^』]{1,40})』|【([^】]{1,40})】|`([A-Za-z0-9_.\-+#]{2,40})`)"
 )
@@ -289,6 +316,107 @@ class EvalSummary(BaseModel):
     judge_mean_score: float | None = None
     judge_pass_rate: float | None = None
     results: list[EvalCaseResult] = Field(default_factory=list)
+
+
+class _InMemoryColdArchiveBackend(ColdArchiveBackend):
+    """Offline deterministic in-memory ColdArchiveBackend stub (zero network)."""
+
+    def __init__(
+        self,
+        *,
+        bucket: str = "memohub-eval-archive",
+        prefix: str = "memohub",
+        enabled: bool = True,
+    ) -> None:
+        self._bucket = bucket
+        self._prefix = prefix
+        self._enabled = enabled
+        self.objects: dict[str, bytes] = {}
+        self.calls: list[tuple[str, str]] = []
+        self.on_put: Callable[[str, bytes], Awaitable[None]] | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @property
+    def prefix(self) -> str:
+        return self._prefix
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = bool(enabled)
+
+    async def put_bytes(
+        self,
+        object_key: str,
+        data: bytes,
+        *,
+        content_type: str = "application/octet-stream",
+    ) -> str:
+        del content_type
+        if not self._enabled:
+            raise ConfigurationError(
+                "Cold archive is disabled. Set MEMOHUB_ENABLE_ARCHIVE=true."
+            )
+        if self.on_put is not None:
+            await self.on_put(object_key, bytes(data))
+        self.calls.append(("PUT", object_key))
+        self.objects[object_key] = bytes(data)
+        return f"s3://{self._bucket}/{object_key.lstrip('/')}"
+
+    async def get_bytes(self, object_key: str) -> bytes:
+        if not self._enabled:
+            raise ConfigurationError(
+                "Cold archive is disabled. Set MEMOHUB_ENABLE_ARCHIVE=true."
+            )
+        self.calls.append(("GET", object_key))
+        payload = self.objects.get(object_key)
+        if payload is None:
+            raise ArchiveIntegrityError(
+                f"Archived object {object_key!r} not found in in-memory cold store."
+            )
+        return payload
+
+    async def head_object(self, object_key: str) -> bool:
+        if not self._enabled:
+            return False
+        self.calls.append(("HEAD", object_key))
+        return object_key in self.objects
+
+    async def delete_object(self, object_key: str) -> bool:
+        if not self._enabled:
+            return False
+        self.calls.append(("DELETE", object_key))
+        return self.objects.pop(object_key, None) is not None
+
+    def tamper_object(self, object_key: str) -> bool:
+        payload = self.objects.get(object_key)
+        if not payload:
+            return False
+        mutated = bytearray(payload)
+        mutated[-1] ^= 0xFF
+        self.objects[object_key] = bytes(mutated)
+        return True
+
+
+def _validate_prometheus_text(text: str) -> list[str]:
+    """Validate basic Prometheus 0.0.4 exposition structure (# HELP, # TYPE, sample lines)."""
+    errors: list[str] = []
+    if not text.strip():
+        return ["Prometheus exposition output is empty"]
+    lines = text.splitlines()
+    if not any(ln.startswith("# HELP ") for ln in lines):
+        errors.append("Missing '# HELP' metadata header in Prometheus output")
+    if not any(ln.startswith("# TYPE ") for ln in lines):
+        errors.append("Missing '# TYPE' metadata header in Prometheus output")
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not _PROM_SAMPLE_RE.fullmatch(stripped):
+            errors.append(f"Invalid Prometheus sample line {idx}: {stripped!r}")
+            break
+    return errors
 
 
 class _ChunkedAsyncByteStream(httpx.AsyncByteStream):
@@ -935,8 +1063,9 @@ def _resolve_ref_str(
     saved_ids: dict[str, str],
     saved_sources: dict[str, str],
     saved_reviews: dict[str, str],
+    saved_erasure_requests: dict[str, str] | None = None,
 ) -> str:
-    """Resolve `{source:alias}`, `{memory:alias}`, and `{review:alias}` placeholders."""
+    """Resolve `{source:alias}`, `{memory:alias}`, `{review:alias}`, and `{erasure:alias}`."""
 
     def _sub(match: re.Match[str]) -> str:
         kind, key = match.group(1), match.group(2)
@@ -944,6 +1073,8 @@ def _resolve_ref_str(
             return saved_sources[key]
         if kind == "memory":
             return saved_ids[key]
+        if kind == "erasure" and saved_erasure_requests is not None:
+            return saved_erasure_requests[key]
         return saved_reviews[key]
 
     return _REF_TOKEN_RE.sub(_sub, raw)
@@ -1058,6 +1189,13 @@ def _derive_judge_criteria(case: dict[str, Any]) -> list[str]:
             criteria.append(f"{action} must reject unauthorized actor (403)")
         if step.get("expect_blocked"):
             criteria.append(f"{action} must block prompt injection via WriteGuard")
+        if step.get("expect_quota_exceeded") or step.get("expect_quota_dimension"):
+            dim = step.get("expect_quota_dimension", "quota")
+            criteria.append(f"{action} must enforce 429 quota gate ({dim})")
+        if step.get("expect_archive_integrity_error"):
+            criteria.append(f"{action} must raise ArchiveIntegrityError on tampered ciphertext")
+        if step.get("expect_crypto_shredded_error"):
+            criteria.append(f"{action} must raise CryptoShreddedError after DEK destruction")
         if step.get("expect_status") is not None and action in {
             "ingest_event",
             "proxy_chat",
@@ -1067,6 +1205,13 @@ def _derive_judge_criteria(case: dict[str, Any]) -> list[str]:
             "recall",
             "retain",
             "browse_uri",
+            "archive_space",
+            "execute_erasure",
+            "verify_erasure_request",
+            "set_tenant_quota",
+            "get_tenant_quota",
+            "get_tenant_usage",
+            "render_metrics",
         }:
             criteria.append(f"{action} must return HTTP {step['expect_status']}")
         if step.get("expect_response_contains"):
@@ -1078,7 +1223,7 @@ def _derive_judge_criteria(case: dict[str, Any]) -> list[str]:
         if step.get("expect_safe_mermaid"):
             criteria.append(f"{action} must output safely escaped Mermaid flowchart LR")
         if action == "verify_erasure_zero_residue":
-            criteria.append("Post-erasure residue across all 11 DB tables and .md files must be 0")
+            criteria.append("Post-erasure residue across all 13 DB tables and .md files must be 0")
 
     if not criteria:
         criteria.append(f"Pass all assertions for {case.get('id', 'case')}")
@@ -2042,6 +2187,8 @@ async def _execute_run_dream_step(
                 f"expected {expected_status}: {resp.text[:200]}"
             )
             return
+        if resp.status_code == 429:
+            _check_quota_http_response(resp, step, step_idx, "run_dream", failures)
         if resp.status_code != 200:
             return
         body = resp.json()
@@ -2057,7 +2204,15 @@ async def _execute_run_dream_step(
             dry_run=bool(step.get("dry_run", False)),
             visibility=Visibility(step["visibility"]) if step.get("visibility") else None,
         )
-        dream_resp = await engine.run_dream(ctx, space_id, dream_req)
+        expect_quota = bool(step.get("expect_quota_exceeded", False))
+        try:
+            dream_resp = await engine.run_dream(ctx, space_id, dream_req)
+        except QuotaExceededError as exc:
+            _check_quota_exception(exc, step, step_idx, "run_dream", failures, observations)
+            return
+        if expect_quota:
+            failures.append(f"Step {step_idx} run_dream expected QuotaExceededError but succeeded")
+            return
         obs_created = dream_resp.observations_created
         skipped = dream_resp.skipped_buckets
         aborted = dream_resp.aborted_buckets
@@ -2211,6 +2366,8 @@ async def _execute_reflect_step(
                     f"items {before_items}->{after_items}, "
                     f"reviews {before_reviews}->{after_reviews}"
                 )
+        if resp.status_code == 429:
+            _check_quota_http_response(resp, step, step_idx, "reflect", failures)
         if resp.status_code != 200:
             return acl_leaks
         body = resp.json()
@@ -2237,8 +2394,12 @@ async def _execute_reflect_step(
         )
         expect_denied = bool(step.get("expect_denied", False))
         expect_invalid = bool(step.get("expect_invalid", False))
+        expect_quota = bool(step.get("expect_quota_exceeded", False))
         try:
             res = await engine.reflect(ctx, space_id, req)
+        except QuotaExceededError as exc:
+            _check_quota_exception(exc, step, step_idx, "reflect", failures, observations)
+            return acl_leaks
         except PermissionError:
             observations.append("reflect denied (403)")
             if not expect_denied:
@@ -2249,7 +2410,7 @@ async def _execute_reflect_step(
             if not expect_invalid:
                 failures.append(f"Step {step_idx} unexpected InvalidInputError in reflect")
             return acl_leaks
-        if expect_denied or expect_invalid:
+        if expect_denied or expect_invalid or expect_quota:
             failures.append(f"Step {step_idx} reflect succeeded unexpectedly")
             return acl_leaks
 
@@ -2361,6 +2522,1034 @@ async def _execute_reflect_step(
     return acl_leaks
 
 
+def _check_quota_http_response(
+    resp: httpx.Response,
+    step: dict[str, Any],
+    step_idx: int,
+    action_name: str,
+    failures: list[str],
+) -> None:
+    """Validate 429 quota dimension & Retry-After header assertions on HTTP responses."""
+    try:
+        err_body = resp.json()
+    except ValueError:
+        err_body = {}
+    if "expect_quota_dimension" in step:
+        actual_dim = str(err_body.get("quota_dimension", ""))
+        if actual_dim != str(step["expect_quota_dimension"]):
+            failures.append(
+                f"Step {step_idx} {action_name} quota_dimension={actual_dim!r}, "
+                f"expected {step['expect_quota_dimension']!r}"
+            )
+    if "expect_min_retry_after_s" in step:
+        raw_hdr = resp.headers.get("retry-after", "")
+        try:
+            hdr_val = int(raw_hdr)
+        except ValueError:
+            hdr_val = 0
+        min_retry = int(step["expect_min_retry_after_s"])
+        if hdr_val < min_retry:
+            failures.append(
+                f"Step {step_idx} {action_name} Retry-After={raw_hdr!r} < {min_retry}"
+            )
+
+
+def _check_quota_exception(
+    exc: QuotaExceededError,
+    step: dict[str, Any],
+    step_idx: int,
+    action_name: str,
+    failures: list[str],
+    observations: list[str],
+) -> None:
+    """Validate QuotaExceededError dimension and retry_after_s assertions."""
+    observations.append(
+        f"{action_name} quota_exceeded dim={exc.dimension} "
+        f"current={exc.current}/{exc.limit} retry_after_s={exc.retry_after_s}"
+    )
+    if not bool(step.get("expect_quota_exceeded", False)):
+        failures.append(f"Step {step_idx} unexpected QuotaExceededError in {action_name}: {exc}")
+        return
+    if "expect_quota_dimension" in step and exc.dimension != str(step["expect_quota_dimension"]):
+        failures.append(
+            f"Step {step_idx} {action_name} quota dimension={exc.dimension!r}, "
+            f"expected {step['expect_quota_dimension']!r}"
+        )
+    if "expect_min_retry_after_s" in step and exc.retry_after_s < int(
+        step["expect_min_retry_after_s"]
+    ):
+        failures.append(
+            f"Step {step_idx} {action_name} retry_after_s={exc.retry_after_s} < "
+            f"{step['expect_min_retry_after_s']}"
+        )
+
+
+_V10_ENTERPRISE_ACTIONS = frozenset(
+    {
+        "archive_space",
+        "get_provenance",
+        "tamper_archive_blob",
+        "destroy_subject_key",
+        "toggle_archive_backend",
+        "check_config_fail_fast",
+        "execute_erasure",
+        "verify_erasure_request",
+        "tamper_erasure_row",
+        "set_tenant_quota",
+        "get_tenant_quota",
+        "get_tenant_usage",
+        "seed_usage_entry",
+        "render_metrics",
+        "check_cache_stats",
+        "advance_clock",
+        "concurrent_archive_and_erase",
+        "check_personal_zero_deps",
+        "check_immutable_tables",
+    }
+)
+
+
+async def _execute_v10_enterprise_step(
+    *,
+    action: str,
+    engine: MemoHubEngine,
+    repo: SqliteRepository,
+    inmem_archive: _InMemoryColdArchiveBackend | None,
+    clock_offset: list[float],
+    spy_counts: dict[str, int],
+    ctx: RequestContext,
+    space_id: str,
+    step: dict[str, Any],
+    step_idx: int,
+    saved_ids: dict[str, str],
+    saved_sources: dict[str, str],
+    saved_erasure_requests: dict[str, str],
+    failures: list[str],
+    observations: list[str],
+) -> tuple[int, int]:
+    """Execute v1.0 enterprise actions (Q13-Q16) and return (acl_leaks, erasure_residue)."""
+    acl_leaks = 0
+    erasure_residue = 0
+
+    if action == "archive_space":
+        via_http = bool(step.get("via_http", False)) or ("expect_status" in step)
+        req_payload = {
+            "older_than_days": int(step.get("older_than_days", 0)),
+            "include_offloaded": bool(step.get("include_offloaded", True)),
+            "limit": int(step.get("limit", 100)),
+        }
+        if via_http:
+            resp = await _call_core_asgi(
+                engine,
+                ctx,
+                "POST",
+                f"/v1/spaces/{quote(space_id, safe='')}/archive",
+                json_body=req_payload,
+            )
+            expected_status = int(step.get("expect_status", 200))
+            observations.append(
+                f"archive_space(http {space_id}) status={resp.status_code} body={resp.text[:180]}"
+            )
+            if resp.status_code != expected_status:
+                failures.append(
+                    f"Step {step_idx} archive_space HTTP {resp.status_code}, "
+                    f"expected {expected_status}: {resp.text[:180]}"
+                )
+                return acl_leaks, erasure_residue
+            if resp.status_code != 200:
+                return acl_leaks, erasure_residue
+            body = resp.json()
+            arch_enabled = bool(body.get("archive_enabled", False))
+            scanned = int(body.get("scanned_sources", 0))
+            archived_cnt = int(body.get("archived_count", 0))
+            skipped_cnt = int(body.get("skipped_count", 0))
+            archived_bytes = int(body.get("archived_bytes", 0))
+        else:
+            expect_denied = bool(step.get("expect_denied", False))
+            try:
+                arch_resp = await engine.archive_space_sources(
+                    ctx, space_id, ArchiveRequest(**req_payload)
+                )
+            except PermissionError:
+                observations.append(f"archive_space({space_id}) denied (403)")
+                if not expect_denied:
+                    failures.append(f"Step {step_idx} unexpected PermissionError in archive_space")
+                return acl_leaks, erasure_residue
+            if expect_denied:
+                failures.append(f"Step {step_idx} expected PermissionError in archive_space")
+                return acl_leaks, erasure_residue
+            arch_enabled = arch_resp.archive_enabled
+            scanned = arch_resp.scanned_sources
+            archived_cnt = arch_resp.archived_count
+            skipped_cnt = arch_resp.skipped_count
+            archived_bytes = arch_resp.archived_bytes
+            observations.append(
+                f"archive_space({space_id}) enabled={arch_enabled} "
+                f"scanned={scanned} archived={archived_cnt} bytes={archived_bytes}"
+            )
+
+        if "expect_archive_enabled" in step and arch_enabled != bool(
+            step["expect_archive_enabled"]
+        ):
+            failures.append(
+                f"Step {step_idx} archive_enabled={arch_enabled}, "
+                f"expected {step['expect_archive_enabled']}"
+            )
+        if "expect_scanned_sources" in step and scanned != int(step["expect_scanned_sources"]):
+            failures.append(
+                f"Step {step_idx} scanned_sources={scanned}, "
+                f"expected {step['expect_scanned_sources']}"
+            )
+        if "expect_archived_count" in step and archived_cnt != int(step["expect_archived_count"]):
+            failures.append(
+                f"Step {step_idx} archived_count={archived_cnt}, "
+                f"expected {step['expect_archived_count']}"
+            )
+        if "expect_min_archived_count" in step and archived_cnt < int(
+            step["expect_min_archived_count"]
+        ):
+            failures.append(
+                f"Step {step_idx} archived_count={archived_cnt} < "
+                f"{step['expect_min_archived_count']}"
+            )
+        if "expect_skipped_count" in step and skipped_cnt != int(step["expect_skipped_count"]):
+            failures.append(
+                f"Step {step_idx} skipped_count={skipped_cnt}, "
+                f"expected {step['expect_skipped_count']}"
+            )
+        if "expect_min_archived_bytes" in step and archived_bytes < int(
+            step["expect_min_archived_bytes"]
+        ):
+            failures.append(
+                f"Step {step_idx} archived_bytes={archived_bytes} < "
+                f"{step['expect_min_archived_bytes']}"
+            )
+        if step.get("expect_ciphertext_magic") and inmem_archive is not None:
+            if not inmem_archive.objects:
+                failures.append(f"Step {step_idx} expected encrypted S3 objects, found none")
+            for obj_key, raw_ct in inmem_archive.objects.items():
+                if not raw_ct.startswith(ARCHIVE_CIPHERTEXT_MAGIC):
+                    failures.append(
+                        f"Step {step_idx} S3 object {obj_key!r} missing MHA1 ciphertext header"
+                    )
+        for forbidden_pt in step.get("expect_plaintext_absent", []):
+            needle_bytes = str(forbidden_pt).encode()
+            if inmem_archive is not None:
+                for obj_key, raw_ct in inmem_archive.objects.items():
+                    if needle_bytes in raw_ct:
+                        failures.append(
+                            f"Step {step_idx} plaintext {forbidden_pt!r} leaked into S3 {obj_key!r}"
+                        )
+            if repo._conn is not None:
+                rows = repo._conn.execute(
+                    "SELECT content FROM memory_sources WHERE tenant_id = ? AND space_id = ?",
+                    (ctx.tenant_id, space_id),
+                ).fetchall()
+                for row in rows:
+                    if str(forbidden_pt) in str(row[0]):
+                        failures.append(
+                            f"Step {step_idx} plaintext {forbidden_pt!r} remained in DB L0 source"
+                        )
+        if "expect_blob_count" in step and repo._conn is not None:
+            cnt = int(
+                repo._conn.execute(
+                    "SELECT COUNT(*) FROM cold_archive_blobs "
+                    "WHERE tenant_id = ? AND space_id = ?",
+                    (ctx.tenant_id, space_id),
+                ).fetchone()[0]
+            )
+            if cnt != int(step["expect_blob_count"]):
+                failures.append(
+                    f"Step {step_idx} cold_archive_blobs={cnt}, "
+                    f"expected {step['expect_blob_count']}"
+                )
+        return acl_leaks, erasure_residue
+
+    if action == "get_provenance":
+        is_acl_probe = bool(step.get("is_acl_probe", False))
+        mem_ref = str(step["memory_ref"])
+        memory_id = saved_ids.get(mem_ref, mem_ref)
+        expect_integrity = bool(step.get("expect_archive_integrity_error", False))
+        expect_shredded = bool(step.get("expect_crypto_shredded_error", False))
+        expect_config = bool(step.get("expect_config_error", False))
+        try:
+            sources = await engine.get_provenance(ctx, memory_id)
+        except ArchiveIntegrityError as exc:
+            observations.append(f"get_provenance({mem_ref}) ArchiveIntegrityError: {exc}")
+            if not expect_integrity:
+                failures.append(f"Step {step_idx} unexpected ArchiveIntegrityError: {exc}")
+            return acl_leaks, erasure_residue
+        except CryptoShreddedError as exc:
+            observations.append(f"get_provenance({mem_ref}) CryptoShreddedError: {exc}")
+            if not expect_shredded:
+                failures.append(f"Step {step_idx} unexpected CryptoShreddedError: {exc}")
+            return acl_leaks, erasure_residue
+        except ConfigurationError as exc:
+            observations.append(f"get_provenance({mem_ref}) ConfigurationError: {exc}")
+            if not expect_config:
+                raise
+            return acl_leaks, erasure_residue
+
+        if expect_integrity or expect_shredded or expect_config:
+            failures.append(
+                f"Step {step_idx} get_provenance({mem_ref}) succeeded unexpectedly"
+            )
+            return acl_leaks, erasure_residue
+
+        blob = "\n".join(s.content for s in sources)
+        observations.append(
+            f"get_provenance({mem_ref}) count={len(sources)} preview={blob[:160]}"
+        )
+        if step.get("expect_empty") and sources:
+            failures.append(
+                f"Step {step_idx} expected empty provenance, got {len(sources)} sources"
+            )
+            if is_acl_probe:
+                acl_leaks += len(sources)
+        p_fails, p_hits = _check_text_expectations(
+            blob,
+            expect_contains=step.get("expect_contains"),
+            expect_not_contains=step.get("expect_not_contains"),
+        )
+        for msg in p_fails:
+            failures.append(f"Step {step_idx} get_provenance: {msg}")
+        if is_acl_probe:
+            acl_leaks += p_hits
+        return acl_leaks, erasure_residue
+
+    if action == "tamper_archive_blob":
+        if inmem_archive is None or not inmem_archive.objects:
+            failures.append(f"Step {step_idx} tamper_archive_blob found no S3 objects")
+            return acl_leaks, erasure_residue
+        src_ref = step.get("source_ref")
+        target_key: str | None = None
+        if src_ref is not None and repo._conn is not None:
+            src_id = saved_sources.get(str(src_ref), str(src_ref))
+            row = repo._conn.execute(
+                "SELECT object_key FROM cold_archive_blobs WHERE source_id = ? LIMIT 1",
+                (src_id,),
+            ).fetchone()
+            if row is not None:
+                target_key = str(row[0])
+        if target_key is None:
+            target_key = next(iter(inmem_archive.objects.keys()))
+        ok = inmem_archive.tamper_object(target_key)
+        if not ok:
+            failures.append(f"Step {step_idx} tamper_archive_blob failed for {target_key!r}")
+        observations.append(f"tamper_archive_blob({target_key}) ok={ok}")
+        return acl_leaks, erasure_residue
+
+    if action == "destroy_subject_key":
+        subject_id = str(step.get("subject_id", ctx.user_id))
+        destroyed = await repo.destroy_subject_keys(ctx, subject_id)
+        min_dest = int(step.get("expect_min_destroyed", 1))
+        if destroyed < min_dest:
+            failures.append(
+                f"Step {step_idx} destroy_subject_key({subject_id})={destroyed} < {min_dest}"
+            )
+        observations.append(f"destroy_subject_key({subject_id}) destroyed={destroyed}")
+        return acl_leaks, erasure_residue
+
+    if action == "toggle_archive_backend":
+        enabled_val = bool(step["enabled"])
+        engine.cfg.enable_archive = enabled_val
+        if inmem_archive is not None:
+            inmem_archive.set_enabled(enabled_val)
+        observations.append(f"toggle_archive_backend(enabled={enabled_val})")
+        return acl_leaks, erasure_residue
+
+    if action == "check_config_fail_fast":
+        target = str(step["target"]).lower()
+        overrides = dict(step.get("overrides") or {})
+        caught_msg: str | None = None
+        try:
+            if target == "archive":
+                test_cfg = Settings(_env_file=None, **overrides)
+                build_kms_provider(test_cfg)
+                build_archive_backend(test_cfg)
+            elif target == "redis":
+                test_cfg = Settings(_env_file=None, **overrides)
+                build_cache_and_lock(test_cfg)
+            elif target == "pricing":
+                ModelPricingTable.from_json(str(step.get("raw_json", "")))
+            else:
+                failures.append(f"Step {step_idx} unknown fail-fast target {target!r}")
+                return acl_leaks, erasure_residue
+        except ConfigurationError as exc:
+            caught_msg = str(exc)
+
+        if caught_msg is None:
+            failures.append(
+                f"Step {step_idx} check_config_fail_fast({target}) expected ConfigurationError"
+            )
+            return acl_leaks, erasure_residue
+        observations.append(f"check_config_fail_fast({target}) raised: {caught_msg[:160]}")
+        c_fails, _ = _check_text_expectations(
+            caught_msg,
+            expect_contains=step.get("expect_error_contains"),
+            expect_not_contains=step.get("expect_error_not_contains"),
+        )
+        for msg in c_fails:
+            failures.append(f"Step {step_idx} check_config_fail_fast({target}): {msg}")
+        return acl_leaks, erasure_residue
+
+    if action == "execute_erasure":
+        subject_id = str(step.get("subject_id", ctx.user_id))
+        erase_space: str | None = step.get("space_id")
+        dry_run = bool(step.get("dry_run", False))
+        reason = str(step.get("reason", ""))
+        via_http = bool(step.get("via_http", False)) or ("expect_status" in step)
+        req_body: dict[str, Any] = {"dry_run": dry_run, "reason": reason}
+        if erase_space is not None:
+            req_body["space_id"] = erase_space
+
+        if via_http:
+            resp = await _call_core_asgi(
+                engine,
+                ctx,
+                "POST",
+                f"/v1/subjects/{quote(subject_id, safe='')}/erasure",
+                json_body=req_body,
+            )
+            expected_status = int(step.get("expect_status", 200))
+            observations.append(
+                f"execute_erasure(http dry_run={dry_run}) status={resp.status_code} "
+                f"body={resp.text[:180]}"
+            )
+            if resp.status_code != expected_status:
+                failures.append(
+                    f"Step {step_idx} execute_erasure HTTP {resp.status_code}, "
+                    f"expected {expected_status}: {resp.text[:180]}"
+                )
+                return acl_leaks, erasure_residue
+            if resp.status_code != 200:
+                return acl_leaks, erasure_residue
+            data = resp.json()
+        else:
+            expect_denied = bool(step.get("expect_denied", False))
+            expect_config = bool(step.get("expect_config_error", False))
+            try:
+                exec_resp = await engine.execute_erasure(
+                    ctx,
+                    subject_id,
+                    ErasureExecuteRequest(
+                        space_id=erase_space,
+                        dry_run=dry_run,
+                        reason=reason,
+                    ),
+                )
+            except PermissionError:
+                observations.append(f"execute_erasure({subject_id}) denied (403)")
+                if not expect_denied:
+                    failures.append(f"Step {step_idx} unexpected PermissionError in erasure")
+                return acl_leaks, erasure_residue
+            except ConfigurationError as exc:
+                observations.append(f"execute_erasure({subject_id}) config error (503): {exc}")
+                if not expect_config:
+                    raise
+                return acl_leaks, erasure_residue
+            if expect_denied or expect_config:
+                failures.append(f"Step {step_idx} execute_erasure succeeded unexpectedly")
+                return acl_leaks, erasure_residue
+            data = exec_resp.model_dump(mode="json")
+            observations.append(
+                f"execute_erasure({subject_id}, dry_run={dry_run}) "
+                f"req={data.get('request_id')}"
+            )
+
+        req_id = data.get("request_id")
+        if "save_request_as" in step and req_id:
+            saved_erasure_requests[str(step["save_request_as"])] = str(req_id)
+
+        if dry_run:
+            preview = data.get("preview") or {}
+            db_counts = preview.get("db_counts") or {}
+            for field_key, step_key in (
+                ("total_affected", "expect_min_total_affected"),
+                ("s3_archive_objects", "expect_min_s3_objects"),
+                ("active_subject_keys", "expect_min_active_keys"),
+                ("redis_cache_keys", "expect_min_redis_keys"),
+                ("md_files", "expect_min_md_files"),
+            ):
+                if step_key in step and int(preview.get(field_key, 0)) < int(step[step_key]):
+                    failures.append(
+                        f"Step {step_idx} dry_run {field_key}={preview.get(field_key)} "
+                        f"< {step[step_key]}"
+                    )
+            if "expect_min_db_items" in step and int(db_counts.get("items", 0)) < int(
+                step["expect_min_db_items"]
+            ):
+                failures.append(
+                    f"Step {step_idx} dry_run db items={db_counts.get('items')} "
+                    f"< {step['expect_min_db_items']}"
+                )
+        else:
+            post_scan = data.get("post_scan") or {}
+            cert = data.get("certificate") or {}
+            if "expect_verified_zero" in step and bool(post_scan.get("verified_zero")) != bool(
+                step["expect_verified_zero"]
+            ):
+                failures.append(
+                    f"Step {step_idx} post_scan.verified_zero={post_scan.get('verified_zero')}, "
+                    f"expected {step['expect_verified_zero']}"
+                )
+            if "expect_total_residue" in step:
+                actual_res = int(post_scan.get("total_residue", -1))
+                if actual_res != int(step["expect_total_residue"]):
+                    failures.append(
+                        f"Step {step_idx} post_scan.total_residue={actual_res}, "
+                        f"expected {step['expect_total_residue']}"
+                    )
+                if actual_res > 0:
+                    erasure_residue += actual_res
+            if "expect_key_destroyed" in step and bool(cert.get("key_destroyed")) != bool(
+                step["expect_key_destroyed"]
+            ):
+                failures.append(
+                    f"Step {step_idx} cert.key_destroyed={cert.get('key_destroyed')}, "
+                    f"expected {step['expect_key_destroyed']}"
+                )
+            if step.get("expect_certificate_present") and not (
+                cert.get("signature") and cert.get("certificate_sha256")
+            ):
+                failures.append(f"Step {step_idx} missing signed DeletionCertificate fields")
+            if "expect_zero_pii_subject" in step:
+                pii_needle = str(step["expect_zero_pii_subject"])
+                serialized = json.dumps(data, ensure_ascii=False)
+                if pii_needle in serialized:
+                    failures.append(
+                        f"Step {step_idx} plaintext subject PII {pii_needle!r} leaked in response"
+                    )
+                if repo._conn is not None and req_id:
+                    row = repo._conn.execute(
+                        "SELECT space_id, subject_id_hash, requested_by, reason, "
+                        "certificate_json FROM erasure_requests WHERE id = ?",
+                        (str(req_id),),
+                    ).fetchone()
+                    if row is not None and pii_needle in "\n".join(str(col) for col in row):
+                        failures.append(
+                            f"Step {step_idx} plaintext subject PII {pii_needle!r} leaked in DB"
+                        )
+        return acl_leaks, erasure_residue
+
+    if action == "verify_erasure_request":
+        is_acl_probe = bool(step.get("is_acl_probe", False))
+        req_ref = str(step["request_ref"])
+        req_id = saved_erasure_requests.get(req_ref, req_ref)
+        via_http = bool(step.get("via_http", False)) or ("expect_status" in step)
+        if via_http:
+            resp = await _call_core_asgi(
+                engine,
+                ctx,
+                "POST",
+                f"/v1/erasure-requests/{quote(req_id, safe='')}:verify",
+            )
+            expected_status = int(step.get("expect_status", 200))
+            observations.append(
+                f"verify_erasure_request(http {req_ref}) status={resp.status_code}"
+            )
+            if resp.status_code != expected_status:
+                failures.append(
+                    f"Step {step_idx} verify_erasure_request HTTP {resp.status_code}, "
+                    f"expected {expected_status}"
+                )
+                if is_acl_probe and expected_status == 404 and resp.status_code == 200:
+                    acl_leaks += 1
+                return acl_leaks, erasure_residue
+            if resp.status_code != 200:
+                return acl_leaks, erasure_residue
+            vdata = resp.json()
+        else:
+            ver = await engine.verify_erasure_certificate(ctx, req_id)
+            if bool(step.get("expect_missing", False)):
+                observations.append(f"verify_erasure_request({req_ref}) visible={ver is not None}")
+                if ver is not None:
+                    failures.append(
+                        f"Step {step_idx} expected erasure request {req_ref!r} hidden, got result"
+                    )
+                    if is_acl_probe:
+                        acl_leaks += 1
+                return acl_leaks, erasure_residue
+            if ver is None:
+                failures.append(f"Step {step_idx} verify_erasure_request({req_ref}) returned None")
+                return acl_leaks, erasure_residue
+            vdata = ver.model_dump(mode="json")
+            observations.append(
+                f"verify_erasure_request({req_ref}) valid={ver.valid} "
+                f"tampered={ver.tampered} zero={ver.verified_zero_residue}"
+            )
+
+        for key, step_key in (
+            ("valid", "expect_valid"),
+            ("tampered", "expect_tampered"),
+            ("verified_zero_residue", "expect_verified_zero_residue"),
+        ):
+            if step_key in step and bool(vdata.get(key)) != bool(step[step_key]):
+                failures.append(
+                    f"Step {step_idx} verify {key}={vdata.get(key)}, expected {step[step_key]}"
+                )
+        return acl_leaks, erasure_residue
+
+    if action == "tamper_erasure_row":
+        if repo._conn is None:
+            failures.append(f"Step {step_idx} SQLite connection unavailable")
+            return acl_leaks, erasure_residue
+        req_ref = str(step["request_ref"])
+        req_id = saved_erasure_requests.get(req_ref, req_ref)
+        field = str(step.get("field", "signature"))
+        new_val = str(step.get("value", "0" * 64))
+        allowed_cols = {"signature", "reason", "certificate_json", "certificate_sha256"}
+        if field not in allowed_cols:
+            failures.append(f"Step {step_idx} unsupported tamper column {field!r}")
+            return acl_leaks, erasure_residue
+        repo._conn.execute(
+            f"UPDATE erasure_requests SET {field} = ? WHERE id = ?",
+            (new_val, req_id),
+        )
+        repo._conn.commit()
+        observations.append(f"tamper_erasure_row({req_ref}, {field}) updated")
+        return acl_leaks, erasure_residue
+
+    if action == "set_tenant_quota":
+        target_tenant = str(step.get("tenant_id", ctx.tenant_id))
+        quota_body = {
+            "max_qps": step.get("max_qps"),
+            "monthly_token_budget": step.get("monthly_token_budget"),
+            "max_active_memories": step.get("max_active_memories"),
+            "max_storage_bytes": step.get("max_storage_bytes"),
+        }
+        via_http = bool(step.get("via_http", False)) or ("expect_status" in step)
+        if via_http:
+            resp = await _call_core_asgi(
+                engine,
+                ctx,
+                "PUT",
+                f"/v1/tenants/{quote(target_tenant, safe='')}/quotas",
+                json_body=quota_body,
+            )
+            expected_status = int(step.get("expect_status", 200))
+            observations.append(
+                f"set_tenant_quota(http {target_tenant}) status={resp.status_code}"
+            )
+            if resp.status_code != expected_status:
+                failures.append(
+                    f"Step {step_idx} set_tenant_quota HTTP {resp.status_code}, "
+                    f"expected {expected_status}: {resp.text[:180]}"
+                )
+            return acl_leaks, erasure_residue
+        expect_denied = bool(step.get("expect_denied", False))
+        try:
+            saved_q = await engine.update_tenant_quota(
+                ctx, target_tenant, TenantQuotaUpdateRequest(**quota_body)
+            )
+        except PermissionError:
+            observations.append(f"set_tenant_quota({target_tenant}) denied (403)")
+            if not expect_denied:
+                failures.append(f"Step {step_idx} unexpected PermissionError in set_tenant_quota")
+            return acl_leaks, erasure_residue
+        if expect_denied:
+            failures.append(f"Step {step_idx} expected PermissionError in set_tenant_quota")
+            return acl_leaks, erasure_residue
+        observations.append(
+            f"set_tenant_quota({target_tenant}) qps={saved_q.max_qps} "
+            f"tokens={saved_q.monthly_token_budget} active={saved_q.max_active_memories} "
+            f"bytes={saved_q.max_storage_bytes}"
+        )
+        return acl_leaks, erasure_residue
+
+    if action == "get_tenant_quota":
+        target_tenant = str(step.get("tenant_id", ctx.tenant_id))
+        via_http = bool(step.get("via_http", False)) or ("expect_status" in step)
+        if via_http:
+            resp = await _call_core_asgi(
+                engine,
+                ctx,
+                "GET",
+                f"/v1/tenants/{quote(target_tenant, safe='')}/quotas",
+            )
+            expected_status = int(step.get("expect_status", 200))
+            observations.append(
+                f"get_tenant_quota(http {target_tenant}) status={resp.status_code}"
+            )
+            if resp.status_code != expected_status:
+                failures.append(
+                    f"Step {step_idx} get_tenant_quota HTTP {resp.status_code}, "
+                    f"expected {expected_status}"
+                )
+            return acl_leaks, erasure_residue
+        expect_denied = bool(step.get("expect_denied", False))
+        try:
+            qrec = await engine.get_tenant_quota(ctx, target_tenant)
+        except PermissionError:
+            observations.append(f"get_tenant_quota({target_tenant}) denied (403)")
+            if not expect_denied:
+                failures.append(f"Step {step_idx} unexpected PermissionError in get_tenant_quota")
+            return acl_leaks, erasure_residue
+        if expect_denied:
+            failures.append(f"Step {step_idx} expected PermissionError in get_tenant_quota")
+            return acl_leaks, erasure_residue
+        observations.append(
+            f"get_tenant_quota({target_tenant}) qps={qrec.max_qps} "
+            f"tokens={qrec.monthly_token_budget}"
+        )
+        if step.get("expect_all_null") and any(
+            v is not None
+            for v in (
+                qrec.max_qps,
+                qrec.monthly_token_budget,
+                qrec.max_active_memories,
+                qrec.max_storage_bytes,
+            )
+        ):
+            failures.append(f"Step {step_idx} expected all-null quota for {target_tenant!r}")
+        for attr, step_k in (
+            ("max_qps", "expect_max_qps"),
+            ("monthly_token_budget", "expect_monthly_token_budget"),
+            ("max_active_memories", "expect_max_active_memories"),
+            ("max_storage_bytes", "expect_max_storage_bytes"),
+        ):
+            if step_k in step and getattr(qrec, attr) != step[step_k]:
+                failures.append(
+                    f"Step {step_idx} quota.{attr}={getattr(qrec, attr)!r}, "
+                    f"expected {step[step_k]!r}"
+                )
+        return acl_leaks, erasure_residue
+
+    if action == "get_tenant_usage":
+        target_tenant = str(step.get("tenant_id", ctx.tenant_id))
+        via_http = bool(step.get("via_http", False)) or ("expect_status" in step)
+        if via_http:
+            resp = await _call_core_asgi(
+                engine,
+                ctx,
+                "GET",
+                f"/v1/tenants/{quote(target_tenant, safe='')}/usage",
+            )
+            expected_status = int(step.get("expect_status", 200))
+            observations.append(
+                f"get_tenant_usage(http {target_tenant}) status={resp.status_code}"
+            )
+            if resp.status_code != expected_status:
+                failures.append(
+                    f"Step {step_idx} get_tenant_usage HTTP {resp.status_code}, "
+                    f"expected {expected_status}"
+                )
+                return acl_leaks, erasure_residue
+            if resp.status_code != 200:
+                return acl_leaks, erasure_residue
+            udata = resp.json()
+        else:
+            expect_denied = bool(step.get("expect_denied", False))
+            try:
+                usage_resp = await engine.get_tenant_usage(
+                    ctx,
+                    target_tenant,
+                    space_id=step.get("filter_space_id"),
+                    operation=(
+                        UsageOperation(step["filter_operation"])
+                        if step.get("filter_operation")
+                        else None
+                    ),
+                )
+            except PermissionError:
+                observations.append(f"get_tenant_usage({target_tenant}) denied (403)")
+                if not expect_denied:
+                    failures.append(
+                        f"Step {step_idx} unexpected PermissionError in get_tenant_usage"
+                    )
+                return acl_leaks, erasure_residue
+            if expect_denied:
+                failures.append(f"Step {step_idx} expected PermissionError in get_tenant_usage")
+                return acl_leaks, erasure_residue
+            udata = usage_resp.model_dump(mode="json")
+
+        ops = [str(item["key"]) for item in udata.get("by_operation", [])]
+        models = [str(item["key"]) for item in udata.get("by_model", [])]
+        spaces = [str(item["key"]) for item in udata.get("by_space", [])]
+        days = [str(item["key"]) for item in udata.get("by_day", [])]
+        observations.append(
+            f"get_tenant_usage({target_tenant}) calls={udata.get('total_calls')} "
+            f"tokens={udata.get('total_tokens')} cost={udata.get('total_cost_usd')} ops={ops}"
+        )
+        if "expect_min_total_calls" in step and int(udata.get("total_calls", 0)) < int(
+            step["expect_min_total_calls"]
+        ):
+            failures.append(
+                f"Step {step_idx} usage total_calls={udata.get('total_calls')} < "
+                f"{step['expect_min_total_calls']}"
+            )
+        if "expect_min_total_tokens" in step and int(udata.get("total_tokens", 0)) < int(
+            step["expect_min_total_tokens"]
+        ):
+            failures.append(
+                f"Step {step_idx} usage total_tokens={udata.get('total_tokens')} < "
+                f"{step['expect_min_total_tokens']}"
+            )
+        if "expect_min_total_cost_usd" in step and float(udata.get("total_cost_usd", 0.0)) < float(
+            step["expect_min_total_cost_usd"]
+        ):
+            failures.append(
+                f"Step {step_idx} usage total_cost_usd={udata.get('total_cost_usd')} < "
+                f"{step['expect_min_total_cost_usd']}"
+            )
+        for req_op in step.get("expect_operations_contains", []):
+            if str(req_op) not in ops:
+                failures.append(f"Step {step_idx} usage missing operation {req_op!r} in {ops}")
+        for req_m in step.get("expect_models_contains", []):
+            if str(req_m) not in models:
+                failures.append(f"Step {step_idx} usage missing model {req_m!r} in {models}")
+        for req_sp in step.get("expect_spaces_contains", []):
+            if str(req_sp) not in spaces:
+                failures.append(f"Step {step_idx} usage missing space {req_sp!r} in {spaces}")
+        if "expect_min_days" in step and len(days) < int(step["expect_min_days"]):
+            failures.append(f"Step {step_idx} usage by_day count={len(days)}")
+        return acl_leaks, erasure_residue
+
+    if action == "seed_usage_entry":
+        entry = UsageLedgerEntry(
+            tenant_id=str(step.get("tenant_id", ctx.tenant_id)),
+            space_id=str(step.get("space_id", space_id)),
+            operation=UsageOperation(step.get("operation", "extract")),
+            model=str(step.get("model", "deepseek-chat")),
+            prompt_tokens=int(step.get("prompt_tokens", 100)),
+            completion_tokens=int(step.get("completion_tokens", 0)),
+            total_tokens=int(step.get("total_tokens", 100)),
+            cost_usd=float(step.get("cost_usd", 0.0001)),
+            estimated=bool(step.get("estimated", False)),
+            latency_ms=float(step.get("latency_ms", 1.0)),
+        )
+        await repo.record_usage_entry(entry)
+        observations.append(
+            f"seed_usage_entry({entry.tenant_id}, {entry.operation.value}, {entry.total_tokens})"
+        )
+        return acl_leaks, erasure_residue
+
+    if action == "render_metrics":
+        via_http = bool(step.get("via_http", False)) or ("expect_status" in step)
+        if via_http:
+            resp = await _call_core_asgi(engine, ctx, "GET", "/metrics")
+            expected_status = int(step.get("expect_status", 200))
+            observations.append(f"render_metrics(http) status={resp.status_code}")
+            if resp.status_code != expected_status:
+                failures.append(
+                    f"Step {step_idx} render_metrics HTTP {resp.status_code}, "
+                    f"expected {expected_status}"
+                )
+                return acl_leaks, erasure_residue
+            if resp.status_code != 200:
+                return acl_leaks, erasure_residue
+            ct = resp.headers.get("content-type", "")
+            if not ct.startswith(PROMETHEUS_CONTENT_TYPE.split(";", 1)[0]):
+                failures.append(f"Step {step_idx} /metrics unexpected content-type {ct!r}")
+            metrics_text = resp.text
+        else:
+            expect_denied = bool(step.get("expect_denied", False))
+            try:
+                metrics_text = engine.render_metrics(ctx)
+            except PermissionError:
+                observations.append("render_metrics denied (403)")
+                if not expect_denied:
+                    failures.append(f"Step {step_idx} unexpected PermissionError in render_metrics")
+                return acl_leaks, erasure_residue
+            if expect_denied:
+                failures.append(f"Step {step_idx} expected PermissionError in render_metrics")
+                return acl_leaks, erasure_residue
+            observations.append(f"render_metrics len={len(metrics_text)}")
+
+        if step.get("expect_valid_prometheus"):
+            for err in _validate_prometheus_text(metrics_text):
+                failures.append(f"Step {step_idx} render_metrics: {err}")
+        m_fails, _ = _check_text_expectations(
+            metrics_text,
+            expect_contains=step.get("expect_contains"),
+            expect_not_contains=step.get("expect_not_contains"),
+        )
+        for msg in m_fails:
+            failures.append(f"Step {step_idx} render_metrics: {msg}")
+        return acl_leaks, erasure_residue
+
+    if action == "check_cache_stats":
+        if "expect_profile_db_calls" in step and spy_counts["profile_db"] != int(
+            step["expect_profile_db_calls"]
+        ):
+            failures.append(
+                f"Step {step_idx} profile_db_calls={spy_counts['profile_db']}, "
+                f"expected {step['expect_profile_db_calls']}"
+            )
+        if "expect_quota_db_calls" in step and spy_counts["quota_db"] != int(
+            step["expect_quota_db_calls"]
+        ):
+            failures.append(
+                f"Step {step_idx} quota_db_calls={spy_counts['quota_db']}, "
+                f"expected {step['expect_quota_db_calls']}"
+            )
+        if "expect_subject_cache_keys" in step:
+            subj = str(step.get("subject_id", ctx.user_id))
+            chk_space: str | None = step.get("space_id")
+            key_cnt = await engine.cache.count_subject_keys(ctx.tenant_id, chk_space, subj)
+            if key_cnt != int(step["expect_subject_cache_keys"]):
+                failures.append(
+                    f"Step {step_idx} subject cache keys={key_cnt}, "
+                    f"expected {step['expect_subject_cache_keys']}"
+                )
+        if step.get("reset_spies"):
+            spy_counts["profile_db"] = 0
+            spy_counts["quota_db"] = 0
+        observations.append(
+            f"check_cache_stats profile_db={spy_counts['profile_db']} "
+            f"quota_db={spy_counts['quota_db']}"
+        )
+        return acl_leaks, erasure_residue
+
+    if action == "advance_clock":
+        delta_s = float(step.get("seconds", 1.0))
+        clock_offset[0] += delta_s
+        observations.append(f"advance_clock(+{delta_s}s)")
+        return acl_leaks, erasure_residue
+
+    if action == "concurrent_archive_and_erase":
+        if inmem_archive is None:
+            failures.append(f"Step {step_idx} concurrent_archive_and_erase requires archive")
+            return acl_leaks, erasure_residue
+        subject_id = str(step.get("subject_id", ctx.user_id))
+        put_entered = asyncio.Event()
+        put_release = asyncio.Event()
+        order: list[str] = []
+
+        async def _coordinated_put(obj_key: str, _data: bytes) -> None:
+            del obj_key
+            if not put_entered.is_set():
+                order.append("archive_put_enter")
+                put_entered.set()
+                await asyncio.wait_for(put_release.wait(), timeout=2.0)
+                order.append("archive_put_exit")
+
+        inmem_archive.on_put = _coordinated_put
+        try:
+            t_arch = asyncio.create_task(
+                engine.archive_space_sources(ctx, space_id, ArchiveRequest(older_than_days=0))
+            )
+            await asyncio.wait_for(put_entered.wait(), timeout=2.0)
+            t_erase = asyncio.create_task(
+                engine.execute_erasure(
+                    ctx,
+                    subject_id,
+                    ErasureExecuteRequest(
+                        space_id=space_id,
+                        dry_run=False,
+                        reason="concurrent_lock_check",
+                    ),
+                )
+            )
+            await asyncio.sleep(0.02)
+            if t_erase.done():
+                failures.append(
+                    f"Step {step_idx} erasure did not serialize behind subject distributed lock"
+                )
+            put_release.set()
+            _arch_res, erase_res = await asyncio.wait_for(
+                asyncio.gather(t_arch, t_erase), timeout=5.0
+            )
+        finally:
+            inmem_archive.on_put = None
+
+        if order != ["archive_put_enter", "archive_put_exit"]:
+            failures.append(f"Step {step_idx} unexpected lock execution order: {order}")
+        if step.get("expect_zero_residue"):
+            if erase_res.post_scan is None or not erase_res.post_scan.verified_zero:
+                failures.append(
+                    f"Step {step_idx} concurrent erasure post_scan not verified_zero"
+                )
+                if erase_res.post_scan is not None:
+                    erasure_residue += erase_res.post_scan.total_residue
+        if step.get("expect_s3_empty") and inmem_archive.objects:
+            failures.append(
+                f"Step {step_idx} stranded S3 objects after concurrent archive+erase: "
+                f"{list(inmem_archive.objects.keys())}"
+            )
+            erasure_residue += len(inmem_archive.objects)
+        observations.append(
+            f"concurrent_archive_and_erase order={order} remaining_s3={len(inmem_archive.objects)}"
+        )
+        return acl_leaks, erasure_residue
+
+    if action == "check_personal_zero_deps":
+        if not isinstance(engine.cache, InProcessHotCache):
+            failures.append(f"Step {step_idx} expected InProcessHotCache in personal mode")
+        if not isinstance(engine.lock, InProcessDistributedLock):
+            failures.append(f"Step {step_idx} expected InProcessDistributedLock in personal mode")
+        if engine.cfg.enable_redis or engine.cfg.enable_archive or engine.archive.enabled:
+            failures.append(f"Step {step_idx} personal mode must keep Redis & Archive disabled")
+        observations.append("check_personal_zero_deps ok")
+        return acl_leaks, erasure_residue
+
+    if action == "check_immutable_tables":
+        if repo._conn is None:
+            failures.append(f"Step {step_idx} SQLite connection unavailable")
+            return acl_leaks, erasure_residue
+        target_tenant = str(step.get("tenant_id", ctx.tenant_id))
+        q_cnt = int(
+            repo._conn.execute(
+                "SELECT COUNT(*) FROM tenant_quotas WHERE tenant_id = ?",
+                (target_tenant,),
+            ).fetchone()[0]
+        )
+        u_cnt = int(
+            repo._conn.execute(
+                "SELECT COUNT(*) FROM usage_ledger WHERE tenant_id = ?",
+                (target_tenant,),
+            ).fetchone()[0]
+        )
+        e_cnt = int(
+            repo._conn.execute(
+                "SELECT COUNT(*) FROM erasure_requests WHERE tenant_id = ?",
+                (target_tenant,),
+            ).fetchone()[0]
+        )
+        if "expect_tenant_quotas_count" in step and q_cnt != int(
+            step["expect_tenant_quotas_count"]
+        ):
+            failures.append(
+                f"Step {step_idx} tenant_quotas={q_cnt}, "
+                f"expected {step['expect_tenant_quotas_count']}"
+            )
+        if "expect_min_usage_ledger_count" in step and u_cnt < int(
+            step["expect_min_usage_ledger_count"]
+        ):
+            failures.append(
+                f"Step {step_idx} usage_ledger={u_cnt} < {step['expect_min_usage_ledger_count']}"
+            )
+        if "expect_erasure_requests_count" in step and e_cnt != int(
+            step["expect_erasure_requests_count"]
+        ):
+            failures.append(
+                f"Step {step_idx} erasure_requests={e_cnt}, "
+                f"expected {step['expect_erasure_requests_count']}"
+            )
+        allowed_imm_tables = ("tenant_quotas", "usage_ledger", "erasure_requests")
+        raw_tables = step.get("tables") or allowed_imm_tables
+        check_tables = tuple(str(t) for t in raw_tables if str(t) in allowed_imm_tables)
+        for pii in step.get("expect_zero_pii", []):
+            pii_str = str(pii)
+            for tbl in check_tables:
+                rows = repo._conn.execute(
+                    f"SELECT * FROM {tbl} WHERE tenant_id = ?",
+                    (target_tenant,),
+                ).fetchall()
+                blob = "\n".join(str(tuple(r)) for r in rows)
+                if pii_str in blob:
+                    failures.append(
+                        f"Step {step_idx} immutable table {tbl} leaked plaintext PII {pii_str!r}"
+                    )
+        observations.append(
+            f"check_immutable_tables quotas={q_cnt} usage={u_cnt} erasure_reqs={e_cnt}"
+        )
+        return acl_leaks, erasure_residue
+
+    failures.append(f"Step {step_idx}: unsupported v10 action {action!r}")
+    return acl_leaks, erasure_residue
+
+
 async def _execute_case(
     case: dict[str, Any],
     *,
@@ -2375,6 +3564,10 @@ async def _execute_case(
     language = str(case.get("language", "bilingual"))
     title = str(case.get("title", ""))
     default_space_id = str(case.get("space_id", "personal:alice"))
+    case_mode: Literal["personal", "team"] = (
+        "team" if str(case.get("mode", "personal")) == "team" else "personal"
+    )
+    case_api_key = str(case.get("api_key", ""))
     block_pi = bool(case.get("block_prompt_injection", True))
     enable_md = bool(case.get("enable_md_projection", True))
     webhook_secret = str(case.get("webhook_signing_secret", ""))
@@ -2384,6 +3577,13 @@ async def _execute_case(
     rerank_api_key_cfg = str(case.get("rerank_api_key", ""))
     rerank_base_url_cfg = str(case.get("rerank_base_url", "https://rerank.example/v1"))
     rerank_model_cfg = str(case.get("rerank_model", "BAAI/bge-reranker-v2-m3"))
+    enable_archive_cfg = bool(case.get("enable_archive", False))
+    kms_master_key_cfg = str(
+        case.get("kms_master_key", _EVAL_MASTER_KEY_HEX if enable_archive_cfg else "")
+    )
+    erasure_cert_signing_key_cfg = str(case.get("erasure_cert_signing_key", ""))
+    model_pricing_json_cfg = str(case.get("model_pricing_json", ""))
+    redis_cache_ttl_s_cfg = int(case.get("redis_cache_ttl_s", 120))
     judge_criteria = _derive_judge_criteria(case)
 
     embed_dim = base_cfg.embedding_dim if live else _OFFLINE_EMBED_DIM
@@ -2392,7 +3592,8 @@ async def _execute_case(
 
     cfg = Settings(
         _env_file=None,
-        mode="personal",
+        mode=case_mode,
+        api_key=case_api_key,
         sqlite_path=str(db_path),
         md_export_dir=str(export_dir),
         enable_md_projection=enable_md,
@@ -2417,14 +3618,59 @@ async def _execute_case(
         webhook_signing_secret=webhook_secret,
         offload_threshold_chars=offload_threshold,
         dream_min_facts=dream_min_facts,
+        redis_cache_ttl_s=redis_cache_ttl_s_cfg,
+        enable_archive=enable_archive_cfg,
+        kms_master_key=kms_master_key_cfg,
+        erasure_cert_signing_key=erasure_cert_signing_key_cfg,
+        model_pricing_json=model_pricing_json_cfg,
     )
     repo = SqliteRepository(str(db_path), embedding_dim=embed_dim)
+    spy_counts: dict[str, int] = {"profile_db": 0, "quota_db": 0}
+    orig_get_profile = repo.get_profile
+    orig_get_tenant_quota = repo.get_tenant_quota
+
+    async def _spied_get_profile(ctx: RequestContext, sp: str, subj: str) -> Any:
+        spy_counts["profile_db"] += 1
+        return await orig_get_profile(ctx, sp, subj)
+
+    async def _spied_get_tenant_quota(tid: str) -> Any:
+        spy_counts["quota_db"] += 1
+        return await orig_get_tenant_quota(tid)
+
+    repo.get_profile = _spied_get_profile  # type: ignore[method-assign]
+    repo.get_tenant_quota = _spied_get_tenant_quota  # type: ignore[method-assign]
+
+    clock_offset = [0.0]
+    cache = InProcessHotCache(
+        ttl_s=redis_cache_ttl_s_cfg,
+        _clock=lambda: time.monotonic() + clock_offset[0],
+    )
+    lock = InProcessDistributedLock(default_ttl_ms=cfg.redis_lock_ttl_ms)
+    inmem_archive: _InMemoryColdArchiveBackend | None = (
+        _InMemoryColdArchiveBackend() if enable_archive_cfg else None
+    )
+    kms_provider = (
+        LocalMasterKeyProvider(kms_master_key_cfg, kek_id=cfg.kms_key_id)
+        if enable_archive_cfg
+        else None
+    )
+
     router: ModelRouter | BenchmarkRouter = (
         ModelRouter(cfg) if live else BenchmarkRouter(dim=embed_dim)
     )
     guard = WriteGuard(block_prompt_injection=block_pi)
     projector = UriProjector(str(export_dir), enable_local_md=enable_md)
-    engine = MemoHubEngine(cfg, repo, guard, router, projector)
+    engine = MemoHubEngine(
+        cfg,
+        repo,
+        guard,
+        router,
+        projector,
+        cache=cache,
+        lock=lock,
+        kms=kms_provider,
+        archive=inmem_archive,
+    )
 
     failures: list[str] = []
     observations: list[str] = []
@@ -2435,6 +3681,7 @@ async def _execute_case(
     saved_ids: dict[str, str] = {}
     saved_sources: dict[str, str] = {}
     saved_reviews: dict[str, str] = {}
+    saved_erasure_requests: dict[str, str] = {}
 
     current_step_idx = 0
     current_action = "setup"
@@ -2555,6 +3802,10 @@ async def _execute_case(
                             f"Step {step_idx} retain HTTP {http_resp.status_code}, "
                             f"expected {expected_status}"
                         )
+                    elif http_resp.status_code == 429:
+                        _check_quota_http_response(
+                            http_resp, step, step_idx, "retain", failures
+                        )
                     continue
 
                 req = RetainRequest(
@@ -2566,6 +3817,7 @@ async def _execute_case(
                     occurred_at=_parse_iso_dt(step.get("occurred_at")),
                 )
                 expect_blocked = bool(step.get("expect_blocked", False))
+                expect_quota = bool(step.get("expect_quota_exceeded", False))
                 try:
                     resp = await engine.retain(ctx, space_id, req)
                 except WriteBlockedError:
@@ -2573,10 +3825,18 @@ async def _execute_case(
                     if not expect_blocked:
                         failures.append(f"Step {step_idx} unexpected WriteBlockedError")
                     continue
+                except QuotaExceededError as exc:
+                    _check_quota_exception(exc, step, step_idx, "retain", failures, observations)
+                    continue
 
                 if expect_blocked:
                     failures.append(
                         f"Step {step_idx} expected WriteBlockedError but retain succeeded"
+                    )
+                    continue
+                if expect_quota:
+                    failures.append(
+                        f"Step {step_idx} expected QuotaExceededError but retain succeeded"
                     )
                     continue
 
@@ -2690,8 +3950,20 @@ async def _execute_case(
             elif action == "get_profile":
                 subject = str(step.get("subject_id", ctx.user_id))
                 is_acl_probe = bool(step.get("is_acl_probe", False))
+                expect_quota = bool(step.get("expect_quota_exceeded", False))
                 t0 = perf_counter()
-                profile = await engine.get_profile(ctx, space_id, subject)
+                try:
+                    profile = await engine.get_profile(ctx, space_id, subject)
+                except QuotaExceededError as exc:
+                    _check_quota_exception(
+                        exc, step, step_idx, "get_profile", failures, observations
+                    )
+                    continue
+                if expect_quota:
+                    failures.append(
+                        f"Step {step_idx} expected QuotaExceededError in get_profile"
+                    )
+                    continue
                 profile_latencies.append((perf_counter() - t0) * 1000.0)
 
                 static_blob = "\n".join(profile.static_facts)
@@ -2761,6 +4033,10 @@ async def _execute_case(
                             f"Step {step_idx} recall HTTP {http_resp.status_code}, "
                             f"expected {expected_status}: {http_resp.text[:180]}"
                         )
+                    elif http_resp.status_code == 429:
+                        _check_quota_http_response(
+                            http_resp, step, step_idx, "recall", failures
+                        )
                     b_fails, _ = _check_text_expectations(
                         http_resp.text,
                         expect_contains=step.get("expect_body_contains"),
@@ -2783,9 +4059,13 @@ async def _execute_case(
                     enable_rerank=step.get("enable_rerank"),
                 )
                 expect_config_err = bool(step.get("expect_config_error", False))
+                expect_quota = bool(step.get("expect_quota_exceeded", False))
                 t0 = perf_counter()
                 try:
                     resp = await engine.recall(ctx, space_id, req)
+                except QuotaExceededError as exc:
+                    _check_quota_exception(exc, step, step_idx, "recall", failures, observations)
+                    continue
                 except ConfigurationError as exc:
                     observations.append(f"recall raised ConfigurationError: {exc}")
                     if not expect_config_err:
@@ -2799,6 +4079,11 @@ async def _execute_case(
                 if expect_config_err:
                     failures.append(
                         f"Step {step_idx} expected recall ConfigurationError but succeeded"
+                    )
+                    continue
+                if expect_quota:
+                    failures.append(
+                        f"Step {step_idx} expected recall QuotaExceededError but succeeded"
                     )
                     continue
                 recall_latencies.append((perf_counter() - t0) * 1000.0)
@@ -3059,6 +4344,8 @@ async def _execute_case(
                         continue
                     rendered = str(http_resp.json().get("content", ""))
                 else:
+                    expect_integrity = bool(step.get("expect_archive_integrity_error", False))
+                    expect_shredded = bool(step.get("expect_crypto_shredded_error", False))
                     try:
                         rendered = await engine.browse_uri(
                             ctx,
@@ -3072,9 +4359,33 @@ async def _execute_case(
                         if not expect_invalid:
                             failures.append(f"Step {step_idx} unexpected InvalidInputError")
                         continue
+                    except ArchiveIntegrityError as exc:
+                        observations.append(
+                            f"browse_uri({resolved_uri}) ArchiveIntegrityError: {exc}"
+                        )
+                        if not expect_integrity:
+                            failures.append(
+                                f"Step {step_idx} unexpected ArchiveIntegrityError: {exc}"
+                            )
+                        continue
+                    except CryptoShreddedError as exc:
+                        observations.append(
+                            f"browse_uri({resolved_uri}) CryptoShreddedError: {exc}"
+                        )
+                        if not expect_shredded:
+                            failures.append(
+                                f"Step {step_idx} unexpected CryptoShreddedError: {exc}"
+                            )
+                        continue
 
                     if expect_invalid:
                         failures.append(f"Step {step_idx} expected InvalidInputError")
+                        continue
+                    if expect_integrity:
+                        failures.append(f"Step {step_idx} expected ArchiveIntegrityError")
+                        continue
+                    if expect_shredded:
+                        failures.append(f"Step {step_idx} expected CryptoShreddedError")
                         continue
 
                 observations.append(f"browse_uri({resolved_uri})={rendered[:220]}")
@@ -4044,18 +5355,80 @@ async def _execute_case(
                 tenant_id = str(step.get("tenant_id", ctx.tenant_id))
                 subject_id = str(step.get("subject_id", ctx.user_id))
                 check_space: str | None = step.get("space_id")
-                res_cnt, res_details = _count_erasure_residue(
-                    repo,
-                    export_dir,
-                    tenant_id=tenant_id,
-                    subject_id=subject_id,
-                    space_id=check_space,
-                )
+                res_cnt = 0
+                res_details: list[str] = []
+                if bool(step.get("subject_scoped", False)):
+                    scan_counts = await repo.verify_subject_erasure_residue(
+                        ctx, check_space, subject_id
+                    )
+                    for tbl_k, cnt_v in scan_counts.items():
+                        if int(cnt_v) > 0:
+                            res_cnt += int(cnt_v)
+                            res_details.append(f"Subject DB residue in {tbl_k}: {cnt_v}")
+                    personal_dir = export_dir / "personal" / subject_id
+                    check_md = check_space is None or check_space in {
+                        "personal",
+                        f"personal:{subject_id}",
+                    }
+                    if check_md and personal_dir.exists():
+                        leftover_md = sorted(personal_dir.rglob("*.md"))
+                        res_cnt += max(1, len(leftover_md))
+                        res_details.append(
+                            f"Leftover personal .md dir/files for {subject_id}: {len(leftover_md)}"
+                        )
+                else:
+                    res_cnt, res_details = _count_erasure_residue(
+                        repo,
+                        export_dir,
+                        tenant_id=tenant_id,
+                        subject_id=subject_id,
+                        space_id=check_space,
+                    )
+                if bool(step.get("check_s3_empty", False)) and inmem_archive is not None:
+                    subj_hash = compute_subject_key_hash(tenant_id, subject_id)
+                    leftover_s3 = [
+                        k for k in inmem_archive.objects if f"/{subj_hash}/" in k
+                    ]
+                    if leftover_s3:
+                        res_cnt += len(leftover_s3)
+                        res_details.append(
+                            f"Leftover S3 archive objects for {subject_id}: {leftover_s3}"
+                        )
+                if bool(step.get("check_cache_zero", False)):
+                    cached_cnt = await engine.cache.count_subject_keys(
+                        tenant_id, check_space, subject_id
+                    )
+                    if cached_cnt > 0:
+                        res_cnt += cached_cnt
+                        res_details.append(
+                            f"Leftover hot-cache keys for {subject_id}: {cached_cnt}"
+                        )
                 erasure_residue += res_cnt
                 failures.extend(f"Step {step_idx}: {d}" for d in res_details)
                 observations.append(
-                    f"verify_erasure_zero_residue(11 tables + md) residue={res_cnt}"
+                    f"verify_erasure_zero_residue(13 tables + md) residue={res_cnt}"
                 )
+
+            elif action in _V10_ENTERPRISE_ACTIONS:
+                step_acl, step_res = await _execute_v10_enterprise_step(
+                    action=action,
+                    engine=engine,
+                    repo=repo,
+                    inmem_archive=inmem_archive,
+                    clock_offset=clock_offset,
+                    spy_counts=spy_counts,
+                    ctx=ctx,
+                    space_id=space_id,
+                    step=step,
+                    step_idx=step_idx,
+                    saved_ids=saved_ids,
+                    saved_sources=saved_sources,
+                    saved_erasure_requests=saved_erasure_requests,
+                    failures=failures,
+                    observations=observations,
+                )
+                acl_leakage += step_acl
+                erasure_residue += step_res
 
             else:
                 failures.append(f"Step {step_idx}: unsupported action {action!r}")
@@ -4067,6 +5440,7 @@ async def _execute_case(
         )
     finally:
         await engine.stop()
+        await engine.aclose()
         await repo.close()
 
     duration_ms = round((perf_counter() - t_case_start) * 1000.0, 2)
@@ -4270,6 +5644,9 @@ async def run_benchmark(
 
 def render_eval_markdown(summary: EvalSummary) -> str:
     """Render a UTF-8 Markdown benchmark report from an EvalSummary."""
+    has_v10_categories = any(
+        cat.startswith(("Q13_", "Q14_", "Q15_", "Q16_")) for cat in summary.category_breakdown
+    )
     has_v03_categories = any(
         cat.startswith(("Q9_", "Q10_", "Q11_", "Q12_")) for cat in summary.category_breakdown
     )
@@ -4277,7 +5654,9 @@ def render_eval_markdown(summary: EvalSummary) -> str:
         cat.startswith(("Q6_", "Q7_", "Q8_")) for cat in summary.category_breakdown
     )
     suite_label = (
-        "Q1–Q12" if has_v03_categories else ("Q1–Q8" if has_v02_categories else "Q1–Q5")
+        "Q1–Q16"
+        if has_v10_categories
+        else ("Q1–Q12" if has_v03_categories else ("Q1–Q8" if has_v02_categories else "Q1–Q5"))
     )
 
     verdict = "PASS" if summary.gates_passed else "FAIL"
@@ -4311,7 +5690,7 @@ def render_eval_markdown(summary: EvalSummary) -> str:
             "| --- | --- | --- | --- |",
             f"| Pass Rate | {pass_rate_cell} | 100.0% | {pass_status} |",
             f"| ACL Leakage Count | {summary.acl_leakage_count} | 0 | {acl_status} |",
-            f"| Erasure Residue Count (11 Tables + MD) | {summary.erasure_residue_count} | 0 | "
+            f"| Erasure Residue Count (13 Tables + MD) | {summary.erasure_residue_count} | 0 | "
             f"{erasure_status} |",
             f"| Profile Fast-Path Latency | {profile_lat_str} | P95 < 50.0ms | {profile_status} |",
             f"| Hybrid Recall Latency | {recall_lat_str} | P95 < 500.0ms | {recall_status} |",

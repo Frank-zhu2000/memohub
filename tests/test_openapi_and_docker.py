@@ -51,6 +51,7 @@ _EXPECTED_TAGS = {
 
 _EXPECTED_CORE_PATHS = {
     "/health",
+    "/metrics",
     "/v1/spaces/{space_id}/config",
     "/v1/spaces/{space_id}/retain",
     "/v1/spaces/{space_id}/profile/{subject_id}",
@@ -81,6 +82,8 @@ _EXPECTED_CORE_PATHS = {
     "/v1/erasure-requests",
     "/v1/erasure-requests/{request_id}",
     "/v1/erasure-requests/{request_id}:verify",
+    "/v1/tenants/{tenant_id}/quotas",
+    "/v1/tenants/{tenant_id}/usage",
 }
 
 _EXPECTED_MEM0_PATHS = {
@@ -127,8 +130,15 @@ _EXPECTED_RESPONSE_SCHEMAS = {
     "ErasureExecuteResponse",
     "ErasureRequestListResponse",
     "CertificateVerifyResponse",
+    "TenantQuotaRecord",
+    "TenantQuotaUpdateRequest",
+    "UsageOperation",
+    "UsageBreakdownItem",
+    "TenantResourceUsage",
+    "TenantUsageSummaryResponse",
     "ErrorResponse",
     "ConflictErrorResponse",
+    "QuotaExceededErrorResponse",
     "WriteBlockedErrorResponse",
     "Mem0PingResponse",
     "Mem0AddResponse",
@@ -216,16 +226,29 @@ def test_openapi_schema_completeness_and_checked_in_snapshot_sync() -> None:
             success_codes = [c for c in responses if c.startswith("2")]
             assert success_codes, f"{method.upper()} {path} missing 2xx response"
             for code in success_codes:
-                json_schema = (
-                    responses[code].get("content", {}).get("application/json", {}).get("schema")
-                )
-                assert _has_typed_json_schema(json_schema), (
-                    f"{method.upper()} {path} ({code}) lacks typed JSON schema: {json_schema}"
-                )
+                if path == "/metrics":
+                    text_schema = (
+                        responses[code].get("content", {}).get("text/plain", {}).get("schema")
+                    )
+                    assert _has_typed_json_schema(text_schema), (
+                        f"{method.upper()} {path} ({code}) lacks typed text/plain schema: "
+                        f"{text_schema}"
+                    )
+                else:
+                    json_schema = (
+                        responses[code].get("content", {}).get("application/json", {}).get("schema")
+                    )
+                    assert _has_typed_json_schema(json_schema), (
+                        f"{method.upper()} {path} ({code}) lacks typed JSON schema: {json_schema}"
+                    )
 
             if path.startswith("/v1/"):
                 assert operation.get("security") == [{"BearerAuth": []}]
                 assert "401" in responses
+            elif path == "/metrics":
+                assert operation.get("security") == [{"BearerAuth": []}]
+                assert "401" in responses
+                assert "403" in responses
             elif path.startswith("/compat/mem0/"):
                 assert operation.get("security") == [{"BearerAuth": []}, {"Mem0TokenAuth": []}]
                 assert "401" in responses
@@ -245,6 +268,15 @@ def test_openapi_schema_completeness_and_checked_in_snapshot_sync() -> None:
     assert "403" in paths["/v1/subjects/{subject_id}/erasure"]["post"]["responses"]
     assert "404" in paths["/v1/erasure-requests/{request_id}"]["get"]["responses"]
     assert "404" in paths["/v1/erasure-requests/{request_id}:verify"]["post"]["responses"]
+    assert "get" in paths["/v1/tenants/{tenant_id}/quotas"]
+    assert "put" in paths["/v1/tenants/{tenant_id}/quotas"]
+    assert "403" in paths["/v1/tenants/{tenant_id}/quotas"]["get"]["responses"]
+    assert "403" in paths["/v1/tenants/{tenant_id}/quotas"]["put"]["responses"]
+    assert "403" in paths["/v1/tenants/{tenant_id}/usage"]["get"]["responses"]
+    assert "429" in paths["/v1/spaces/{space_id}/retain"]["post"]["responses"]
+    assert "429" in paths["/v1/spaces/{space_id}/recall"]["post"]["responses"]
+    assert "429" in paths["/v1/spaces/{space_id}/reflect"]["post"]["responses"]
+    assert "429" in paths["/v1/spaces/{space_id}/dream"]["post"]["responses"]
     assert "503" in paths["/compat/mem0/v1/memories/search"]["post"]["responses"]
     assert "503" in paths["/compat/mem0/v3/memories/search"]["post"]["responses"]
 
@@ -304,6 +336,7 @@ def test_docker_compose_uses_named_volume_only_and_team_stack() -> None:
         "MEMOHUB_EMBEDDING_API_KEY",
         "MEMOHUB_EMBEDDING_MODEL",
         "MEMOHUB_EMBEDDING_DIM",
+        "MEMOHUB_MODEL_PRICING_JSON",
     ):
         assert env_key in api_env, f"Missing {env_key} in memohub-api environment"
     assert (

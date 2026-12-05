@@ -76,8 +76,17 @@ def test_showcase_site_assets_zero_cdn_zero_xss_and_zero_drive_paths() -> None:
         "diagrams/memohub-architecture.html",
         "diagrams/memohub-dataflow.html",
         "assets/memohub-architecture-dark.svg",
+        "assets/memohub-architecture-light.svg",
     ):
         assert required_ref in html or required_ref in js
+
+    for font_name in ("inter-latin-var.woff2", "jetbrains-mono-latin-var.woff2"):
+        font_path = SITE_DIR / "fonts" / font_name
+        assert font_path.is_file(), f"Missing self-hosted font: {font_path}"
+        assert font_path.read_bytes()[:4] == b"wOF2", f"Invalid WOFF2 header: {font_path}"
+        assert f"fonts/{font_name}" in css
+
+    assert (REPO_ROOT / "DESIGN.md").is_file(), "Missing root DESIGN.md visual constitution"
 
 
 def test_readme_links_in_repo_archify_svgs_with_zero_broken_parent_links() -> None:

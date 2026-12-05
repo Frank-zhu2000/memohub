@@ -3,156 +3,178 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MemoHub Governance Console</title>
+  <title>MemoHub Console</title>
+  <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAT0lEQVR42mNggAJOTu7/pGAGZECqZhRDyNUMN4TqBvz69QunYmxyWA3AphCXOE4DkBVjEyPoBWRNyGIkhQE2l9AnEAfWAPqnRIozE6XZGQCOPV2c7MWf3gAAAABJRU5ErkJggg==">
   <link rel="stylesheet" href="/console/assets/console.css">
 </head>
 <body>
   <div class="console-shell">
+    <!-- Top Bar (hidden when ?embed=1) -->
     <header class="console-header">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true">M</span>
-        <div class="brand-copy">
-          <h1>MemoHub Governance Console</h1>
-          <p class="brand-sub">4th Thin Shell · Pure /v1/* REST · Zero-Build Offline UI</p>
+      <div class="header-left">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
+              <rect x="2.25" y="2.25" width="19.5" height="19.5" rx="4.5" stroke="currentColor" stroke-width="1.75"/>
+              <path d="M7.2 16V8L12 12.2L16.8 8V16" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <h1 class="brand-title">MemoHub</h1>
         </div>
+
+        <span class="brand-sep" aria-hidden="true">/</span>
+
+        <button id="btn-context-toggle" type="button" class="context-pill" aria-expanded="false" aria-controls="context-drawer">
+          <span id="ctx-summary-tenant" class="mono">local</span>
+          <span class="pill-sep" aria-hidden="true">·</span>
+          <span id="ctx-summary-space" class="mono">personal:owner</span>
+          <span id="ctx-summary-auth" class="pill-tag" hidden>Bearer</span>
+          <span class="pill-caret" aria-hidden="true">▾</span>
+        </button>
       </div>
+
       <div class="header-actions">
-        <span id="health-pill" class="badge badge-muted">Health: idle</span>
-        <button id="btn-theme" type="button" class="btn btn-ghost">Toggle Theme</button>
+        <span id="health-pill" class="health-status">idle</span>
+        <button id="btn-theme" type="button" class="ghost-btn">深色</button>
       </div>
     </header>
 
-    <section class="context-bar" aria-label="Identity and Connection Context">
-      <div class="context-grid">
-        <label class="field">
-          <span>Bearer Token</span>
-          <input id="ctx-token" type="password" autocomplete="off" spellcheck="false" placeholder="sessionStorage only">
-        </label>
-        <label class="field">
-          <span>X-Tenant-Id</span>
-          <input id="ctx-tenant" type="text" value="local" spellcheck="false">
-        </label>
-        <label class="field">
-          <span>X-User-Id</span>
-          <input id="ctx-user" type="text" value="owner" spellcheck="false">
-        </label>
-        <label class="field">
-          <span>X-Agent-Id</span>
-          <input id="ctx-agent" type="text" value="web-console" spellcheck="false">
-        </label>
-        <label class="field">
-          <span>X-Roles</span>
-          <input id="ctx-roles" type="text" value="admin,owner" spellcheck="false">
-        </label>
-        <label class="field">
-          <span>Space ID</span>
-          <input id="ctx-space" type="text" value="personal:owner" spellcheck="false">
-        </label>
-        <label class="field">
-          <span>Subject ID</span>
-          <input id="ctx-subject" type="text" value="owner" spellcheck="false">
-        </label>
-        <div class="context-actions">
-          <button id="btn-health" type="button" class="btn btn-secondary">Ping /health</button>
-          <button id="btn-theme-embed" type="button" class="btn btn-ghost embed-only">Theme</button>
+    <!-- Compact Embed Bar (visible only when ?embed=1) -->
+    <div class="embed-toolbar embed-only" aria-label="Embedded Console Controls">
+      <button id="btn-context-toggle-embed" type="button" class="context-pill" aria-expanded="false" aria-controls="context-drawer">
+        <span id="ctx-summary-embed" class="mono">local · personal:owner</span>
+        <span class="pill-caret" aria-hidden="true">▾</span>
+      </button>
+      <button id="btn-theme-embed" type="button" class="ghost-btn">深色</button>
+    </div>
+
+    <!-- Collapsible Identity & Scope Drawer -->
+    <section id="context-drawer" class="context-drawer" aria-label="Session Context" hidden>
+      <div class="context-drawer-inner">
+        <div class="context-drawer-head">
+          <h2 class="drawer-title">会话上下文</h2>
+          <div class="drawer-head-actions">
+            <button id="btn-health" type="button" class="btn btn-secondary btn-sm">连接检测</button>
+            <button id="btn-context-close" type="button" class="ghost-btn">收起</button>
+          </div>
+        </div>
+
+        <div class="context-grid">
+          <label class="field">
+            <span>Bearer Token</span>
+            <input id="ctx-token" type="password" autocomplete="off" spellcheck="false" placeholder="可选 · 仅存当前标签页">
+          </label>
+          <label class="field">
+            <span>Tenant</span>
+            <input id="ctx-tenant" type="text" value="local" spellcheck="false">
+          </label>
+          <label class="field">
+            <span>Space</span>
+            <input id="ctx-space" type="text" value="personal:owner" spellcheck="false">
+          </label>
+          <label class="field">
+            <span>Subject</span>
+            <input id="ctx-subject" type="text" value="owner" spellcheck="false">
+          </label>
+          <label class="field">
+            <span>User</span>
+            <input id="ctx-user" type="text" value="owner" spellcheck="false">
+          </label>
+          <label class="field">
+            <span>Agent</span>
+            <input id="ctx-agent" type="text" value="web-console" spellcheck="false">
+          </label>
+          <label class="field">
+            <span>Roles</span>
+            <input id="ctx-roles" type="text" value="admin,owner" spellcheck="false">
+          </label>
         </div>
       </div>
     </section>
 
     <div class="console-workspace">
+      <!-- Quiet Grouped Sidebar -->
       <nav class="console-nav" role="tablist" aria-label="Governance Modules">
-        <button type="button" class="nav-tab is-active" role="tab" aria-selected="true" aria-controls="panel-explore" data-tab="explore">
-          <span class="nav-index">01</span>
-          <span class="nav-label">空间与检索</span>
-        </button>
-        <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-reviews" data-tab="reviews">
-          <span class="nav-index">02</span>
-          <span class="nav-label">团队审批队列</span>
-        </button>
-        <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-slots-acl" data-tab="slots-acl">
-          <span class="nav-index">03</span>
-          <span class="nav-label">槽位与四档 ACL</span>
-        </button>
-        <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-graph" data-tab="graph">
-          <span class="nav-index">04</span>
-          <span class="nav-label">实体关系轻图</span>
-        </button>
-        <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-erasure" data-tab="erasure">
-          <span class="nav-index">05</span>
-          <span class="nav-label">被遗忘权与证书</span>
-        </button>
-        <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-quotas" data-tab="quotas">
-          <span class="nav-index">06</span>
-          <span class="nav-label">配额与成本看板</span>
-        </button>
+        <div class="nav-group">
+          <div class="nav-group-label">检索与图谱</div>
+          <button type="button" class="nav-tab is-active" role="tab" aria-selected="true" aria-controls="panel-explore" data-tab="explore">空间与检索</button>
+          <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-graph" data-tab="graph">实体轻图</button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">策略与权限</div>
+          <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-reviews" data-tab="reviews">审批队列</button>
+          <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-slots-acl" data-tab="slots-acl">槽位与权限</button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">合规与配额</div>
+          <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-erasure" data-tab="erasure">被遗忘权</button>
+          <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-quotas" data-tab="quotas">配额与成本</button>
+        </div>
       </nav>
 
       <main class="console-main">
         <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
 
-        <!-- Panel 1: Explore / Recall / Reflect / Cold Archive -->
+        <!-- Panel 1: Explore / Recall / Reflect / Archive -->
         <section id="panel-explore" data-panel="explore" class="panel is-active" role="tabpanel">
           <div class="panel-head">
-            <div>
-              <h2>01 · 空间浏览 / 混合召回 / Reflect / 冷归档</h2>
-              <p class="muted">渐进式 mem:// L0–L2 视图、向量+中文 BM25 混合检索、≤3 跳 Reflect 溯源问答与加密冷归档。</p>
-            </div>
+            <h2>空间与检索</h2>
           </div>
 
           <div class="card-grid">
             <article class="card">
               <div class="card-head">
-                <h3>mem:// 渐进视图</h3>
-                <span class="mono muted">/v1/uri/ls · /v1/uri/read</span>
+                <h3>目录与分层视图</h3>
               </div>
               <div class="form-row">
                 <label class="field grow">
-                  <span>URI</span>
+                  <span>路径</span>
                   <input id="explore-uri" type="text" value="mem://" spellcheck="false">
                 </label>
                 <label class="field compact">
-                  <span>Tier</span>
+                  <span>视图层级</span>
                   <select id="explore-tier">
-                    <option value="L0">L0 (.abstract)</option>
-                    <option value="L1" selected>L1 (.overview)</option>
-                    <option value="L2">L2 (Full + Provenance)</option>
+                    <option value="L0">L0 · 摘要</option>
+                    <option value="L1" selected>L1 · 概览</option>
+                    <option value="L2">L2 · 全文与溯源</option>
                   </select>
                 </label>
                 <label class="field">
-                  <span>as_of (可选 ISO)</span>
-                  <input id="explore-as-of" type="text" placeholder="2026-01-01T00:00:00Z" spellcheck="false">
+                  <span>历史时间点</span>
+                  <input id="explore-as-of" type="text" placeholder="留空查当前" spellcheck="false">
                 </label>
               </div>
               <div class="btn-row">
-                <button id="btn-uri-ls" type="button" class="btn btn-primary">List (ls)</button>
-                <button id="btn-uri-read" type="button" class="btn btn-secondary">Read Tier</button>
+                <button id="btn-uri-ls" type="button" class="btn btn-primary">浏览目录</button>
+                <button id="btn-uri-read" type="button" class="btn btn-secondary">读取视图</button>
               </div>
               <ul id="uri-nodes-list" class="uri-list" aria-label="URI child nodes"></ul>
-              <pre id="uri-content-pre" class="code-well">点击 List 或 Read 浏览 mem:// 视图。</pre>
+              <pre id="uri-content-pre" class="code-well">选择节点或读取路径以查看内容。</pre>
             </article>
 
             <article class="card">
               <div class="card-head">
-                <h3>混合召回 (Hybrid Recall)</h3>
-                <span class="mono muted">POST /v1/spaces/{space_id}/recall</span>
+                <h3>混合召回</h3>
               </div>
               <div class="form-row">
                 <label class="field grow">
-                  <span>Query</span>
-                  <input id="recall-query" type="text" placeholder="输入关键词或语义查询...">
+                  <span>查询内容</span>
+                  <input id="recall-query" type="text" placeholder="输入关键词或语义查询">
                 </label>
               </div>
               <div class="form-row">
                 <label class="field compact">
-                  <span>top_k</span>
+                  <span>返回条数</span>
                   <input id="recall-top-k" type="number" min="1" max="50" value="10">
                 </label>
                 <label class="field compact">
-                  <span>budget_tokens</span>
+                  <span>Token 预算</span>
                   <input id="recall-budget" type="number" min="128" max="16384" value="2048">
                 </label>
                 <label class="field compact">
-                  <span>graph_hops</span>
+                  <span>图谱跳数</span>
                   <select id="recall-hops">
                     <option value="0">0</option>
                     <option value="1" selected>1</option>
@@ -160,26 +182,26 @@
                   </select>
                 </label>
                 <label class="field">
-                  <span>as_of (可选 ISO)</span>
-                  <input id="recall-as-of" type="text" placeholder="YYYY-MM-DDTHH:MM:SSZ" spellcheck="false">
+                  <span>历史时间点</span>
+                  <input id="recall-as-of" type="text" placeholder="留空查当前" spellcheck="false">
                 </label>
               </div>
               <div class="btn-row">
-                <button id="btn-recall" type="button" class="btn btn-primary">Run Recall</button>
+                <button id="btn-recall" type="button" class="btn btn-primary">执行召回</button>
               </div>
               <div id="recall-meta" class="meta-strip"></div>
               <div class="table-wrap">
                 <table class="data-table">
                   <thead>
                     <tr>
-                      <th>Layer / Vis</th>
-                      <th>URI Path</th>
-                      <th>Content</th>
-                      <th>Conf</th>
+                      <th>层级</th>
+                      <th>路径</th>
+                      <th>内容</th>
+                      <th>置信</th>
                     </tr>
                   </thead>
                   <tbody id="recall-results-body">
-                    <tr><td colspan="4" class="empty-cell">暂无召回结果</td></tr>
+                    <tr><td colspan="4" class="empty-cell">暂无结果</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -189,58 +211,55 @@
           <div class="card-grid">
             <article class="card">
               <div class="card-head">
-                <h3>Reflect 逐层下钻问答</h3>
-                <span class="mono muted">POST /v1/spaces/{space_id}/reflect</span>
+                <h3>溯源问答</h3>
               </div>
               <div class="form-row">
                 <label class="field grow">
-                  <span>Question</span>
-                  <input id="reflect-query" type="text" placeholder="输入需要跨记忆溯源综合的问题...">
+                  <span>问题</span>
+                  <input id="reflect-query" type="text" placeholder="输入需要综合溯源的问题">
                 </label>
                 <label class="field compact">
-                  <span>max_hops</span>
+                  <span>下钻深度</span>
                   <select id="reflect-max-hops">
                     <option value="0">0</option>
                     <option value="1">1</option>
                     <option value="2" selected>2</option>
-                    <option value="3">3 (incl. L0)</option>
+                    <option value="3">3 · 含原稿</option>
                   </select>
                 </label>
                 <label class="field compact">
-                  <span>budget_tokens</span>
+                  <span>Token 预算</span>
                   <input id="reflect-budget" type="number" min="128" max="16384" value="3072">
                 </label>
               </div>
               <div class="btn-row">
-                <button id="btn-reflect" type="button" class="btn btn-primary">Run Reflect</button>
+                <button id="btn-reflect" type="button" class="btn btn-primary">运行问答</button>
               </div>
               <div id="reflect-meta" class="meta-strip"></div>
-              <div id="reflect-answer" class="answer-box muted">运行 Reflect 获取带 1..M 编号溯源引用的综合回答。</div>
+              <div id="reflect-answer" class="answer-box muted">运行后展示带编号引用的溯源回答。</div>
               <ol id="reflect-citations" class="citation-list"></ol>
             </article>
 
             <article class="card">
               <div class="card-head">
-                <h3>密文冷归档 (Cold Archive)</h3>
-                <span class="mono muted">POST /v1/spaces/{space_id}/archive</span>
+                <h3>密文冷归档</h3>
               </div>
-              <p class="muted small">使用主体信封 DEK (AES-256-GCM) 将已完成抽取的 L0 原始语料归档至 S3/MinIO/COS。</p>
               <div class="form-row">
                 <label class="field compact">
-                  <span>older_than_days</span>
+                  <span>归档天数</span>
                   <input id="archive-days" type="number" min="0" max="3650" value="0">
                 </label>
                 <label class="field compact">
-                  <span>limit</span>
+                  <span>单次上限</span>
                   <input id="archive-limit" type="number" min="1" max="1000" value="100">
                 </label>
                 <label class="check-field">
                   <input id="archive-offloaded" type="checkbox" checked>
-                  <span>include_offloaded</span>
+                  <span>包含卸载日志</span>
                 </label>
               </div>
               <div class="btn-row">
-                <button id="btn-archive" type="button" class="btn btn-secondary">Trigger Archive</button>
+                <button id="btn-archive" type="button" class="btn btn-secondary">触发归档</button>
               </div>
               <div id="archive-summary" class="kpi-row"></div>
             </article>
@@ -250,46 +269,42 @@
         <!-- Panel 2: Reviews & Space Policy -->
         <section id="panel-reviews" data-panel="reviews" class="panel" role="tabpanel" hidden>
           <div class="panel-head">
-            <div>
-              <h2>02 · 团队审批队列与空间策略</h2>
-              <p class="muted">配置空间 review_policy，并执行单步审批（approve / reject / cancel）与 CAS 保护一键撤回（retract）。</p>
-            </div>
+            <h2>审批队列</h2>
           </div>
 
           <article class="card">
             <div class="card-head">
-              <h3>空间审批策略</h3>
-              <span class="mono muted">PATCH /v1/spaces/{space_id}/config</span>
+              <h3>空间策略</h3>
             </div>
             <div class="form-row align-end">
               <label class="field">
-                <span>review_policy</span>
+                <span>审批范围</span>
                 <select id="policy-select">
-                  <option value="none">none (免审直写)</option>
-                  <option value="restricted_only">restricted_only (仅受限层需审)</option>
-                  <option value="team_and_restricted">team_and_restricted (团队与受限层需审)</option>
-                  <option value="all">all (全部写入需审)</option>
+                  <option value="none">免审直写</option>
+                  <option value="restricted_only">仅受限层需审</option>
+                  <option value="team_and_restricted">团队与受限层需审</option>
+                  <option value="all">全部写入需审</option>
                 </select>
               </label>
               <label class="check-field">
                 <input id="policy-self-approval" type="checkbox">
-                <span>允许提交者自审 (review_require_self_approval)</span>
+                <span>允许提交者自审</span>
               </label>
-              <button id="btn-save-policy" type="button" class="btn btn-primary">Save Policy</button>
+              <button id="btn-save-policy" type="button" class="btn btn-primary">保存策略</button>
             </div>
             <div id="policy-status" class="meta-strip"></div>
           </article>
 
           <article class="card">
             <div class="card-head">
-              <h3>审批队列 (Review Queue)</h3>
-              <span id="reviews-count" class="badge badge-muted">0 items</span>
+              <h3>待办与记录</h3>
+              <span id="reviews-count" class="badge badge-muted">0</span>
             </div>
             <div class="form-row align-end">
               <label class="field compact">
-                <span>Status</span>
+                <span>状态</span>
                 <select id="reviews-status-filter">
-                  <option value="">All</option>
+                  <option value="">全部</option>
                   <option value="pending" selected>pending</option>
                   <option value="approved">approved</option>
                   <option value="rejected">rejected</option>
@@ -298,64 +313,60 @@
                 </select>
               </label>
               <label class="field compact">
-                <span>Kind</span>
+                <span>类型</span>
                 <select id="reviews-kind-filter">
-                  <option value="">All</option>
+                  <option value="">全部</option>
                   <option value="memory_item">memory_item</option>
                   <option value="slot_update">slot_update</option>
                 </select>
               </label>
               <label class="field grow">
-                <span>Decision / Retract Reason</span>
-                <input id="reviews-reason" type="text" placeholder="审计备注（用于 approve / reject / cancel / retract）">
+                <span>审批备注</span>
+                <input id="reviews-reason" type="text" placeholder="可选审批或撤回说明">
               </label>
-              <button id="btn-load-reviews" type="button" class="btn btn-primary">Load Reviews</button>
+              <button id="btn-load-reviews" type="button" class="btn btn-primary">加载队列</button>
             </div>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
                   <tr>
-                    <th>ID / Kind</th>
-                    <th>Status</th>
-                    <th>Visibility / Target</th>
-                    <th>CAS Ver</th>
-                    <th>Submitted By</th>
-                    <th>Payload</th>
-                    <th>Actions</th>
+                    <th>ID</th>
+                    <th>状态</th>
+                    <th>目标</th>
+                    <th>版本</th>
+                    <th>提交人</th>
+                    <th>内容</th>
+                    <th>操作</th>
                   </tr>
                 </thead>
                 <tbody id="reviews-table-body">
-                  <tr><td colspan="7" class="empty-cell">点击 Load Reviews 加载审批队列</td></tr>
+                  <tr><td colspan="7" class="empty-cell">暂无审批记录</td></tr>
                 </tbody>
               </table>
             </div>
           </article>
         </section>
 
-        <!-- Panel 3: Structured Slots & 4-Tier ACL -->
+        <!-- Panel 3: Slots & Access Control -->
         <section id="panel-slots-acl" data-panel="slots-acl" class="panel" role="tabpanel" hidden>
           <div class="panel-head">
-            <div>
-              <h2>03 · 结构化槽位 (Slots) 与四档 ACL 授权</h2>
-              <p class="muted">确定性双时间轴槽位读写（支持 CAS 乐观锁与软失效），以及空间/URI 前缀四档最小权限授权。</p>
-            </div>
+            <h2>槽位与权限</h2>
           </div>
 
           <div class="card-grid">
             <article class="card">
               <div class="card-head">
-                <h3>写入 / CAS 更新槽位</h3>
-                <span class="mono muted">PUT /v1/spaces/{space_id}/slots/{slot_key}</span>
+                <h3>写入槽位</h3>
               </div>
               <div class="form-row">
                 <label class="field grow">
-                  <span>slot_key</span>
-                  <input id="slot-key" type="text" placeholder="e.g. env.region 或 order.status" spellcheck="false">
+                  <span>键名</span>
+                  <input id="slot-key" type="text" placeholder="env.region" spellcheck="false">
                 </label>
                 <label class="field compact">
-                  <span>value_type</span>
+                  <span>类型</span>
                   <select id="slot-type">
-                    <option value="">auto</option>
+                    <option value="">自动</option>
                     <option value="string">string</option>
                     <option value="integer">integer</option>
                     <option value="number">number</option>
@@ -367,13 +378,13 @@
               </div>
               <div class="form-row">
                 <label class="field grow">
-                  <span>value (JSON 或纯文本)</span>
-                  <input id="slot-value" type="text" placeholder='"ap-southeast-1" 或 {"tier":2}' spellcheck="false">
+                  <span>值</span>
+                  <input id="slot-value" type="text" placeholder='JSON 或文本值' spellcheck="false">
                 </label>
               </div>
               <div class="form-row">
                 <label class="field compact">
-                  <span>visibility</span>
+                  <span>可见范围</span>
                   <select id="slot-visibility">
                     <option value="private">private</option>
                     <option value="team">team</option>
@@ -382,41 +393,40 @@
                   </select>
                 </label>
                 <label class="field compact">
-                  <span>expected_version</span>
-                  <input id="slot-expected-version" type="number" min="1" placeholder="CAS 可选">
+                  <span>期望版本</span>
+                  <input id="slot-expected-version" type="number" min="1" placeholder="可选">
                 </label>
                 <label class="field grow">
-                  <span>reason</span>
-                  <input id="slot-reason" type="text" placeholder="变更审计原因">
+                  <span>变更说明</span>
+                  <input id="slot-reason" type="text" placeholder="可选">
                 </label>
               </div>
               <div class="btn-row">
-                <button id="btn-upsert-slot" type="button" class="btn btn-primary">Upsert Slot</button>
+                <button id="btn-upsert-slot" type="button" class="btn btn-primary">提交槽位</button>
               </div>
             </article>
 
             <article class="card">
               <div class="card-head">
-                <h3>四档 ACL 授权</h3>
-                <span class="mono muted">GET / POST /v1/spaces/{space_id}/acl</span>
+                <h3>空间授权</h3>
               </div>
               <div class="form-row">
                 <label class="field grow">
-                  <span>principal_id</span>
-                  <input id="acl-principal" type="text" placeholder="用户或主体 ID，如 alice" spellcheck="false">
+                  <span>主体 ID</span>
+                  <input id="acl-principal" type="text" placeholder="alice" spellcheck="false">
                 </label>
                 <label class="field compact">
-                  <span>role</span>
+                  <span>角色</span>
                   <input id="acl-role" type="text" value="member" spellcheck="false">
                 </label>
               </div>
               <div class="form-row">
                 <label class="field grow">
-                  <span>resource_uri_prefix</span>
+                  <span>路径前缀</span>
                   <input id="acl-uri-prefix" type="text" value="mem://" spellcheck="false">
                 </label>
                 <label class="field compact">
-                  <span>permission</span>
+                  <span>权限</span>
                   <select id="acl-permission">
                     <option value="read">read</option>
                     <option value="write">write</option>
@@ -425,21 +435,21 @@
                 </label>
               </div>
               <div class="btn-row">
-                <button id="btn-grant-acl" type="button" class="btn btn-primary">Grant ACL</button>
-                <button id="btn-load-acl" type="button" class="btn btn-secondary">Refresh ACL</button>
+                <button id="btn-grant-acl" type="button" class="btn btn-primary">授予权限</button>
+                <button id="btn-load-acl" type="button" class="btn btn-secondary">刷新列表</button>
               </div>
               <div class="table-wrap">
                 <table class="data-table">
                   <thead>
                     <tr>
-                      <th>Principal</th>
-                      <th>Role</th>
-                      <th>URI Prefix</th>
-                      <th>Perm</th>
+                      <th>主体</th>
+                      <th>角色</th>
+                      <th>前缀</th>
+                      <th>权限</th>
                     </tr>
                   </thead>
                   <tbody id="acl-table-body">
-                    <tr><td colspan="4" class="empty-cell">点击 Refresh ACL 查看当前空间授权</td></tr>
+                    <tr><td colspan="4" class="empty-cell">暂无授权记录</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -449,52 +459,48 @@
           <article class="card">
             <div class="card-head">
               <h3>槽位列表</h3>
-              <span class="mono muted">GET /v1/spaces/{space_id}/slots</span>
             </div>
             <div class="form-row align-end">
               <label class="field">
-                <span>prefix (可选)</span>
-                <input id="slots-prefix" type="text" placeholder="e.g. env." spellcheck="false">
+                <span>前缀过滤</span>
+                <input id="slots-prefix" type="text" placeholder="可选" spellcheck="false">
               </label>
               <label class="field">
-                <span>as_of (可选 ISO)</span>
-                <input id="slots-as-of" type="text" placeholder="YYYY-MM-DDTHH:MM:SSZ" spellcheck="false">
+                <span>历史时间点</span>
+                <input id="slots-as-of" type="text" placeholder="留空查当前" spellcheck="false">
               </label>
-              <button id="btn-load-slots" type="button" class="btn btn-primary">Load Slots</button>
+              <button id="btn-load-slots" type="button" class="btn btn-primary">加载槽位</button>
             </div>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
                   <tr>
-                    <th>Slot Key</th>
-                    <th>Value</th>
-                    <th>Type</th>
-                    <th>Visibility</th>
-                    <th>Ver / Status</th>
-                    <th>Actions</th>
+                    <th>键名</th>
+                    <th>值</th>
+                    <th>类型</th>
+                    <th>可见范围</th>
+                    <th>版本</th>
+                    <th>操作</th>
                   </tr>
                 </thead>
                 <tbody id="slots-table-body">
-                  <tr><td colspan="6" class="empty-cell">点击 Load Slots 加载结构化槽位</td></tr>
+                  <tr><td colspan="6" class="empty-cell">暂无槽位</td></tr>
                 </tbody>
               </table>
             </div>
           </article>
         </section>
 
-        <!-- Panel 4: Entity Light Graph & Mermaid -->
+        <!-- Panel 4: Entity Light Graph -->
         <section id="panel-graph" data-panel="graph" class="panel" role="tabpanel" hidden>
           <div class="panel-head">
-            <div>
-              <h2>04 · 实体关系轻图与 Mermaid 视图</h2>
-              <p class="muted">按可见性桶与 SQL-ACL 隔离查询 1–2 跳关系轻图，支持安全 SVG 拓扑交互与 Mermaid 导出。</p>
-            </div>
+            <h2>实体轻图</h2>
           </div>
 
           <article class="card">
             <div class="form-row align-end">
               <label class="field compact">
-                <span>hops</span>
+                <span>跳数</span>
                 <select id="graph-hops">
                   <option value="0">0</option>
                   <option value="1" selected>1</option>
@@ -502,18 +508,18 @@
                 </select>
               </label>
               <label class="field">
-                <span>entity 过滤 (可选)</span>
-                <input id="graph-entity" type="text" placeholder="实体名称或规范名">
+                <span>实体过滤</span>
+                <input id="graph-entity" type="text" placeholder="可选">
               </label>
               <label class="field">
-                <span>as_of (可选 ISO)</span>
-                <input id="graph-as-of" type="text" placeholder="YYYY-MM-DDTHH:MM:SSZ" spellcheck="false">
+                <span>历史时间点</span>
+                <input id="graph-as-of" type="text" placeholder="留空查当前" spellcheck="false">
               </label>
               <label class="field compact">
-                <span>limit</span>
+                <span>节点上限</span>
                 <input id="graph-limit" type="number" min="1" max="200" value="50">
               </label>
-              <button id="btn-load-graph" type="button" class="btn btn-primary">Load Graph</button>
+              <button id="btn-load-graph" type="button" class="btn btn-primary">加载轻图</button>
             </div>
             <div id="graph-stats" class="meta-strip"></div>
           </article>
@@ -521,48 +527,47 @@
           <div class="card-grid">
             <article class="card">
               <div class="card-head">
-                <h3>SVG 轻图拓扑预览</h3>
-                <span class="muted small">点击节点查看详情</span>
+                <h3>拓扑视图</h3>
               </div>
               <div class="svg-stage">
-                <svg id="graph-svg" viewBox="0 0 760 340" role="img" aria-label="Entity and memory light-graph preview"></svg>
+                <svg id="graph-svg" viewBox="0 0 760 340" role="img" aria-label="Entity graph"></svg>
               </div>
-              <div id="graph-inspector" class="inspector-box muted">点击上方 SVG 节点检查实体或记忆元数据。</div>
+              <div id="graph-inspector" class="inspector-box muted">点击节点查看详情。</div>
             </article>
 
             <article class="card">
               <div class="card-head">
-                <h3>Mermaid 源码 (?format=mermaid)</h3>
-                <button id="btn-copy-mermaid" type="button" class="btn btn-ghost btn-sm">Copy Mermaid</button>
+                <h3>Mermaid 导出</h3>
+                <button id="btn-copy-mermaid" type="button" class="btn btn-secondary btn-sm">复制</button>
               </div>
-              <pre id="graph-mermaid-pre" class="code-well tall">点击 Load Graph 获取 Mermaid flowchart 源码。</pre>
+              <pre id="graph-mermaid-pre" class="code-well tall">加载轻图后生成源码。</pre>
             </article>
           </div>
 
           <div class="card-grid three-col">
             <article class="card">
-              <div class="card-head"><h3>Entities</h3></div>
+              <div class="card-head"><h3>实体</h3></div>
               <div class="table-wrap">
                 <table class="data-table">
-                  <thead><tr><th>Name</th><th>Type</th><th>Vis</th><th>Mentions</th></tr></thead>
+                  <thead><tr><th>名称</th><th>类型</th><th>范围</th><th>频次</th></tr></thead>
                   <tbody id="graph-entities-body"><tr><td colspan="4" class="empty-cell">暂无实体</td></tr></tbody>
                 </table>
               </div>
             </article>
             <article class="card">
-              <div class="card-head"><h3>Memory Nodes</h3></div>
+              <div class="card-head"><h3>记忆节点</h3></div>
               <div class="table-wrap">
                 <table class="data-table">
-                  <thead><tr><th>Layer / Vis</th><th>Content</th></tr></thead>
+                  <thead><tr><th>层级</th><th>内容</th></tr></thead>
                   <tbody id="graph-nodes-body"><tr><td colspan="2" class="empty-cell">暂无节点</td></tr></tbody>
                 </table>
               </div>
             </article>
             <article class="card">
-              <div class="card-head"><h3>Links</h3></div>
+              <div class="card-head"><h3>关系边</h3></div>
               <div class="table-wrap">
                 <table class="data-table">
-                  <thead><tr><th>Type</th><th>From → To</th><th>W</th></tr></thead>
+                  <thead><tr><th>类型</th><th>连接</th><th>权重</th></tr></thead>
                   <tbody id="graph-links-body"><tr><td colspan="3" class="empty-cell">暂无边关系</td></tr></tbody>
                 </table>
               </div>
@@ -570,43 +575,39 @@
           </div>
         </section>
 
-        <!-- Panel 5: RTBF Erasure & Signed Deletion Certificate -->
+        <!-- Panel 5: Right to Be Forgotten -->
         <section id="panel-erasure" data-panel="erasure" class="panel" role="tabpanel" hidden>
           <div class="panel-head">
-            <div>
-              <h2>05 · 被遗忘权 (RTBF) 擦除与防篡改证书</h2>
-              <p class="muted">先执行零副作用 dry_run 全链路影响盘点，再经显式确认触发不可逆擦除 + DEK 毁钥 + HMAC-SHA256 证书验签。</p>
-            </div>
+            <h2>被遗忘权</h2>
           </div>
 
           <div class="card-grid">
             <article class="card">
               <div class="card-head">
-                <h3>影响预演与执行擦除</h3>
-                <span class="mono muted">POST /v1/subjects/{subject_id}/erasure</span>
+                <h3>预演与擦除</h3>
               </div>
               <div class="form-row">
                 <label class="field compact">
-                  <span>擦除范围</span>
+                  <span>范围</span>
                   <select id="erasure-scope">
-                    <option value="space" selected>当前 Space ID</option>
-                    <option value="tenant">全租户全部空间</option>
+                    <option value="space" selected>当前空间</option>
+                    <option value="tenant">全租户</option>
                   </select>
                 </label>
                 <label class="field grow">
-                  <span>合规原因 (reason)</span>
-                  <input id="erasure-reason" type="text" placeholder="e.g. GDPR Article 17 subject request">
+                  <span>合规原因</span>
+                  <input id="erasure-reason" type="text" placeholder="如 GDPR Article 17 请求">
                 </label>
               </div>
               <div class="btn-row">
-                <button id="btn-erasure-dry-run" type="button" class="btn btn-secondary">Dry-Run Impact Preview</button>
+                <button id="btn-erasure-dry-run" type="button" class="btn btn-secondary">影响预演</button>
               </div>
               <div id="erasure-preview-kpis" class="kpi-row"></div>
               <div class="table-wrap">
                 <table class="data-table">
-                  <thead><tr><th>Storage / Table</th><th>Affected Count</th></tr></thead>
+                  <thead><tr><th>数据域</th><th>受影响数</th></tr></thead>
                   <tbody id="erasure-preview-table-body">
-                    <tr><td colspan="2" class="empty-cell">运行 Dry-Run 预览受影响的 DB 表、Redis、S3、DEK 与 .md 文件</td></tr>
+                    <tr><td colspan="2" class="empty-cell">运行预演以盘点受影响数据</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -614,38 +615,37 @@
               <div class="danger-zone">
                 <label class="check-field">
                   <input id="erasure-confirm-check" type="checkbox">
-                  <span>我已核对 Dry-Run 影响清单，确认永久擦除当前 Subject ID 数据并销毁主体 DEK 密钥（不可逆）。</span>
+                  <span>确认永久擦除当前主体数据并销毁独立密钥（不可逆）</span>
                 </label>
-                <button id="btn-erasure-execute" type="button" class="btn btn-danger" disabled>Execute Permanent Erasure</button>
+                <button id="btn-erasure-execute" type="button" class="btn btn-danger" disabled>永久擦除</button>
               </div>
               <div id="erasure-result-box" class="result-panel" hidden></div>
             </article>
 
             <article class="card">
               <div class="card-head">
-                <h3>审计台账与证书验签</h3>
-                <span class="mono muted">/v1/erasure-requests · :verify</span>
+                <h3>合规台账与验签</h3>
               </div>
               <div class="form-row align-end">
                 <label class="field compact">
-                  <span>limit</span>
+                  <span>条数</span>
                   <input id="erasure-list-limit" type="number" min="1" max="500" value="50">
                 </label>
-                <button id="btn-load-erasure-requests" type="button" class="btn btn-primary">Load Requests</button>
+                <button id="btn-load-erasure-requests" type="button" class="btn btn-primary">加载台账</button>
               </div>
               <div id="erasure-verify-result" class="result-panel" hidden></div>
               <div class="table-wrap">
                 <table class="data-table">
                   <thead>
                     <tr>
-                      <th>Request ID</th>
-                      <th>Status / Scan</th>
-                      <th>Cert SHA-256</th>
-                      <th>Action</th>
+                      <th>请求 ID</th>
+                      <th>状态</th>
+                      <th>证书摘要</th>
+                      <th>核验</th>
                     </tr>
                   </thead>
                   <tbody id="erasure-requests-body">
-                    <tr><td colspan="4" class="empty-cell">点击 Load Requests 加载零 PII 擦除审计台账</td></tr>
+                    <tr><td colspan="4" class="empty-cell">暂无擦除台账</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -653,42 +653,38 @@
           </div>
         </section>
 
-        <!-- Panel 6: Tenant Quotas, Usage Cost Dashboard & /metrics -->
+        <!-- Panel 6: Quotas & Cost -->
         <section id="panel-quotas" data-panel="quotas" class="panel" role="tabpanel" hidden>
           <div class="panel-head">
-            <div>
-              <h2>06 · 租户四维配额、五类成本看板与 /metrics</h2>
-              <p class="muted">实时配置 QPS、月度 Token 预算、活跃记忆数与存储字节上限，监控五类模型调用成本与 Prometheus 指标。</p>
-            </div>
+            <h2>配额与成本</h2>
           </div>
 
           <div class="card-grid">
             <article class="card">
               <div class="card-head">
-                <h3>四维配额配置</h3>
-                <span class="mono muted">GET / PUT /v1/tenants/{tenant_id}/quotas</span>
+                <h3>租户配额</h3>
               </div>
               <div class="form-grid-2">
                 <label class="field">
-                  <span>max_qps (留空=不限)</span>
-                  <input id="quota-max-qps" type="number" min="1" placeholder="Unlimited">
+                  <span>QPS 上限</span>
+                  <input id="quota-max-qps" type="number" min="1" placeholder="不限">
                 </label>
                 <label class="field">
-                  <span>monthly_token_budget</span>
-                  <input id="quota-monthly-tokens" type="number" min="1" placeholder="Unlimited">
+                  <span>月度 Token 上限</span>
+                  <input id="quota-monthly-tokens" type="number" min="1" placeholder="不限">
                 </label>
                 <label class="field">
-                  <span>max_active_memories</span>
-                  <input id="quota-max-memories" type="number" min="1" placeholder="Unlimited">
+                  <span>活跃记忆上限</span>
+                  <input id="quota-max-memories" type="number" min="1" placeholder="不限">
                 </label>
                 <label class="field">
-                  <span>max_storage_bytes</span>
-                  <input id="quota-max-storage" type="number" min="1" placeholder="Unlimited">
+                  <span>存储上限 (Bytes)</span>
+                  <input id="quota-max-storage" type="number" min="1" placeholder="不限">
                 </label>
               </div>
               <div class="btn-row">
-                <button id="btn-load-quotas" type="button" class="btn btn-secondary">Load Quotas</button>
-                <button id="btn-save-quotas" type="button" class="btn btn-primary">Save Quotas</button>
+                <button id="btn-load-quotas" type="button" class="btn btn-secondary">读取</button>
+                <button id="btn-save-quotas" type="button" class="btn btn-primary">保存</button>
               </div>
               <div id="quota-meta" class="meta-strip"></div>
               <div id="quota-meters" class="meters-stack"></div>
@@ -696,30 +692,29 @@
 
             <article class="card">
               <div class="card-head">
-                <h3>Prometheus /metrics 原始指标</h3>
-                <button id="btn-load-metrics" type="button" class="btn btn-secondary btn-sm">Fetch /metrics</button>
+                <h3>实时指标</h3>
+                <button id="btn-load-metrics" type="button" class="btn btn-secondary btn-sm">拉取</button>
               </div>
-              <pre id="metrics-pre" class="code-well tall">点击 Fetch /metrics 查看零 PII Prometheus 0.0.4 暴露文本。</pre>
+              <pre id="metrics-pre" class="code-well tall">点击拉取查看监控指标。</pre>
             </article>
           </div>
 
           <article class="card">
             <div class="card-head">
-              <h3>模型用量与成本台账</h3>
-              <span class="mono muted">GET /v1/tenants/{tenant_id}/usage</span>
+              <h3>模型用量与成本</h3>
             </div>
             <div class="form-row align-end">
               <label class="field compact">
-                <span>Space 过滤</span>
+                <span>范围</span>
                 <select id="usage-scope">
-                  <option value="all" selected>全租户全部空间</option>
-                  <option value="current">仅当前 Space ID</option>
+                  <option value="all" selected>全租户</option>
+                  <option value="current">当前空间</option>
                 </select>
               </label>
               <label class="field compact">
-                <span>Operation</span>
+                <span>操作类型</span>
                 <select id="usage-operation">
-                  <option value="">All Operations</option>
+                  <option value="">全部</option>
                   <option value="extract">extract</option>
                   <option value="consolidate">consolidate</option>
                   <option value="reflect">reflect</option>
@@ -727,42 +722,42 @@
                   <option value="rerank">rerank</option>
                 </select>
               </label>
-              <button id="btn-load-usage" type="button" class="btn btn-primary">Load Usage &amp; Cost</button>
+              <button id="btn-load-usage" type="button" class="btn btn-primary">查询成本</button>
             </div>
             <div id="usage-kpis" class="kpi-row"></div>
             <div class="card-grid">
               <div>
-                <h4 class="subhead">By Operation</h4>
+                <h4 class="subhead">按操作</h4>
                 <div class="table-wrap">
                   <table class="data-table">
-                    <thead><tr><th>Operation</th><th>Calls</th><th>Tokens</th><th>Cost (USD)</th></tr></thead>
+                    <thead><tr><th>操作</th><th>调用</th><th>Tokens</th><th>成本</th></tr></thead>
                     <tbody id="usage-by-op-body"><tr><td colspan="4" class="empty-cell">暂无数据</td></tr></tbody>
                   </table>
                 </div>
               </div>
               <div>
-                <h4 class="subhead">By Model</h4>
+                <h4 class="subhead">按模型</h4>
                 <div class="table-wrap">
                   <table class="data-table">
-                    <thead><tr><th>Model</th><th>Calls</th><th>Tokens</th><th>Cost (USD)</th></tr></thead>
+                    <thead><tr><th>模型</th><th>调用</th><th>Tokens</th><th>成本</th></tr></thead>
                     <tbody id="usage-by-model-body"><tr><td colspan="4" class="empty-cell">暂无数据</td></tr></tbody>
                   </table>
                 </div>
               </div>
               <div>
-                <h4 class="subhead">By Space</h4>
+                <h4 class="subhead">按空间</h4>
                 <div class="table-wrap">
                   <table class="data-table">
-                    <thead><tr><th>Space</th><th>Calls</th><th>Tokens</th><th>Cost (USD)</th></tr></thead>
+                    <thead><tr><th>空间</th><th>调用</th><th>Tokens</th><th>成本</th></tr></thead>
                     <tbody id="usage-by-space-body"><tr><td colspan="4" class="empty-cell">暂无数据</td></tr></tbody>
                   </table>
                 </div>
               </div>
               <div>
-                <h4 class="subhead">By Day (UTC)</h4>
+                <h4 class="subhead">按日期</h4>
                 <div class="table-wrap">
                   <table class="data-table">
-                    <thead><tr><th>Day</th><th>Calls</th><th>Tokens</th><th>Cost (USD)</th></tr></thead>
+                    <thead><tr><th>日期</th><th>调用</th><th>Tokens</th><th>成本</th></tr></thead>
                     <tbody id="usage-by-day-body"><tr><td colspan="4" class="empty-cell">暂无数据</td></tr></tbody>
                   </table>
                 </div>

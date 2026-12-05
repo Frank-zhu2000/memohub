@@ -3,8 +3,8 @@
 Boundary invariant (AGENTS.md §1.4 & v1.0-M4):
 - Imports strictly Python stdlib + `fastapi` (zero `memohub.core`, `memohub.storage`,
   DB drivers, `redis`, `jieba`, or `.repo` access).
-- Serves static HTML/CSS/JS assets from `src/memohub/console/static/` via an explicit
-  allowlist and strict security response headers.
+- Serves static HTML/CSS/JS/WOFF2 assets from `src/memohub/console/static/` via an
+  explicit allowlist and strict security response headers.
 - All governance reads/writes occur client-side via pure HTTP `/v1/*` and `/metrics` APIs.
 """
 
@@ -21,11 +21,13 @@ _INDEX_HTML_PATH = _STATIC_DIR / "index.html"
 _ALLOWED_ASSETS: dict[str, str] = {
     "console.css": "text/css; charset=utf-8",
     "console.js": "application/javascript; charset=utf-8",
+    "fonts/inter-latin-var.woff2": "font/woff2",
+    "fonts/jetbrains-mono-latin-var.woff2": "font/woff2",
 }
 
 _EMBED_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes"})
 _ALLOWED_THEMES: frozenset[str] = frozenset({"dark", "light"})
-_DEFAULT_THEME = "dark"
+_DEFAULT_THEME = "light"
 
 _CSP_BASE = (
     "default-src 'self'; "
@@ -91,7 +93,7 @@ def build_console_router() -> APIRouter:
         asset_path = _STATIC_DIR / asset_name
         if not asset_path.is_file():
             raise HTTPException(status_code=404, detail="Console asset not found")
-        content = asset_path.read_text(encoding="utf-8")
+        content = asset_path.read_bytes()
         return Response(
             content=content,
             media_type=media_type,

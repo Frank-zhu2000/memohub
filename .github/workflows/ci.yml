@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   lint-unit-eval:
-    name: Lint, Unit/Integration Tests, Helm & Q1-Q16 Eval
+    name: Lint, Unit/Integration Tests, Helm & Q1-Q20 Eval
     runs-on: ubuntu-latest
     env:
       PYTHONUTF8: "1"
@@ -54,8 +54,11 @@ jobs:
             --set networkPolicy.enabled=true \
             --set serviceMonitor.enabled=true > /dev/null
 
-      - name: 128-case Q1-Q16 benchmark eval gate
+      - name: 160-case Q1-Q20 benchmark eval gate
         run: uv run memohub eval --json
+
+      - name: 128-case Q1-Q16 backward-compatibility eval gate
+        run: uv run memohub eval --dataset evals/q1_q16_benchmark.json --json
 
       - name: 96-case Q1-Q12 backward-compatibility eval gate
         run: uv run memohub eval --dataset evals/q1_q12_benchmark.json --json
@@ -65,6 +68,11 @@ jobs:
 
       - name: 40-case Q1-Q5 backward-compatibility eval gate
         run: uv run memohub eval --dataset evals/q1_q5_benchmark.json --json
+
+      - name: MIT MemoryBench LongMemEval-S & LoCoMo offline adapter gate
+        run: |
+          uv run memohub eval-memorybench --benchmark longmemeval --json
+          uv run memohub eval-memorybench --benchmark locomo --json
 
   postgres-rls-contract:
     name: PostgreSQL + pgvector + FORCE RLS Contract

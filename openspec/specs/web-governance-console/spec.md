@@ -22,3 +22,17 @@
 #### Scenario: 六大面板路由契约与纯 /v1/* 端点对齐
 - **WHEN** 运行 `tests/test_v10_web_console.py` 校验 HTML 面板标识、JS API 绑定与完整交互烟雾流程
 - **THEN** 6 大面板 MUST 全部存在且仅绑定真实 `/v1/*` REST 路径（含 `/recall`、`/reflect`、`/reviews`、`/slots`、`/acl`、`/graph`、`/erasure`、`/erasure-requests`、`/tenants/{id}/quotas`、`/tenants/{id}/usage`），且通过安全文本节点渲染无原始未转义注入风险
+
+### Requirement: Memory Edit, Revision Rollback, Batch Re-Extract, And Scoped Key Governance Ops
+MemoHub REST API and `/console` SHALL support manual memory editing (`PATCH /v1/memories/{memory_id}`), revision rollback (`POST /v1/memories/{memory_id}:rollback`), batch `prompt_version` re-extraction (`POST /v1/spaces/{space_id}/re-extract` defaulting to `dry_run=true`), and space-scoped API key management strictly under 4-tier ACL, `WriteGuard`, `memory_revisions` audit, and CSP/zero-XSS thin-shell guarantees.
+
+#### Scenario: Manual memory edit and rollback preserve WriteGuard, ACL, and immutable revisions
+- **WHEN** an authorized user updates a memory via `PATCH /v1/memories/{memory_id}` and subsequently invokes `POST /v1/memories/{memory_id}:rollback`
+- **THEN** the edit MUST sanitize PII/reject injection via `WriteGuard`, recompute embeddings, and append a `memory_revisions` entry with before/after snapshots
+- **AND** rollback MUST restore the prior text and append a rollback revision without deleting audit history
+- **AND** unauthorized callers attempting to edit or roll back another user's `private` memory MUST be rejected with HTTP `403`.
+
+#### Scenario: Batch re-extract previews by default and re-extracts matching prompt_version sources
+- **WHEN** a caller invokes `POST /v1/spaces/{space_id}/re-extract` with `from_prompt_version="v1"` and `dry_run=true`
+- **THEN** it MUST return matched memory/source counts with zero DB mutations
+- **AND** when invoked with `dry_run=false`, it MUST re-extract authorized linked L0 sources under the current `prompt_version`.

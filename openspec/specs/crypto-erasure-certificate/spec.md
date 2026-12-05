@@ -33,3 +33,11 @@
 #### Scenario: Team 模式缺失证书签名密钥时拒绝静默签发未认证证书
 - **WHEN** `MEMOHUB_MODE=team` 且 `MEMOHUB_ERASURE_CERT_SIGNING_KEY` 与 `MEMOHUB_KMS_MASTER_KEY` 均为空时调用 `POST /v1/subjects/alice/erasure`（`dry_run=false`）
 - **THEN** 系统 MUST 在执行任何删除前快速失败抛出 `ConfigurationError`（REST 映射 HTTP `503`），且主体数据保持完好
+
+### Requirement: Deletion Certificate Object-Storage Archiving And Verification
+When `MEMOHUB_ENABLE_ARCHIVE=true`, `execute_erasure` SHALL bind a deterministic zero-PII `certificate_archive_uri` (`s3://{bucket}/{prefix}/certificates/{tenant_id}/{request_id}.json`) into the signed canonical certificate payload, upload the signed JSON envelope to object storage, and cross-verify the archived object during `POST /v1/erasure-requests/{request_id}:verify`.
+
+#### Scenario: Signed deletion certificate is archived to S3 and tamper-checked on verify
+- **WHEN** subject erasure executes with `MEMOHUB_ENABLE_ARCHIVE=true`
+- **THEN** the returned `DeletionCertificate` MUST include `certificate_archive_uri` and the signed JSON object MUST exist in object storage with zero plaintext `subject_id`
+- **AND** `POST /v1/erasure-requests/{request_id}:verify` MUST report `valid=true` and `archive_verified=true` when intact, and `valid=false`, `tampered=true`, `archive_verified=false` if the archived object is modified or deleted.

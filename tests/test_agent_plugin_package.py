@@ -169,6 +169,7 @@ async def test_skill_md_matches_registered_mcp_tools_without_drift() -> None:
         "memory_review_list",
         "memory_review_decide",
         "memory_reflect",
+        "memory_erasure_certificate",
     }
 
     tool_sections = _extract_tool_sections(content)
@@ -215,9 +216,17 @@ async def test_skill_md_matches_registered_mcp_tools_without_drift() -> None:
     assert "mem://personal/owner/memories/" in retain_section
     assert "mem://team/" in retain_section
 
-    # memory_forget space_id=None semantics must mention admin non-personal restriction
+    # memory_forget space_id=None semantics + dry_run/issue_certificate docs
     forget_section = tool_sections["memory_forget"]
     assert "admin" in forget_section and "个人空间" in forget_section
+    assert "dry_run" in forget_section
+    assert "issue_certificate" in forget_section
+
+    # memory_erasure_certificate must document HMAC-SHA256 verification and zero plaintext PII
+    cert_section = tool_sections["memory_erasure_certificate"]
+    assert "HMAC-SHA256" in cert_section
+    assert "subject_id_hash" in cert_section
+    assert "verify" in cert_section
 
     # memory_reflect must document default read-only, 0..3 hops, integer citations & write guards
     reflect_section = tool_sections["memory_reflect"]
@@ -259,5 +268,6 @@ def test_agent_plugin_readme_covers_multi_harness_install() -> None:
     assert "/mcp" in content
     assert "PYTHONUTF8=1" in content or "python -X utf8" in content
     assert "Windows" in content or "windows" in lowered
-    assert "10 个 MCP 工具" in content
+    assert "11 个 MCP 工具" in content
     assert "memory_reflect" in content
+    assert "memory_erasure_certificate" in content

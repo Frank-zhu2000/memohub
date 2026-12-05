@@ -1,6 +1,6 @@
 ---
 name: memohub-memory
-description: Use MemoHub MCP tools for persistent personal and team memory: fast-path user profiles, hybrid bi-temporal recall, progressive mem:// L0/L1/L2 browsing, structured slots/reviews, bounded drill-down reflection, and explicit retain/forget.
+description: Use MemoHub MCP tools for persistent personal and team memory: fast-path user profiles, hybrid bi-temporal recall, progressive mem:// L0/L1/L2 browsing, structured slots/reviews, bounded drill-down reflection, explicit retain/forget with dry-run preview, and HMAC-SHA256 deletion certificate verification.
 ---
 
 # MemoHub Memory Skill（便携通用壳）
@@ -59,13 +59,15 @@ description: Use MemoHub MCP tools for persistent personal and team memory: fast
 - `as_of` (`str | None`): 按指定历史时间点查看目录或内容快照。
 - `list_children` (`bool`, 默认 `false`): 为 `true` 时列出 `uri` 下的子目录/节点索引（配合 `L0` 浏览），为 `false` 时按 `tier` 读取节点内容。
 
-### 2.5 `memory_forget` — 单条失效或主体级联擦除
+### 2.5 `memory_forget` — 单条失效、影响预演或主体级联擦除
 **注意：`memory_id` 与 `subject_id` 必须且只能二选一。**
 - `memory_id` (`str | None`): 指定单条事实 ID 进行软失效（保留历史版本以支持 `as_of` 回溯）。
-- `subject_id` (`str | None`): 指定主体 ID 执行 GDPR/合规级联彻底擦除（物理清理 L0 / L1 / 向量 / FTS / 溯源 / 修订 / 画像）。
+- `subject_id` (`str | None`): 指定主体 ID 执行 GDPR/合规级联彻底擦除（物理清理 L0 / L1 / 向量 / FTS / 溯源 / 修订 / 画像 / 轻图 / 冷归档与主体 `DEK`）。
 - `space_id` (`str | None`): 配合 `subject_id` 限定擦除范围；未传（`space_id=None`）时由主体本人调用会擦除当前租户下该主体所属全部空间的数据，而由 `admin` 调用则仅擦除当前租户下的非个人空间（`personal` 空间仍受个人隐私边界保护）。
 - `reason` (`str`, 默认 `"user_requested"`): 失效或擦除原因审计备注。
 - `valid_to` (`str | None`): 仅单条失效时可选指定事件结束时间（ISO-8601）。
+- `dry_run` (`bool`, 默认 `false`): 仅配合 `subject_id` 使用；设为 `true` 时走 `POST /v1/subjects/{subject_id}/erasure` 执行零副作用影响范围预演（返回 DB 各表、衍生 `L2_observation`、S3 冷归档对象、活跃 `DEK`、Redis 缓存与本地 `.md` 预估清理数量，零数据修改且不签发证书）。
+- `issue_certificate` (`bool`, 默认 `false`): 仅配合 `subject_id` 使用；设为 `true` 时走 `POST /v1/subjects/{subject_id}/erasure` 执行正式全链路擦除、独立零残留回扫校验并签发防篡改 `HMAC-SHA256` `DeletionCertificate`；当 `dry_run` 与 `issue_certificate` 均为 `false` 时保持向后兼容调用 `DELETE /v1/subjects/{subject_id}/erasure`。
 
 ### 2.6 `memory_slot_get` — 读取或列举确定性结构化槽位（`memory_slot`）
 读取单条强类型状态槽位（如 `account.tier`、`order.ORD-42.status`、`ci.repo.last_status`），或在未指定 `slot_key` 时按前缀与主体列举当前/历史槽位快照（SQL 层强制执行租户与四档 ACL 隔离）。
@@ -114,6 +116,13 @@ description: Use MemoHub MCP tools for persistent personal and team memory: fast
 - `uri_prefix` (`str | None`): 仅综合指定 `mem://` 虚拟路径前缀下的授权记忆。
 - `save_as_observation` (`bool`, 默认 `false`): 是否将综合结论显式写回为 `L2_observation`。**默认 `false` 严格只读（零写入）**；显式设为 `true` 时强制经过 `WriteGuard` 脱敏/拦截注入、**全量喂入证据的隐私防降级守卫**（含 `private` 证据严禁以 `team`/`restricted`/`agent` 写回，含 `restricted`/`agent` 证据严禁降级以 `team` 写回，防止将私有信息洗白为团队观察）、空间写 ACL 与空间 `review_policy`（命中审批策略时自动入队 `review_queue` 返回 `review_id` 而不直接写入 `memory_items`）。
 - `visibility` (`str | None`): 仅当 `save_as_observation=true` 时生效的目标可见性（`private` / `team` / `restricted` / `agent`）；留空时由服务端依据全部证据自动选择满足隐私防降级守卫的最安全合法可见性。
+
+### 2.11 `memory_erasure_certificate` — 查询与核验防篡改删除证明（`DeletionCertificate`）
+列举、读取或通过常量时间 `HMAC-SHA256` 验签核对被遗忘权删除证明记录（`erasure_requests` 仅落库域隔离哈希 `subject_id_hash`，零持久化明文 `subject_id`，并强制执行租户与本人/管理员 SQL 隔离）。
+- `request_id` (`str | None`): 目标擦除审计请求 ID；提供时读取该条证书或执行防篡改验签，留空时列举当前调用者可见的历史擦除请求。
+- `verify` (`bool`, 默认 `false`): 为 `true` 时调用 `POST /v1/erasure-requests/{request_id}:verify` 执行 `HMAC-SHA256` 签名、摘要与列一致性防篡改核验（返回 `valid`、`tampered`、`verified_zero_residue`；要求必须提供非空 `request_id`）。
+- `space_id` (`str | None`): 仅列表模式（`request_id` 留空）生效，按空间 ID 过滤历史删除证明。
+- `limit` (`int`, 默认 `20`): 仅列表模式生效，最大返回条数。
 
 ---
 

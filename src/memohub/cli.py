@@ -151,6 +151,7 @@ def _env_fallback_secrets() -> tuple[str, ...]:
         os.getenv("MEMOHUB_KMS_HTTP_TOKEN", ""),
         os.getenv("MEMOHUB_ARCHIVE_S3_ACCESS_KEY", ""),
         os.getenv("MEMOHUB_ARCHIVE_S3_SECRET_KEY", ""),
+        os.getenv("MEMOHUB_ERASURE_CERT_SIGNING_KEY", ""),
         _extract_url_password(os.getenv("MEMOHUB_REDIS_URL", "")),
     )
 
@@ -267,6 +268,9 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
         and cfg.archive_s3_access_key.strip()
         and cfg.archive_s3_secret_key.strip()
     )
+    erasure_cert_signing_configured = bool(
+        cfg.erasure_cert_signing_key.strip() or cfg.kms_master_key.strip()
+    )
     pg_dsn_ok = bool(cfg.postgres_dsn.strip())
     sqlite_path_ok = bool(cfg.sqlite_path.strip())
 
@@ -352,6 +356,7 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
         "archive_configured": archive_configured,
         "kms_provider": kms_provider,
         "kms_configured": kms_configured,
+        "erasure_cert_signing_configured": erasure_cert_signing_configured,
         "dream_background_enabled": bool(cfg.dream_interval_s > 0.0),
         "dream_interval_s": float(cfg.dream_interval_s),
         "offload_threshold_chars": int(cfg.offload_threshold_chars),
@@ -456,6 +461,8 @@ def _sanitize_error_text(text: str, cfg: Settings) -> str:
         cfg.kms_http_token,
         cfg.archive_s3_access_key,
         cfg.archive_s3_secret_key,
+        cfg.erasure_cert_signing_key,
+        cfg.erasure_cert_signing_key.strip(),
         redis_pw,
     ):
         if secret:
@@ -584,6 +591,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         f"enabled={report['archive_enabled']}, "
         f"configured={report['archive_configured']}, "
         f"kms={report['kms_provider']} (configured={report['kms_configured']})"
+    )
+    print(
+        "  Erasure cert:   "
+        f"signing_configured={report['erasure_cert_signing_configured']}"
     )
     print(f"  SQLite path:    {report['sqlite_path']}")
     print(f"  MD export dir:  {report['md_export_dir']} (enabled={report['enable_md_projection']})")
@@ -772,6 +783,8 @@ def _cmd_dream(args: argparse.Namespace) -> int:
         cfg.kms_http_token,
         cfg.archive_s3_access_key,
         cfg.archive_s3_secret_key,
+        cfg.erasure_cert_signing_key,
+        cfg.erasure_cert_signing_key.strip(),
         _extract_url_password(cfg.redis_url),
         *_env_fallback_secrets(),
     )

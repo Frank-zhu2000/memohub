@@ -177,7 +177,7 @@ def create_mcp_server(
     *,
     client_factory: Callable[[float], httpx.AsyncClient] | None = None,
 ) -> MCPServer:
-    """Create the thin MCPServer registering MemoHub's 10 memory, slot, review & reflect tools."""
+    """Create the thin MCPServer registering MemoHub's 11 memory, governance & erasure tools."""
     cfg = config or McpServerConfig.from_env()
     server = MCPServer("memohub")
 
@@ -289,8 +289,10 @@ def create_mcp_server(
         space_id: str | None = None,
         reason: str = "user_requested",
         valid_to: str | None = None,
+        dry_run: bool = False,
+        issue_certificate: bool = False,
     ) -> dict[str, Any]:
-        """Invalidate a single memory item OR cascade-erase a subject (specify exactly one)."""
+        """Invalidate a memory item OR preview/cascade-erase a subject (specify exactly one)."""
         has_memory = bool(memory_id and memory_id.strip())
         has_subject = bool(subject_id and subject_id.strip())
         if has_memory == has_subject:
@@ -299,6 +301,10 @@ def create_mcp_server(
             )
 
         if has_memory:
+            if dry_run or issue_certificate:
+                raise MemoHubToolError(
+                    "dry_run and issue_certificate are only supported with 'subject_id'."
+                )
             assert memory_id is not None
             payload: dict[str, Any] = {"reason": reason}
             if valid_to is not None:
@@ -307,8 +313,15 @@ def create_mcp_server(
             return await _request_json(client_factory, cfg, "POST", path, json_body=payload)
 
         assert subject_id is not None
-        params = {"space_id": space_id} if space_id is not None else None
         path = f"/v1/subjects/{_encode_segment(subject_id)}/erasure"
+        if dry_run or issue_certificate:
+            erasure_body: dict[str, Any] = {
+                "space_id": space_id,
+                "dry_run": dry_run,
+                "reason": reason,
+            }
+            return await _request_json(client_factory, cfg, "POST", path, json_body=erasure_body)
+        params = {"space_id": space_id} if space_id is not None else None
         return await _request_json(client_factory, cfg, "DELETE", path, params=params)
 
     @server.tool()
@@ -453,6 +466,35 @@ def create_mcp_server(
 
         path = f"/v1/spaces/{_encode_segment(target_space)}/reflect"
         return await _request_json(client_factory, cfg, "POST", path, json_body=payload)
+
+    @server.tool()
+    async def memory_erasure_certificate(
+        request_id: str | None = None,
+        verify: bool = False,
+        space_id: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """List, fetch, or HMAC-SHA256 verify signed deletion certificates (zero plaintext PII)."""
+        has_request_id = bool(request_id and request_id.strip())
+        if has_request_id:
+            assert request_id is not None
+            clean_id = request_id.strip()
+            if verify:
+                path = f"/v1/erasure-requests/{_encode_segment(clean_id)}:verify"
+                return await _request_json(client_factory, cfg, "POST", path)
+            path = f"/v1/erasure-requests/{_encode_segment(clean_id)}"
+            return await _request_json(client_factory, cfg, "GET", path)
+
+        if verify:
+            raise MemoHubToolError(
+                "memory_erasure_certificate requires 'request_id' when verify=True."
+            )
+        params: dict[str, Any] = {"limit": limit}
+        if space_id is not None and space_id.strip():
+            params["space_id"] = space_id.strip()
+        return await _request_json(
+            client_factory, cfg, "GET", "/v1/erasure-requests", params=params
+        )
 
     return server
 

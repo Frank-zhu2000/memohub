@@ -183,7 +183,7 @@ async def test_mcp_memory_streams_all_five_tools_roundtrip(
 
     try:
         async with _open_mcp_client(mcp_srv) as session:
-            # 1. Exact 10 registered MCP tools
+            # 1. Exact 11 registered MCP tools
             listed = await session.list_tools()
             tool_names = {tool.name for tool in listed.tools}
             assert tool_names == {
@@ -197,6 +197,7 @@ async def test_mcp_memory_streams_all_five_tools_roundtrip(
                 "memory_review_list",
                 "memory_review_decide",
                 "memory_reflect",
+                "memory_erasure_certificate",
             }
 
             # 2. memory_retain with Chinese PII redaction + occurred_at
@@ -498,6 +499,7 @@ async def test_mcp_streamable_http_transport_roundtrip(
                     "memory_review_list",
                     "memory_review_decide",
                     "memory_reflect",
+                    "memory_erasure_certificate",
                 }
 
                 # 3. JSON-RPC tools/call memory_retain -> flush -> memory_profile
@@ -674,6 +676,7 @@ async def test_mcp_streamable_http_team_bearer_auth_enforcement(
                         "memory_review_list",
                         "memory_review_decide",
                         "memory_reflect",
+                        "memory_erasure_certificate",
                     }
 
                     retain_resp = await http_client.post(
@@ -991,6 +994,7 @@ def test_mcp_server_cli_arg_parsing_and_thin_shell_boundary(
         "memohub.storage",
         "sqlite3",
         "psycopg",
+        "redis",
         "jieba",
         "sqlite_vec",
     )
@@ -1296,3 +1300,255 @@ async def test_mcp_memory_reflect_http_forwarding_validation_and_errors() -> Non
             assert payload["saved_observation_id"] is None
             assert captured[-1][1] == "/v1/spaces/team%3Aeng/reflect"
             assert captured[-1][3]["save_as_observation"] is False
+
+
+async def test_mcp_memory_forget_erasure_and_certificate_http_forwarding() -> None:
+    """Verify memory_forget dry_run/issue_certificate & 11th tool memory_erasure_certificate."""
+    captured: list[tuple[str, str, dict[str, str], dict[str, Any] | None]] = []
+    next_response: dict[str, Any] = {
+        "status_code": 200,
+        "body": {"ok": True},
+    }
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        captured.append(
+            (
+                request.method,
+                request.url.raw_path.decode("ascii"),
+                dict(request.headers),
+                body,
+            )
+        )
+        return httpx.Response(next_response["status_code"], json=next_response["body"])
+
+    cfg = mcp_server_mod.McpServerConfig(
+        base_url="http://memohub-erasure-test",
+        api_key="erasure-mcp-secret-999",
+        tenant_id="acme",
+        default_space="team:eng",
+        default_user="alice",
+        agent_id="cursor-mcp",
+    )
+    client_factory = lambda timeout_s: httpx.AsyncClient(  # noqa: E731
+        transport=httpx.MockTransport(_mock_handler),
+        timeout=timeout_s,
+    )
+    mcp_srv = mcp_server_mod.create_mcp_server(cfg, client_factory=client_factory)
+
+    async with _open_mcp_client(mcp_srv) as session:
+        # 1. Exact 11 tools and JSON Schema parameter parity
+        listed = await session.list_tools()
+        assert len(listed.tools) == 11
+        forget_tool = next(t for t in listed.tools if t.name == "memory_forget")
+        assert set(forget_tool.input_schema.get("properties", {}).keys()) == {
+            "memory_id",
+            "subject_id",
+            "space_id",
+            "reason",
+            "valid_to",
+            "dry_run",
+            "issue_certificate",
+        }
+        cert_tool = next(t for t in listed.tools if t.name == "memory_erasure_certificate")
+        assert set(cert_tool.input_schema.get("properties", {}).keys()) == {
+            "request_id",
+            "verify",
+            "space_id",
+            "limit",
+        }
+
+        # 2. dry_run / issue_certificate rejected on memory_id without HTTP call
+        for bad_args in (
+            {"memory_id": "mem_1", "dry_run": True},
+            {"memory_id": "mem_1", "issue_certificate": True},
+            {"memory_id": "mem_1", "dry_run": True, "issue_certificate": True},
+        ):
+            err = await session.call_tool("memory_forget", bad_args)
+            msg = _error_text(err)
+            assert "subject_id" in msg
+        assert len(captured) == 0
+
+        # 3. Default memory_forget(subject_id=...) keeps backward-compatible DELETE route
+        next_response["body"] = {"subject_id": "alice", "erased": {"items": 2}}
+        del_res = _parse_tool_payload(
+            await session.call_tool(
+                "memory_forget",
+                {"subject_id": "alice", "space_id": "team:eng"},
+            )
+        )
+        assert del_res["subject_id"] == "alice"
+        assert captured[-1][0] == "DELETE"
+        assert captured[-1][1] == "/v1/subjects/alice/erasure?space_id=team%3Aeng"
+        assert captured[-1][3] is None
+
+        # 4. memory_forget(..., dry_run=True) sends POST /v1/subjects/{id}/erasure
+        next_response["body"] = {
+            "dry_run": True,
+            "subject_id_hash": "a" * 64,
+            "space_id": "team:eng",
+            "preview": {"total_affected": 4},
+            "certificate": None,
+        }
+        dry_res = _parse_tool_payload(
+            await session.call_tool(
+                "memory_forget",
+                {
+                    "subject_id": "alice/1",
+                    "space_id": "team:eng",
+                    "dry_run": True,
+                    "reason": "audit_preview",
+                },
+            )
+        )
+        assert dry_res["dry_run"] is True
+        assert captured[-1][0] == "POST"
+        assert captured[-1][1] == "/v1/subjects/alice%2F1/erasure"
+        assert captured[-1][3] == {
+            "space_id": "team:eng",
+            "dry_run": True,
+            "reason": "audit_preview",
+        }
+
+        # 5. memory_forget(..., issue_certificate=True) sends POST with dry_run=False
+        next_response["body"] = {
+            "dry_run": False,
+            "subject_id_hash": "a" * 64,
+            "request_id": "erase_001",
+            "certificate": {"request_id": "erase_001", "signature_algorithm": "hmac-sha256"},
+        }
+        cert_exec_res = _parse_tool_payload(
+            await session.call_tool(
+                "memory_forget",
+                {
+                    "subject_id": "alice",
+                    "issue_certificate": True,
+                    "reason": "gdpr_art17",
+                },
+            )
+        )
+        assert cert_exec_res["request_id"] == "erase_001"
+        assert captured[-1][0] == "POST"
+        assert captured[-1][1] == "/v1/subjects/alice/erasure"
+        assert captured[-1][3] == {
+            "space_id": None,
+            "dry_run": False,
+            "reason": "gdpr_art17",
+        }
+
+        # 6. memory_erasure_certificate list (default & filtered)
+        next_response["body"] = {"requests": [{"id": "erase_001"}]}
+        list_default = _parse_tool_payload(
+            await session.call_tool("memory_erasure_certificate", {})
+        )
+        assert list_default["requests"][0]["id"] == "erase_001"
+        assert captured[-1][0] == "GET"
+        assert captured[-1][1] == "/v1/erasure-requests?limit=20"
+
+        _parse_tool_payload(
+            await session.call_tool(
+                "memory_erasure_certificate",
+                {"space_id": "team:eng", "limit": 5},
+            )
+        )
+        assert captured[-1][0] == "GET"
+        assert captured[-1][1] == "/v1/erasure-requests?limit=5&space_id=team%3Aeng"
+
+        # 7. memory_erasure_certificate get single request
+        next_response["body"] = {"id": "erase_001", "signature_algorithm": "hmac-sha256"}
+        get_res = _parse_tool_payload(
+            await session.call_tool(
+                "memory_erasure_certificate",
+                {"request_id": "erase_001", "verify": False},
+            )
+        )
+        assert get_res["id"] == "erase_001"
+        assert captured[-1][0] == "GET"
+        assert captured[-1][1] == "/v1/erasure-requests/erase_001"
+
+        # 8. memory_erasure_certificate verify single request (URL-encoded)
+        next_response["body"] = {
+            "request_id": "erase/001",
+            "valid": True,
+            "tampered": False,
+            "verified_zero_residue": True,
+        }
+        verify_res = _parse_tool_payload(
+            await session.call_tool(
+                "memory_erasure_certificate",
+                {"request_id": "erase/001", "verify": True},
+            )
+        )
+        assert verify_res["valid"] is True and verify_res["tampered"] is False
+        assert captured[-1][0] == "POST"
+        assert captured[-1][1] == "/v1/erasure-requests/erase%2F001:verify"
+
+        # 9. memory_erasure_certificate(verify=True) without request_id raises without HTTP call
+        calls_before = len(captured)
+        for bad_cert_args in ({"verify": True}, {"request_id": "   ", "verify": True}):
+            err = await session.call_tool("memory_erasure_certificate", bad_cert_args)
+            msg = _error_text(err)
+            assert "request_id" in msg
+        assert len(captured) == calls_before
+
+        # 10. Error response redacts api_key
+        next_response["status_code"] = 503
+        next_response["body"] = {
+            "detail": "Missing signing key while handling erasure-mcp-secret-999"
+        }
+        err_503 = await session.call_tool(
+            "memory_forget",
+            {"subject_id": "alice", "issue_certificate": True},
+        )
+        msg_503 = _error_text(err_503)
+        assert "503" in msg_503
+        assert "erasure-mcp-secret-999" not in msg_503
+        assert "[REDACTED]" in msg_503
+
+    # 11. Streamable HTTP JSON-RPC tools/call for memory_erasure_certificate with Bearer auth
+    next_response["status_code"] = 200
+    next_response["body"] = {
+        "request_id": "erase_http_1",
+        "valid": True,
+        "tampered": False,
+        "verified_zero_residue": True,
+        "signature_algorithm": "hmac-sha256",
+        "signing_key_id": "erasure-hmac-v1",
+        "reason": "ok",
+    }
+    http_app = mcp_server_mod.build_streamable_http_app(
+        cfg,
+        client_factory=client_factory,
+        stateless_http=True,
+        json_response=True,
+    )
+    async with http_app.router.lifespan_context(http_app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=http_app),
+            base_url="http://127.0.0.1:8766",
+        ) as http_client:
+            resp = await http_client.post(
+                "/mcp",
+                headers={
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer erasure-mcp-secret-999",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 101,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "memory_erasure_certificate",
+                        "arguments": {"request_id": "erase_http_1", "verify": True},
+                    },
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            result = resp.json()["result"]
+            assert result.get("isError", False) is False
+            payload = json.loads(result["content"][0]["text"])
+            assert payload["valid"] is True
+            assert captured[-1][0] == "POST"
+            assert captured[-1][1] == "/v1/erasure-requests/erase_http_1:verify"
+

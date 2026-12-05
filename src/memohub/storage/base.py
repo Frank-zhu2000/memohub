@@ -14,6 +14,7 @@ from memohub.models import (
     AclEntry,
     ColdArchiveBlob,
     EntityRecord,
+    ErasureRequestRecord,
     ExtractStatus,
     MemoryItem,
     MemoryLink,
@@ -891,3 +892,43 @@ class StorageRepository(ABC):
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> list[ColdArchiveBlob]:
         """List archive blobs slated for deletion when eval_subject_erase_access authorizes."""
+
+    @abstractmethod
+    async def preview_subject_erasure(
+        self, ctx: RequestContext, space_id: str | None, subject_id: str
+    ) -> dict[str, int]:
+        """Pure read-only preview of row counts that cascade_erase_subject would delete."""
+
+    @abstractmethod
+    async def verify_subject_erasure_residue(
+        self, ctx: RequestContext, space_id: str | None, subject_id: str
+    ) -> dict[str, int]:
+        """Independent read-only post-scan verifying zero remaining rows across all 13 tables."""
+
+    @abstractmethod
+    async def list_active_subject_key_ids(
+        self, ctx: RequestContext, subject_id: str
+    ) -> list[str]:
+        """List active subject_keys IDs for (ctx.tenant_id, subject_id) via subject_id_hash."""
+
+    @abstractmethod
+    async def save_erasure_request(
+        self, ctx: RequestContext, record: ErasureRequestRecord
+    ) -> ErasureRequestRecord:
+        """Persist an immutable zero-PII erasure_requests audit & certificate row."""
+
+    @abstractmethod
+    async def get_erasure_request(
+        self, ctx: RequestContext, request_id: str
+    ) -> ErasureRequestRecord | None:
+        """Fetch an erasure_requests record enforcing SQL-pushed tenant & caller visibility."""
+
+    @abstractmethod
+    async def list_erasure_requests(
+        self,
+        ctx: RequestContext,
+        *,
+        space_id: str | None = None,
+        limit: int = 50,
+    ) -> list[ErasureRequestRecord]:
+        """List visible erasure_requests ordered by created_at DESC, id DESC."""

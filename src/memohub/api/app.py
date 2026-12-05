@@ -35,8 +35,13 @@ from memohub.models import (
     ArchiveResponse,
     BusinessEventRequest,
     BusinessEventResponse,
+    CertificateVerifyResponse,
     DreamRequest,
     DreamResponse,
+    ErasureExecuteRequest,
+    ErasureExecuteResponse,
+    ErasureRequestListResponse,
+    ErasureRequestRecord,
     GraphQueryResponse,
     MdSyncRequest,
     MdSyncResponse,
@@ -345,6 +350,10 @@ class EraseSubjectResponse(BaseModel):
     erased: dict[str, int] = Field(
         description="Per-store deletion counts across DB tables and Personal Markdown files."
     )
+    dry_run: bool = Field(
+        default=False,
+        description="True when returned from a read-only zero-side-effect dry_run preview.",
+    )
 
 
 class ErrorResponse(BaseModel):
@@ -413,7 +422,8 @@ _ERR_502: dict[str, Any] = {
 _ERR_503: dict[str, Any] = {
     "model": ErrorResponse,
     "description": (
-        "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, or S3 configuration."
+        "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, S3, or erasure "
+        "certificate signing configuration."
     ),
 }
 
@@ -1265,18 +1275,134 @@ async def archive_space_sources(
     summary="Cascade erase subject memories (GDPR/compliance)",
     description=(
         "Transactionally erase all L0 sources, L1 facts, vector rows, FTS entries, provenance, "
-        "revisions, dual-layer profile, and Personal Markdown files for `subject_id`."
+        "revisions, dual-layer profile, cold archive blobs, subject DEKs, and Personal Markdown "
+        "files for `subject_id`. Pass `dry_run=true` for a read-only zero-side-effect preview."
     ),
-    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422},
+    responses={
+        401: _ERR_401,
+        403: _ERR_403,
+        422: _ERR_422,
+        502: _ERR_502,
+        503: _ERR_503,
+    },
 )
 async def erase_subject(
     subject_id: str,
     engine: EngineDep,
     ctx: ContextDep,
     space_id: Annotated[str | None, Query()] = None,
+    dry_run: Annotated[bool, Query()] = False,
 ) -> EraseSubjectResponse:
+    if dry_run:
+        preview = await engine.preview_erasure(ctx, space_id, subject_id)
+        return EraseSubjectResponse(
+            subject_id=subject_id,
+            erased={
+                **preview.db_counts,
+                "s3_archive_objects": preview.s3_archive_objects,
+                "redis_cache_keys": preview.redis_cache_keys,
+                "md_files": preview.md_files,
+            },
+            dry_run=True,
+        )
     counts = await engine.erase_subject(ctx, space_id, subject_id)
-    return EraseSubjectResponse(subject_id=subject_id, erased=counts)
+    return EraseSubjectResponse(subject_id=subject_id, erased=counts, dry_run=False)
+
+
+@app.post(
+    "/v1/subjects/{subject_id}/erasure",
+    tags=["governance"],
+    response_model=ErasureExecuteResponse,
+    summary="Preview or execute Right-to-be-Forgotten erasure with deletion certificate",
+    description=(
+        "When `dry_run=true`, returns a read-only zero-side-effect `ErasureImpactPreview` across "
+        "all 13 subject tables, derived `L2_observation`s, S3 archive objects, active `DEK`s, "
+        "Redis cache keys, and Personal `.md` files. When `dry_run=false`, validates signing key "
+        "readiness before any mutation, executes full cascade erasure + subject `DEK` "
+        "crypto-shredding, runs an independent zero-residue post-scan across DB/Redis/S3/`.md`, "
+        "and persists an immutable zero-PII `HMAC-SHA256` signed `DeletionCertificate`."
+    ),
+    responses={
+        401: _ERR_401,
+        403: _ERR_403,
+        422: _ERR_422,
+        502: _ERR_502,
+        503: _ERR_503,
+    },
+)
+async def execute_subject_erasure(
+    subject_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    body: Annotated[ErasureExecuteRequest, Body(default_factory=ErasureExecuteRequest)],
+) -> ErasureExecuteResponse:
+    return await engine.execute_erasure(ctx, subject_id, body)
+
+
+@app.get(
+    "/v1/erasure-requests",
+    tags=["governance"],
+    response_model=ErasureRequestListResponse,
+    summary="List caller-visible erasure audit requests and deletion certificates",
+    description=(
+        "List immutable zero-PII `erasure_requests` records visible to the caller "
+        "(SQL-isolated by tenant plus `admin` role, `requested_by`, or `subject_id_hash`)."
+    ),
+    responses={401: _ERR_401, 422: _ERR_422},
+)
+async def list_erasure_requests(
+    engine: EngineDep,
+    ctx: ContextDep,
+    space_id: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+) -> ErasureRequestListResponse:
+    records = await engine.list_erasure_requests(ctx, space_id=space_id, limit=limit)
+    return ErasureRequestListResponse(requests=records)
+
+
+@app.get(
+    "/v1/erasure-requests/{request_id}",
+    tags=["governance"],
+    response_model=ErasureRequestRecord,
+    summary="Get a single erasure audit request and deletion certificate",
+    description=(
+        "Fetch a persisted zero-PII `ErasureRequestRecord` if visible to the caller; "
+        "missing, cross-tenant, or unauthorized records return HTTP 404."
+    ),
+    responses={401: _ERR_401, 404: _ERR_404},
+)
+async def get_erasure_request(
+    request_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> ErasureRequestRecord:
+    record = await engine.get_erasure_request(ctx, request_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Erasure request not found")
+    return record
+
+
+@app.post(
+    "/v1/erasure-requests/{request_id}:verify",
+    tags=["governance"],
+    response_model=CertificateVerifyResponse,
+    summary="Verify HMAC-SHA256 signature and tamper integrity of a deletion certificate",
+    description=(
+        "Run constant-time SHA-256 + `HMAC-SHA256` signature and DB-column cross-consistency "
+        "verification on a persisted deletion certificate, flagging any tamper with "
+        "`tampered=true`. Returns HTTP 404 if missing or invisible to the caller."
+    ),
+    responses={401: _ERR_401, 404: _ERR_404},
+)
+async def verify_erasure_certificate(
+    request_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> CertificateVerifyResponse:
+    result = await engine.verify_erasure_certificate(ctx, request_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Erasure request not found")
+    return result
 
 
 def _custom_openapi() -> dict[str, Any]:

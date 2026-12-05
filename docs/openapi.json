@@ -270,6 +270,50 @@
         "title": "BusinessEventResponse",
         "type": "object"
       },
+      "CertificateVerifyResponse": {
+        "description": "Verification result returned by POST /v1/erasure-requests/{request_id}:verify.",
+        "properties": {
+          "reason": {
+            "default": "",
+            "title": "Reason",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "signature_algorithm": {
+            "title": "Signature Algorithm",
+            "type": "string"
+          },
+          "signing_key_id": {
+            "title": "Signing Key Id",
+            "type": "string"
+          },
+          "tampered": {
+            "title": "Tampered",
+            "type": "boolean"
+          },
+          "valid": {
+            "title": "Valid",
+            "type": "boolean"
+          },
+          "verified_zero_residue": {
+            "title": "Verified Zero Residue",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "request_id",
+          "valid",
+          "tampered",
+          "verified_zero_residue",
+          "signature_algorithm",
+          "signing_key_id"
+        ],
+        "title": "CertificateVerifyResponse",
+        "type": "object"
+      },
       "ConflictErrorResponse": {
         "properties": {
           "actual_version": {
@@ -306,6 +350,103 @@
           "detail"
         ],
         "title": "ConflictErrorResponse",
+        "type": "object"
+      },
+      "DeletionCertificate": {
+        "description": "Tamper-evident HMAC-SHA256 signed Right-to-be-Forgotten compliance certificate (zero PII).",
+        "properties": {
+          "certificate_sha256": {
+            "default": "",
+            "title": "Certificate Sha256",
+            "type": "string"
+          },
+          "destroyed_key_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Destroyed Key Ids",
+            "type": "array"
+          },
+          "erased_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Erased Counts",
+            "type": "object"
+          },
+          "issued_at": {
+            "format": "date-time",
+            "title": "Issued At",
+            "type": "string"
+          },
+          "key_destroyed": {
+            "default": false,
+            "title": "Key Destroyed",
+            "type": "boolean"
+          },
+          "post_scan": {
+            "$ref": "#/components/schemas/PostScanVerificationResult"
+          },
+          "reason": {
+            "default": "",
+            "title": "Reason",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "requested_by": {
+            "title": "Requested By",
+            "type": "string"
+          },
+          "signature": {
+            "default": "",
+            "title": "Signature",
+            "type": "string"
+          },
+          "signature_algorithm": {
+            "default": "hmac-sha256",
+            "title": "Signature Algorithm",
+            "type": "string"
+          },
+          "signing_key_id": {
+            "default": "erasure-hmac-v1",
+            "title": "Signing Key Id",
+            "type": "string"
+          },
+          "space_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Space Id"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ErasureStatus",
+            "default": "completed"
+          },
+          "subject_id_hash": {
+            "title": "Subject Id Hash",
+            "type": "string"
+          },
+          "tenant_id": {
+            "title": "Tenant Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "tenant_id",
+          "subject_id_hash",
+          "requested_by",
+          "post_scan"
+        ],
+        "title": "DeletionCertificate",
         "type": "object"
       },
       "DreamBucketSummary": {
@@ -541,6 +682,12 @@
       },
       "EraseSubjectResponse": {
         "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "True when returned from a read-only zero-side-effect dry_run preview.",
+            "title": "Dry Run",
+            "type": "boolean"
+          },
           "erased": {
             "additionalProperties": {
               "type": "integer"
@@ -561,6 +708,294 @@
         ],
         "title": "EraseSubjectResponse",
         "type": "object"
+      },
+      "ErasureExecuteRequest": {
+        "description": "Request body for POST /v1/subjects/{subject_id}/erasure.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "title": "Dry Run",
+            "type": "boolean"
+          },
+          "reason": {
+            "default": "",
+            "maxLength": 500,
+            "title": "Reason",
+            "type": "string"
+          },
+          "space_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Space Id"
+          }
+        },
+        "title": "ErasureExecuteRequest",
+        "type": "object"
+      },
+      "ErasureExecuteResponse": {
+        "description": "Response returned by POST /v1/subjects/{subject_id}/erasure.",
+        "properties": {
+          "certificate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeletionCertificate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dry_run": {
+            "title": "Dry Run",
+            "type": "boolean"
+          },
+          "erased": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Erased"
+          },
+          "post_scan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PostScanVerificationResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "preview": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErasureImpactPreview"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          },
+          "space_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Space Id"
+          },
+          "subject_id_hash": {
+            "title": "Subject Id Hash",
+            "type": "string"
+          }
+        },
+        "required": [
+          "dry_run",
+          "subject_id_hash"
+        ],
+        "title": "ErasureExecuteResponse",
+        "type": "object"
+      },
+      "ErasureImpactPreview": {
+        "description": "Read-only zero-side-effect preview of records/objects affected by subject erasure.",
+        "properties": {
+          "active_subject_keys": {
+            "default": 0,
+            "title": "Active Subject Keys",
+            "type": "integer"
+          },
+          "db_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Db Counts",
+            "type": "object"
+          },
+          "md_files": {
+            "default": 0,
+            "title": "Md Files",
+            "type": "integer"
+          },
+          "redis_cache_keys": {
+            "default": 0,
+            "title": "Redis Cache Keys",
+            "type": "integer"
+          },
+          "s3_archive_objects": {
+            "default": 0,
+            "title": "S3 Archive Objects",
+            "type": "integer"
+          },
+          "space_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Space Id"
+          },
+          "subject_id_hash": {
+            "title": "Subject Id Hash",
+            "type": "string"
+          },
+          "total_affected": {
+            "default": 0,
+            "title": "Total Affected",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "subject_id_hash"
+        ],
+        "title": "ErasureImpactPreview",
+        "type": "object"
+      },
+      "ErasureRequestListResponse": {
+        "description": "List response for GET /v1/erasure-requests.",
+        "properties": {
+          "requests": {
+            "items": {
+              "$ref": "#/components/schemas/ErasureRequestRecord"
+            },
+            "title": "Requests",
+            "type": "array"
+          }
+        },
+        "title": "ErasureRequestListResponse",
+        "type": "object"
+      },
+      "ErasureRequestRecord": {
+        "description": "Persisted immutable audit row in erasure_requests (zero plaintext subject_id).",
+        "properties": {
+          "certificate": {
+            "additionalProperties": true,
+            "title": "Certificate",
+            "type": "object"
+          },
+          "certificate_sha256": {
+            "title": "Certificate Sha256",
+            "type": "string"
+          },
+          "completed_at": {
+            "format": "date-time",
+            "title": "Completed At",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "destroyed_key_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Destroyed Key Ids",
+            "type": "array"
+          },
+          "erased_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Erased Counts",
+            "type": "object"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "post_scan": {
+            "$ref": "#/components/schemas/PostScanVerificationResult"
+          },
+          "reason": {
+            "default": "",
+            "title": "Reason",
+            "type": "string"
+          },
+          "requested_by": {
+            "title": "Requested By",
+            "type": "string"
+          },
+          "signature": {
+            "title": "Signature",
+            "type": "string"
+          },
+          "signature_algorithm": {
+            "default": "hmac-sha256",
+            "title": "Signature Algorithm",
+            "type": "string"
+          },
+          "signing_key_id": {
+            "default": "erasure-hmac-v1",
+            "title": "Signing Key Id",
+            "type": "string"
+          },
+          "space_id": {
+            "default": "",
+            "title": "Space Id",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ErasureStatus",
+            "default": "completed"
+          },
+          "subject_id_hash": {
+            "title": "Subject Id Hash",
+            "type": "string"
+          },
+          "tenant_id": {
+            "title": "Tenant Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tenant_id",
+          "subject_id_hash",
+          "requested_by",
+          "post_scan",
+          "certificate_sha256",
+          "signature"
+        ],
+        "title": "ErasureRequestRecord",
+        "type": "object"
+      },
+      "ErasureStatus": {
+        "enum": [
+          "completed",
+          "failed"
+        ],
+        "title": "ErasureStatus",
+        "type": "string"
       },
       "ErrorResponse": {
         "properties": {
@@ -2160,6 +2595,55 @@
         ],
         "title": "MemoryStatus",
         "type": "string"
+      },
+      "PostScanVerificationResult": {
+        "description": "Independent post-erasure zero-residue scan report across all storage layers.",
+        "properties": {
+          "active_subject_keys_residue": {
+            "default": 0,
+            "title": "Active Subject Keys Residue",
+            "type": "integer"
+          },
+          "db_residue": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Db Residue",
+            "type": "object"
+          },
+          "md_files_residue": {
+            "default": 0,
+            "title": "Md Files Residue",
+            "type": "integer"
+          },
+          "redis_cache_keys_residue": {
+            "default": 0,
+            "title": "Redis Cache Keys Residue",
+            "type": "integer"
+          },
+          "s3_archive_objects_residue": {
+            "default": 0,
+            "title": "S3 Archive Objects Residue",
+            "type": "integer"
+          },
+          "scanned_at": {
+            "format": "date-time",
+            "title": "Scanned At",
+            "type": "string"
+          },
+          "total_residue": {
+            "default": 0,
+            "title": "Total Residue",
+            "type": "integer"
+          },
+          "verified_zero": {
+            "default": false,
+            "title": "Verified Zero",
+            "type": "boolean"
+          }
+        },
+        "title": "PostScanVerificationResult",
+        "type": "object"
       },
       "ProfileUpdateRequest": {
         "properties": {
@@ -4845,6 +5329,309 @@
         ]
       }
     },
+    "/v1/erasure-requests": {
+      "get": {
+        "description": "List immutable zero-PII `erasure_requests` records visible to the caller (SQL-isolated by tenant plus `admin` role, `requested_by`, or `subject_id_hash`).",
+        "operationId": "list_erasure_requests_v1_erasure_requests_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "space_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Space Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErasureRequestListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List caller-visible erasure audit requests and deletion certificates",
+        "tags": [
+          "governance"
+        ]
+      }
+    },
+    "/v1/erasure-requests/{request_id}": {
+      "get": {
+        "description": "Fetch a persisted zero-PII `ErasureRequestRecord` if visible to the caller; missing, cross-tenant, or unauthorized records return HTTP 404.",
+        "operationId": "get_erasure_request_v1_erasure_requests__request_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErasureRequestRecord"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target memory item not found or invisible under caller ACL."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Get a single erasure audit request and deletion certificate",
+        "tags": [
+          "governance"
+        ]
+      }
+    },
+    "/v1/erasure-requests/{request_id}:verify": {
+      "post": {
+        "description": "Run constant-time SHA-256 + `HMAC-SHA256` signature and DB-column cross-consistency verification on a persisted deletion certificate, flagging any tamper with `tampered=true`. Returns HTTP 404 if missing or invisible to the caller.",
+        "operationId": "verify_erasure_certificate_v1_erasure_requests__request_id__verify_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CertificateVerifyResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target memory item not found or invisible under caller ACL."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Verify HMAC-SHA256 signature and tamper integrity of a deletion certificate",
+        "tags": [
+          "governance"
+        ]
+      }
+    },
     "/v1/memories/{memory_id}": {
       "get": {
         "description": "Fetch a single non-deleted memory item enforcing tenant isolation and four-tier ACL.",
@@ -5675,7 +6462,7 @@
                 }
               }
             },
-            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, or S3 configuration."
+            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, S3, or erasure certificate signing configuration."
           }
         },
         "security": [
@@ -5900,7 +6687,7 @@
                 }
               }
             },
-            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, or S3 configuration."
+            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, S3, or erasure certificate signing configuration."
           }
         },
         "security": [
@@ -6544,7 +7331,7 @@
                 }
               }
             },
-            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, or S3 configuration."
+            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, S3, or erasure certificate signing configuration."
           }
         },
         "security": [
@@ -6682,7 +7469,7 @@
                 }
               }
             },
-            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, or S3 configuration."
+            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, S3, or erasure certificate signing configuration."
           }
         },
         "security": [
@@ -7305,7 +8092,7 @@
                 }
               }
             },
-            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, or S3 configuration."
+            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, S3, or erasure certificate signing configuration."
           }
         },
         "security": [
@@ -8291,7 +9078,7 @@
     },
     "/v1/subjects/{subject_id}/erasure": {
       "delete": {
-        "description": "Transactionally erase all L0 sources, L1 facts, vector rows, FTS entries, provenance, revisions, dual-layer profile, and Personal Markdown files for `subject_id`.",
+        "description": "Transactionally erase all L0 sources, L1 facts, vector rows, FTS entries, provenance, revisions, dual-layer profile, cold archive blobs, subject DEKs, and Personal Markdown files for `subject_id`. Pass `dry_run=true` for a read-only zero-side-effect preview.",
         "operationId": "erase_subject_v1_subjects__subject_id__erasure_delete",
         "parameters": [
           {
@@ -8317,6 +9104,16 @@
                 }
               ],
               "title": "Space Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "dry_run",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Dry Run",
+              "type": "boolean"
             }
           },
           {
@@ -8390,6 +9187,26 @@
               }
             },
             "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Cold archive object storage error or cryptographic integrity check failure."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, S3, or erasure certificate signing configuration."
           }
         },
         "security": [
@@ -8398,6 +9215,131 @@
           }
         ],
         "summary": "Cascade erase subject memories (GDPR/compliance)",
+        "tags": [
+          "governance"
+        ]
+      },
+      "post": {
+        "description": "When `dry_run=true`, returns a read-only zero-side-effect `ErasureImpactPreview` across all 13 subject tables, derived `L2_observation`s, S3 archive objects, active `DEK`s, Redis cache keys, and Personal `.md` files. When `dry_run=false`, validates signing key readiness before any mutation, executes full cascade erasure + subject `DEK` crypto-shredding, runs an independent zero-residue post-scan across DB/Redis/S3/`.md`, and persists an immutable zero-PII `HMAC-SHA256` signed `DeletionCertificate`.",
+        "operationId": "execute_subject_erasure_v1_subjects__subject_id__erasure_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "subject_id",
+            "required": true,
+            "schema": {
+              "title": "Subject Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ErasureExecuteRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErasureExecuteResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Cold archive object storage error or cryptographic integrity check failure."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, S3, or erasure certificate signing configuration."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Preview or execute Right-to-be-Forgotten erasure with deletion certificate",
         "tags": [
           "governance"
         ]

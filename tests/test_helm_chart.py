@@ -93,7 +93,7 @@ def _assert_python_container_security(container: dict[str, Any], *, name: str) -
 
 
 def test_helm_chart_metadata_zero_external_subcharts_and_required_templates() -> None:
-    """Chart.yaml is apiVersion v2, version 0.9.0, appVersion matching package, zero subcharts."""
+    """Chart.yaml is apiVersion v2, version/appVersion matching package 1.0.0, zero subcharts."""
     chart_yaml = CHART_DIR / "Chart.yaml"
     assert chart_yaml.is_file(), f"Missing {chart_yaml}"
     doc = yaml.safe_load(chart_yaml.read_text(encoding="utf-8"))
@@ -101,7 +101,7 @@ def test_helm_chart_metadata_zero_external_subcharts_and_required_templates() ->
     assert doc["apiVersion"] == "v2"
     assert doc["name"] == "memohub"
     assert doc["type"] == "application"
-    assert str(doc["version"]) == "0.9.0"
+    assert str(doc["version"]) == __version__
     assert str(doc["appVersion"]) == __version__
     assert not doc.get("dependencies"), "Chart.yaml MUST declare zero external subchart deps"
     assert not (CHART_DIR / "Chart.lock").exists()

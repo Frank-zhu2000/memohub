@@ -99,11 +99,12 @@ def find_thin_shell_violations(
 
 
 def test_all_thin_shells_obey_ast_boundaries_including_redis() -> None:
-    """Every thin shell (MCP, Proxy, Adapters, CLI, compat_mem0, Hooks) forbids core/DB/redis."""
+    """Every thin shell (MCP, Proxy, Adapters, Console, CLI, compat_mem0, Hooks) forbids core/DB."""
     for shell_dir, extra_forbidden in (
         (REPO_ROOT / "src" / "memohub" / "mcp_server", ()),
         (REPO_ROOT / "src" / "memohub" / "proxy", ()),
         (REPO_ROOT / "src" / "memohub" / "adapters", ("agentscope",)),
+        (REPO_ROOT / "src" / "memohub" / "console", ("memohub.api", "memohub.models")),
     ):
         py_files = sorted(shell_dir.rglob("*.py"))
         assert py_files, f"Expected thin-shell Python files under {shell_dir}"

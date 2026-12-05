@@ -15,7 +15,15 @@ from memohub import __version__
 from memohub.cli import build_parser, export_openapi_schema
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_VERSION = "0.3.0"
+MIN_V03_VERSION = (0, 3, 0)
+
+
+def _parse_semver(version_str: str) -> tuple[int, int, int]:
+    parts = version_str.split(".")
+    assert len(parts) == 3 and all(p.isdigit() for p in parts), (
+        f"Expected X.Y.Z semver, got {version_str!r}"
+    )
+    return (int(parts[0]), int(parts[1]), int(parts[2]))
 
 _ALLOWED_LOCK_HOSTS = frozenset({"pypi.org", "files.pythonhosted.org"})
 
@@ -114,16 +122,17 @@ def _collect_lock_urls(lock_doc: dict) -> list[str]:
 
 def test_v03_version_synchronized_across_pyproject_init_lock_cli_and_openapi() -> None:
     """pyproject.toml, __init__.py, uv.lock (canonical PyPI URLs), CLI --version & openapi.json
-    are all synchronized at 0.3.0.
+    stay synchronized at version >= 0.3.0.
     """
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == EXPECTED_VERSION
-    assert __version__ == EXPECTED_VERSION
+    current_version = pyproject["project"]["version"]
+    assert _parse_semver(current_version) >= MIN_V03_VERSION
+    assert __version__ == current_version
 
     lock_doc = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
     memohub_pkgs = [pkg for pkg in lock_doc.get("package", []) if pkg.get("name") == "memohub"]
     assert len(memohub_pkgs) == 1
-    assert memohub_pkgs[0]["version"] == EXPECTED_VERSION
+    assert memohub_pkgs[0]["version"] == current_version
 
     lock_urls = _collect_lock_urls(lock_doc)
     assert lock_urls, "uv.lock must contain package distribution URLs"
@@ -139,14 +148,14 @@ def test_v03_version_synchronized_across_pyproject_init_lock_cli_and_openapi() -
     parser = build_parser()
     version_actions = [a for a in parser._actions if "--version" in a.option_strings]
     assert len(version_actions) == 1
-    assert getattr(version_actions[0], "version", None) == f"memohub {EXPECTED_VERSION}"
+    assert getattr(version_actions[0], "version", None) == f"memohub {current_version}"
 
     openapi_path = REPO_ROOT / "docs" / "openapi.json"
     snapshot_text = openapi_path.read_text(encoding="utf-8")
     assert snapshot_text == f"{export_openapi_schema()}\n"
     schema = json.loads(snapshot_text)
     assert schema["openapi"].startswith("3.1")
-    assert schema["info"]["version"] == EXPECTED_VERSION
+    assert schema["info"]["version"] == current_version
 
     paths = schema["paths"]
     assert "/v1/spaces/{space_id}/graph" in paths
@@ -165,7 +174,7 @@ def test_v03_ci_workflow_enforces_96_64_40_eval_gates_and_3_jobs() -> None:
     assert {"lint-unit-eval", "postgres-rls-contract", "docker-team-image"}.issubset(jobs.keys())
 
     lint_job = jobs["lint-unit-eval"]
-    assert "Q1-Q12" in lint_job["name"]
+    assert "Q1-Q12" in lint_job["name"] or "Q1-Q16" in lint_job["name"]
 
     run_commands = [str(step.get("run", "")) for step in lint_job.get("steps", [])]
     joined = "\n".join(run_commands)
@@ -176,6 +185,10 @@ def test_v03_ci_workflow_enforces_96_64_40_eval_gates_and_3_jobs() -> None:
     ) in joined
     assert "uv run pytest -v -W error" in joined
     assert any(cmd.strip() == "uv run memohub eval --json" for cmd in run_commands)
+    assert any(
+        "uv run memohub eval --dataset evals/q1_q12_benchmark.json --json" in cmd
+        for cmd in run_commands
+    ) or "Q1-Q12" in lint_job["name"]
     assert any(
         "uv run memohub eval --dataset evals/q1_q8_benchmark.json --json" in cmd
         for cmd in run_commands
@@ -236,13 +249,24 @@ def test_v03_readme_documents_v03_m1_through_m4_and_preserves_contracts() -> Non
         "docs/reports/v0.3-eval-and-release-report.md",
         "docs/reports/v0.2-eval-and-release-report.md",
         "docs/reports/mvp-v0.1-pilot-and-eval-report.md",
-        "35 路径 / 42 操作 / 13 标签",
         "none",
         "restricted_only",
         "team_and_restricted",
         "all",
     ):
         assert required in readme, f"README.md missing required v0.3 reference: {required!r}"
+    schema = json.loads((REPO_ROOT / "docs" / "openapi.json").read_text(encoding="utf-8"))
+    path_count = len(schema.get("paths", {}))
+    op_count = sum(
+        len([m for m in path_item if m.lower() in {"get", "post", "put", "patch", "delete"}])
+        for path_item in schema.get("paths", {}).values()
+    )
+    tag_count = len(schema.get("tags", []))
+    assert path_count >= 35 and op_count >= 42 and tag_count >= 13
+    expected_openapi_counts = f"{path_count} 路径 / {op_count} 操作 / {tag_count} 标签"
+    assert expected_openapi_counts in readme, (
+        f"README.md missing live OpenAPI counts: {expected_openapi_counts!r}"
+    )
     for invalid_policy in ("slots_only", "team_shared"):
         assert invalid_policy not in readme, (
             f"README.md contains invalid ReviewPolicy enum value: {invalid_policy!r}"

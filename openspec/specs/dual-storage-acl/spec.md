@@ -7,11 +7,11 @@
 ## Requirements
 
 ### Requirement: 同核双模存储与多文件顺序迁移
-系统 SHALL 通过统一的 `StorageRepository` 抽象接口同时支持 Personal 模式（`SQLite + sqlite-vec + jieba FTS5`）与 Team/Infra 模式（`PostgreSQL 16 + pgvector + GIN FTS`），并在初始化时按文件名顺序执行 `migrations/{sqlite,postgres}/*.sql`（包含 `001_init.sql` 至 `006_v10_erasure_requests.sql`）。中文全文检索 MUST 统一在 Python 层通过 `jieba` 生成空格分隔的 `fts_tokens`，禁止强绑自定义编译的 `pg_jieba`。
+系统 SHALL 通过统一的 `StorageRepository` 抽象接口同时支持 Personal 模式（`SQLite + sqlite-vec + jieba FTS5`）与 Team/Infra 模式（`PostgreSQL 16 + pgvector + GIN FTS`），并在初始化时按文件名顺序执行 `migrations/{sqlite,postgres}/*.sql`（包含 `001_init.sql` 至 `007_v10_quotas_and_ledger.sql`）。中文全文检索 MUST 统一在 Python 层通过 `jieba` 生成空格分隔的 `fts_tokens`，禁止强绑自定义编译的 `pg_jieba`。
 
 #### Scenario: SQLite 与 PostgreSQL 启动迁移双库同构
 - **WHEN** `SqliteRepository.init_schema()` 或 `PostgresRepository.init_schema()` 被调用
-- **THEN** 系统 MUST 顺序执行所有迁移文件，创建核心 7 表、`memory_slots`、`review_queue`、轻图 2 表、冷热分层 2 表及 `erasure_requests` 共 14 张业务表与对应索引
+- **THEN** 系统 MUST 顺序执行所有迁移文件，创建核心 7 表、`memory_slots`、`review_queue`、轻图 2 表、冷热分层 2 表、`erasure_requests` 及配额账本 2 表（`tenant_quotas`、`usage_ledger`）共 16 张业务表与对应索引
 
 #### Scenario: 双模延迟加载依赖隔离
 - **WHEN** 系统在 Personal 模式下运行（未安装 `psycopg`/`pgvector`/`redis`）或在 Team 模式下运行（未安装 `sqlite-vec`）
@@ -32,6 +32,10 @@
 #### Scenario: SQLite 与 PostgreSQL 顺序执行至 006_v10_erasure_requests 迁移
 - **WHEN** 双库初始化运行全部迁移脚本至 `006_v10_erasure_requests.sql`
 - **THEN** PostgreSQL MUST 为第 14 张表 `erasure_requests` 开启 `ENABLE ROW LEVEL SECURITY` 与 `FORCE ROW LEVEL SECURITY`（策略名 `erasure_requests_tenant_isolation`），表结构零明文 `subject_id` 字段且跨租户查询零泄露
+
+#### Scenario: SQLite 与 PostgreSQL 顺序执行至 007_v10_quotas_and_ledger 迁移
+- **WHEN** 双库初始化运行全部迁移脚本至 `007_v10_quotas_and_ledger.sql`
+- **THEN** PostgreSQL MUST 为 `tenant_quotas` 与 `usage_ledger` 开启 `ENABLE ROW LEVEL SECURITY` 与 `FORCE ROW LEVEL SECURITY`（共 16 张租户隔离表），并建立租户时间/操作/空间对称聚合索引
 
 ### Requirement: 租户隔离与 PostgreSQL FORCE RLS 双保险
 系统 MUST 在所有读写查询的 SQL `WHERE` 子句中强制绑定 `tenant_id = ctx.tenant_id`，且 PostgreSQL 所有业务表 MUST 开启 `ENABLE ROW LEVEL SECURITY` 与 `FORCE ROW LEVEL SECURITY`（基于 `current_setting('app.tenant_id', true)`），每次事务访问前 MUST 执行 `SELECT set_config('app.tenant_id', %s, true)`。

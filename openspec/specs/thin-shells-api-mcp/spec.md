@@ -18,7 +18,7 @@
 - **THEN** 所有新增 Python 薄壳文件 MUST 零命中 `memohub.core`/`memohub.storage`/DB/Redis 驱动导入且零 `.repo` 访问
 
 ### Requirement: REST API、Mem0 兼容层与 OpenAPI 快照同步
-系统 SHALL 提供完整类型化的 `/v1/*` REST API（含健康检查、读写、画像、URI、治理/ACL/冷归档/被遗忘权 `POST /v1/subjects/{subject_id}/erasure` 与删除证书 `/v1/erasure-requests*`、Personal `.md` 同步、槽位、事件、审批、轻图、Dream 与 Reflect）及 `/compat/mem0/*` 端点。`/v1/*` 路由 MUST 声明 `BearerAuth` 与 `401` 响应，所有 2xx 响应具备类型化 Schema，且 `docs/openapi.json` MUST 与实时 `app.openapi()` 字节级一致。
+系统 SHALL 提供完整类型化的 `/v1/*` REST API（含健康检查、读写、画像、URI、治理/ACL/冷归档/被遗忘权证书/租户配额 `/v1/tenants/{tenant_id}/quotas` 与成本账单 `/v1/tenants/{tenant_id}/usage`、槽位、事件、审批、轻图、Dream 与 Reflect）、受鉴权 `/metrics` 及 `/compat/mem0/*` 端点。`/v1/*` 路由 MUST 声明 `BearerAuth` 与 `401` 响应，所有 2xx 响应具备类型化 Schema，且 `docs/openapi.json` MUST 与实时 `app.openapi()` 字节级一致。
 
 #### Scenario: OpenAPI 快照与实时应用严格同步
 - **WHEN** 运行 `test_openapi_schema_completeness_and_checked_in_snapshot_sync`
@@ -47,6 +47,10 @@
 #### Scenario: 新增被遗忘权与删除证书核验端点满足 OpenAPI 完整性与快照同步门禁
 - **WHEN** 校验 OpenAPI Schema 中的 `governance` 标签与被遗忘权证书路径
 - **THEN** `docs/openapi.json` MUST 包含 `POST /v1/subjects/{subject_id}/erasure`、`GET /v1/erasure-requests`、`GET /v1/erasure-requests/{request_id}` 与 `POST /v1/erasure-requests/{request_id}:verify` 及类型化响应 Schema，并与实时 `app.openapi()` 字节级一致
+
+#### Scenario: 新增租户配额、成本账单与 /metrics 端点满足 OpenAPI 同步门禁
+- **WHEN** 校验 OpenAPI Schema 中的租户配额、成本账单与 `/metrics` 路径
+- **THEN** `docs/openapi.json` MUST 包含 `GET/PUT /v1/tenants/{tenant_id}/quotas`、`GET /v1/tenants/{tenant_id}/usage` 与 `GET /metrics` 及完整响应 Schema，并与实时 `app.openapi()` 字节级一致
 
 ### Requirement: MCP 工具薄壳与 SKILL.md 参数零漂移
 `src/memohub/mcp_server/server.py` SHALL 通过纯 HTTP 转发注册 11 个 MCP 工具：`memory_profile`、`memory_recall`、`memory_retain`、`memory_browse`、`memory_forget`（支持 `dry_run` 与 `issue_certificate`）、`memory_slot_get`、`memory_slot_set`、`memory_review_list`、`memory_review_decide`、`memory_reflect`、`memory_erasure_certificate`，严格遵守薄壳 AST 边界；`packages/agent-plugin/skills/memohub-memory/SKILL.md` MUST 记录全部 11 个工具及全部输入参数名。

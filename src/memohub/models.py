@@ -1,6 +1,7 @@
 """Core domain models: bi-temporal facts, dual-layer profiles, 4-tier ACL, mem:// URI."""
 
 import hashlib
+import re
 import unicodedata
 import uuid
 from datetime import UTC, datetime
@@ -11,6 +12,19 @@ from pydantic import BaseModel, Field, field_validator
 
 MAX_ENTITY_TAGS = 5
 MAX_TAG_LENGTH = 64
+_MENTAL_MODEL_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def normalize_mental_model_slug(raw: str) -> str:
+    """Validate and normalize a Mental Model slug (lowercase [a-z0-9][a-z0-9_-]{0,63})."""
+    if not isinstance(raw, str):
+        raise ValueError("Mental model slug must be a string")
+    cleaned = unicodedata.normalize("NFKC", raw).strip().lower()
+    if not cleaned or not _MENTAL_MODEL_SLUG_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid mental model slug {raw!r}; expected lowercase [a-z0-9][a-z0-9_-]{{0,63}}"
+        )
+    return cleaned
 
 
 def normalize_tag(raw: str) -> str:
@@ -143,6 +157,8 @@ class LinkType(StrEnum):
     CAUSAL = "causal"
     SUPERSEDES = "supersedes"
     RELATED = "related"
+    EXTENDS = "extends"
+    DERIVES = "derives"
 
 
 class RequestContext(BaseModel):
@@ -242,16 +258,29 @@ class MemoryRevision(BaseModel):
     created_at: datetime = Field(default_factory=utc_now)
 
 
+class ExtractedRelationLink(BaseModel):
+    """Typed relation edge emitted by extraction LLM pointing to an existing `[1]..[N]` fact."""
+
+    target_index: int = Field(..., ge=1)
+    link_type: Literal["causal", "extends", "derives", "supersedes"] = "extends"
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+
+
 class ExtractedFact(BaseModel):
     text: str
     summary_l0: str = ""
     fact_type: FactType = FactType.WORLD
     uri_subpath: str = "experiences"
     valid_from: datetime | None = None
+    valid_to: datetime | None = None
     confidence: float = 0.85
     supersedes_indices: list[int] = Field(default_factory=list)
     entities: list[str] = Field(default_factory=list)
     causal_parent_indices: list[int] = Field(default_factory=list)
+    speaker_role: Literal["user", "assistant", "system"] | None = None
+    relation_links: list[ExtractedRelationLink] = Field(default_factory=list)
+    entity_types: dict[str, str] = Field(default_factory=dict)
+    entity_aliases: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class SlotProposal(BaseModel):
@@ -294,6 +323,8 @@ class RetainRequest(BaseModel):
     external_ref: str | None = None
     title: str | None = None
     media_type: str = "text/markdown"
+    supporting_context: str | None = Field(default=None, max_length=4000)
+    speaker_role: Literal["user", "assistant", "system", "tool"] | None = None
 
     @field_validator("tags")
     @classmethod
@@ -621,9 +652,34 @@ class RecallResponse(BaseModel):
     session_dedup_excluded_count: int = 0
 
 
+class SpaceOntologySpec(BaseModel):
+    """Lightweight space-level JSON ontology whitelist for entity types and relation types."""
+
+    entity_types: list[str] = Field(default_factory=list)
+    relation_types: list[str] = Field(default_factory=list)
+
+
+class ProfileTemplateSection(BaseModel):
+    """Single section in a lightweight space-level JSON profile template."""
+
+    key: str = Field(..., min_length=1, max_length=64)
+    title: str = Field(..., min_length=1, max_length=128)
+    description: str = Field(default="", max_length=500)
+
+
+class ProfileTemplateSpec(BaseModel):
+    """Lightweight JSON template rendering structure for user_profiles."""
+
+    sections: list[ProfileTemplateSection] = Field(default_factory=list)
+
+
 class SpaceConfigUpdateRequest(BaseModel):
     review_policy: ReviewPolicy | None = None
     review_require_self_approval: bool | None = None
+    extraction_guide: str | None = Field(default=None, max_length=2000)
+    ontology: SpaceOntologySpec | None = None
+    profile_template: ProfileTemplateSpec | None = None
+    conflict_invalidation_min_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class ReviewItem(BaseModel):
@@ -754,6 +810,9 @@ class ConsolidatedObservation(BaseModel):
     summary_l0: str = ""
     parent_indices: list[int] = Field(default_factory=list)
     confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+    action: Literal["create", "corroborate", "refine", "correct"] = "create"
+    target_observation_index: int | None = Field(default=None, ge=1)
+    track: Literal["observation", "procedure"] = "observation"
 
 
 class ConsolidationResult(BaseModel):
@@ -775,12 +834,19 @@ class DreamBucketSummary(BaseModel):
 
     visibility: Visibility
     owner_scope: str
+    track: Literal["observation", "procedure"] = "observation"
+    action: Literal["create", "corroborate", "refine", "correct", "none"] = "none"
     active_l1_count: int = 0
     deduped_count: int = 0
     decay_updated_count: int = 0
     observation_id: str | None = None
+    review_id: str | None = None
     status: Literal[
         "consolidated",
+        "corroborated",
+        "refined",
+        "corrected",
+        "queued_for_review",
         "skipped_idempotent",
         "skipped_below_threshold",
         "dry_run",
@@ -799,6 +865,11 @@ class DreamResponse(BaseModel):
     deduped_facts: int = 0
     decay_updated: int = 0
     observations_created: int = 0
+    observations_corroborated: int = 0
+    observations_refined: int = 0
+    observations_corrected: int = 0
+    procedures_evolved: int = 0
+    mental_models_refreshed: int = 0
     skipped_buckets: int = 0
     aborted_buckets: int = 0
     buckets: list[DreamBucketSummary] = Field(default_factory=list)
@@ -1047,6 +1118,8 @@ class UsageOperation(StrEnum):
     REFLECT = "reflect"
     EMBED = "embed"
     RERANK = "rerank"
+    COMPACT = "compact"
+    ROUTE = "route"
 
 
 class QuotaDimension(StrEnum):
@@ -1135,3 +1208,172 @@ class TenantUsageSummaryResponse(BaseModel):
     by_day: list[UsageBreakdownItem] = Field(default_factory=list)
     current_quota: TenantQuotaRecord | None = None
     current_resources: TenantResourceUsage | None = None
+
+
+class MentalModelRecord(BaseModel):
+    """Standing zero-LLM topic page scoped strictly to a single visibility bucket."""
+
+    id: str = Field(default_factory=lambda: f"mm_{uuid.uuid4().hex[:12]}")
+    tenant_id: str
+    space_id: str
+    slug: str
+    title: str
+    topic_query: str
+    visibility: Visibility = Visibility.PRIVATE
+    owner_scope: str = ""
+    user_id: str = ""
+    agent_id: str = "default"
+    uri_path: str = "mem://"
+    summary_md: str = ""
+    source_memory_ids: list[str] = Field(default_factory=list)
+    evidence_count: int = 0
+    version: int = 1
+    refreshed_at: datetime = Field(default_factory=utc_now)
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+    cache_hit: bool = False
+
+    @field_validator("slug")
+    @classmethod
+    def _validate_slug(cls, value: str) -> str:
+        return normalize_mental_model_slug(value)
+
+
+class MentalModelCreateRequest(BaseModel):
+    """Request payload for POST /v1/spaces/{space_id}/mental-models."""
+
+    slug: str
+    title: str = Field(..., min_length=1, max_length=200)
+    topic_query: str = Field(..., min_length=1, max_length=500)
+    visibility: Visibility = Visibility.PRIVATE
+    uri_prefix: str | None = None
+    top_k: int = Field(default=12, ge=1, le=50)
+
+    @field_validator("slug")
+    @classmethod
+    def _validate_slug(cls, value: str) -> str:
+        return normalize_mental_model_slug(value)
+
+
+class MentalModelListResponse(BaseModel):
+    """Response payload for GET /v1/spaces/{space_id}/mental-models."""
+
+    space_id: str
+    mental_models: list[MentalModelRecord] = Field(default_factory=list)
+
+
+class MentalModelDeleteResponse(BaseModel):
+    """Response payload for DELETE /v1/spaces/{space_id}/mental-models/{slug}."""
+
+    space_id: str
+    slug: str
+    deleted: bool = False
+
+
+class EntityAliasRecord(BaseModel):
+    """Same-visibility-bucket alias pointing to a canonical EntityRecord."""
+
+    id: str = Field(default_factory=lambda: f"ealias_{uuid.uuid4().hex[:12]}")
+    tenant_id: str
+    space_id: str
+    visibility: Visibility = Visibility.PRIVATE
+    owner_scope: str = ""
+    user_id: str = ""
+    agent_id: str = "default"
+    uri_path: str = "mem://"
+    entity_id: str
+    alias_name: str
+    canonical_alias: str = ""
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class EntityAliasCreateRequest(BaseModel):
+    """Request payload for POST /v1/spaces/{space_id}/entity-aliases."""
+
+    entity_id: str = Field(..., min_length=1)
+    alias_name: str = Field(..., min_length=1, max_length=128)
+
+
+class EntityAliasListResponse(BaseModel):
+    """Response payload for GET /v1/spaces/{space_id}/entity-aliases."""
+
+    space_id: str
+    aliases: list[EntityAliasRecord] = Field(default_factory=list)
+
+
+class MemoryFeedbackRequest(BaseModel):
+    """Request payload for POST /v1/spaces/{space_id}/memories/{memory_id}:feedback."""
+
+    signal: Literal["positive", "negative"]
+    reason: str = Field(default="", max_length=500)
+
+
+class MemoryFeedbackResponse(BaseModel):
+    """Response payload for POST /v1/spaces/{space_id}/memories/{memory_id}:feedback."""
+
+    memory_id: str
+    signal: Literal["positive", "negative"]
+    feedback_positive: int = 0
+    feedback_negative: int = 0
+    feedback_weight: float = 1.0
+
+
+class MemoryInvalidateRequest(BaseModel):
+    """Request payload for POST /v1/spaces/{space_id}/memories/{memory_id}:invalidate."""
+
+    valid_to: datetime | None = None
+    reason: str = Field(default="", max_length=500)
+
+
+class MemoryInvalidateResponse(BaseModel):
+    """Response payload for POST /v1/spaces/{space_id}/memories/{memory_id}:invalidate."""
+
+    memory_id: str
+    invalidated: bool = False
+    retracted_observation_ids: list[str] = Field(default_factory=list)
+    recalculated_observation_ids: list[str] = Field(default_factory=list)
+
+
+class SemanticForgetRequest(BaseModel):
+    """Request payload for POST /v1/spaces/{space_id}/memories:semantic-forget (dry_run=True)."""
+
+    query: str = Field(..., min_length=1, max_length=1000)
+    subject_id: str | None = None
+    uri_prefix: str | None = None
+    limit: int = Field(default=10, ge=1, le=50)
+    dry_run: bool = True
+    reason: str = Field(default="", max_length=500)
+
+
+class SemanticForgetCandidate(BaseModel):
+    """Matched authorized memory candidate returned by semantic-forget preview or execution."""
+
+    memory_id: str
+    uri_path: str
+    visibility: Visibility
+    fact_type: FactType
+    summary_l0: str = ""
+    text: str
+
+
+class SemanticForgetResponse(BaseModel):
+    """Response payload for POST /v1/spaces/{space_id}/memories:semantic-forget."""
+
+    space_id: str
+    dry_run: bool
+    matched_count: int = 0
+    forgotten_count: int = 0
+    candidates: list[SemanticForgetCandidate] = Field(default_factory=list)
+    affected_observation_ids: list[str] = Field(default_factory=list)
+    retracted_observation_ids: list[str] = Field(default_factory=list)
+    recalculated_observation_ids: list[str] = Field(default_factory=list)
+
+
+class InsightsListResponse(BaseModel):
+    """Same-bucket read-only insights response for GET /v1/spaces/{space_id}/insights."""
+
+    space_id: str
+    insights: list[MemoryItem] = Field(default_factory=list)
+    total: int = 0
+    limit: int = 50
+    offset: int = 0

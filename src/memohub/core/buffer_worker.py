@@ -25,6 +25,7 @@ from memohub.core.slot_service import validate_slot_value
 from memohub.core.uri_projector import UriProjector, _is_canonical_personal_space
 from memohub.exceptions import InvalidInputError, QuotaExceededError, WriteBlockedError
 from memohub.models import (
+    EntityAliasRecord,
     EntityRecord,
     ExtractedFact,
     ExtractStatus,
@@ -192,14 +193,18 @@ def _strictest_visibility(sources: list[MemorySource]) -> Visibility:
     return max((s.visibility for s in sources), key=lambda v: _VISIBILITY_STRICTNESS[v])
 
 
-def _router_accepts_existing_slots(router: Any) -> bool:
+def _router_accepts_kwarg(router: Any, kwarg_name: str) -> bool:
     try:
         params = inspect.signature(router.extract_facts_and_profile).parameters
     except (TypeError, ValueError):
         return False
-    if "existing_slots" in params:
+    if kwarg_name in params:
         return True
     return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _router_accepts_existing_slots(router: Any) -> bool:
+    return _router_accepts_kwarg(router, "existing_slots")
 
 
 def _slot_values_equal(left: Any, right: Any) -> bool:
@@ -789,21 +794,47 @@ class ExtractionBufferWorker:
 
                 combined_text = "\n".join(s.content for s in normal_sources)
                 batch_valid_from = max(_ensure_utc(s.occurred_at) for s in normal_sources)
+                space_cfg = space.config if space is not None else {}
+                raw_guide = space_cfg.get("extraction_guide")
+                extraction_guide = (
+                    raw_guide.strip() if isinstance(raw_guide, str) and raw_guide.strip() else None
+                )
+                raw_ontology = space_cfg.get("ontology")
+                ontology_cfg = raw_ontology if isinstance(raw_ontology, dict) else None
+                raw_min_conf = space_cfg.get("conflict_invalidation_min_confidence")
+                conflict_min_conf = (
+                    max(0.0, min(1.0, float(raw_min_conf)))
+                    if isinstance(raw_min_conf, (int, float))
+                    and not isinstance(raw_min_conf, bool)
+                    else 0.75
+                )
+                support_parts = [
+                    str(s.metadata.get("supporting_context", "")).strip()
+                    for s in normal_sources
+                    if isinstance(s.metadata.get("supporting_context"), str)
+                    and str(s.metadata.get("supporting_context", "")).strip()
+                ]
+                supporting_context = "\n".join(dict.fromkeys(support_parts)) or None
+
+                extract_kwargs: dict[str, Any] = {"reference_time": batch_valid_from}
+                if existing_slot_tuples and _router_accepts_existing_slots(self.router):
+                    extract_kwargs["existing_slots"] = existing_slot_tuples
+                if extraction_guide and _router_accepts_kwarg(self.router, "extraction_guide"):
+                    extract_kwargs["extraction_guide"] = extraction_guide
+                if supporting_context and _router_accepts_kwarg(
+                    self.router, "supporting_context"
+                ):
+                    extract_kwargs["supporting_context"] = supporting_context
+                if ontology_cfg and _router_accepts_kwarg(self.router, "ontology"):
+                    extract_kwargs["ontology"] = ontology_cfg
+
                 t_ext = time.perf_counter()
                 with capture_model_usage() as extract_captured:
-                    if existing_slot_tuples and _router_accepts_existing_slots(self.router):
-                        result = await self.router.extract_facts_and_profile(
-                            combined_text,
-                            existing_indexed,
-                            reference_time=batch_valid_from,
-                            existing_slots=existing_slot_tuples,
-                        )
-                    else:
-                        result = await self.router.extract_facts_and_profile(
-                            combined_text,
-                            existing_indexed,
-                            reference_time=batch_valid_from,
-                        )
+                    result = await self.router.extract_facts_and_profile(
+                        combined_text,
+                        existing_indexed,
+                        **extract_kwargs,
+                    )
                 extract_latency_ms = (time.perf_counter() - t_ext) * 1000.0
                 if self._usage_recorder is not None:
                     existing_prompt = "\n".join(text for _, text in existing_indexed)
@@ -863,6 +894,9 @@ class ExtractionBufferWorker:
                     valid_slot_proposals.append((target_slot, prop))
 
                 # Validate 1..N integer indices and ignore out-of-range/hallucinated indices.
+                # Low-confidence conflicts (< conflict_min_conf) degrade conservatively to ADD!
+                deferred_supersedes_by_hash: dict[str, list[int]] = {}
+                low_conf_derives_review_hashes: set[str] = set()
                 if not route_facts_to_review:
                     for raw_idx in result.invalidate_indices:
                         if (
@@ -877,13 +911,27 @@ class ExtractionBufferWorker:
                             if fact.valid_from is not None
                             else batch_valid_from
                         )
+                        f_hash = _fact_md5(fact.text.strip()) if fact.text.strip() else ""
+                        is_low_conf_derives = effective_visibility != Visibility.PRIVATE and any(
+                            rl.link_type == "derives"
+                            and (rl.confidence < 0.70 or fact.confidence < 0.70)
+                            for rl in fact.relation_links
+                        )
+                        if is_low_conf_derives and f_hash:
+                            low_conf_derives_review_hashes.add(f_hash)
+                            continue
                         for raw_idx in fact.supersedes_indices:
                             if (
                                 isinstance(raw_idx, int)
                                 and not isinstance(raw_idx, bool)
                                 and raw_idx in index_to_item
                             ):
-                                invalidation_times[raw_idx] = fact_vf
+                                if float(fact.confidence) >= conflict_min_conf:
+                                    invalidation_times[raw_idx] = fact_vf
+                                elif f_hash:
+                                    deferred_supersedes_by_hash.setdefault(f_hash, []).append(
+                                        raw_idx
+                                    )
 
                 invalidated_target_ids = {index_to_item[idx].id for idx in invalidation_times}
 
@@ -1189,6 +1237,32 @@ class ExtractionBufferWorker:
                                 )
 
                     if facts_to_insert:
+                        allowed_entity_types: set[str] = set()
+                        allowed_relation_types: set[str] = set()
+                        if ontology_cfg:
+                            raw_et = ontology_cfg.get("entity_types")
+                            if isinstance(raw_et, list):
+                                allowed_entity_types = {
+                                    str(x).strip().lower()
+                                    for x in raw_et
+                                    if isinstance(x, str) and x.strip()
+                                }
+                            raw_rt = ontology_cfg.get("relation_types")
+                            if isinstance(raw_rt, list):
+                                allowed_relation_types = {
+                                    str(x).strip().lower()
+                                    for x in raw_rt
+                                    if isinstance(x, str) and x.strip()
+                                }
+                        source_speaker_roles = [
+                            str(s.metadata.get("speaker_role", "")).strip().lower()
+                            for s in normal_sources
+                            if isinstance(s.metadata.get("speaker_role"), str)
+                            and str(s.metadata.get("speaker_role", "")).strip()
+                        ]
+                        default_speaker_role = (
+                            source_speaker_roles[-1] if source_speaker_roles else None
+                        )
                         for (fact_hash, fact), vec in zip(facts_to_insert, vectors, strict=True):
                             cleaned_text = fact.text.strip()
                             memory_id = f"mem_{uuid.uuid4().hex[:12]}"
@@ -1197,10 +1271,51 @@ class ExtractionBufferWorker:
                                 if fact.valid_from is not None
                                 else batch_valid_from
                             )
+                            valid_to: datetime | None = None
+                            if fact.valid_to is not None:
+                                cand_vt = _ensure_utc(fact.valid_to)
+                                if cand_vt > valid_from:
+                                    valid_to = cand_vt
                             item_uri = _build_uri(
                                 space_id, item_user_id, fact, memory_id, normal_sources
                             )
                             bounded_entities = _extract_bounded_entities(fact, self.guard)
+                            if fact_hash in low_conf_derives_review_hashes:
+                                derives_review = ReviewItem(
+                                    id=f"revq_{uuid.uuid4().hex[:12]}",
+                                    tenant_id=actor_ctx.tenant_id,
+                                    space_id=space_id,
+                                    subject_id=item_user_id,
+                                    kind=ReviewKind.MEMORY_ITEM,
+                                    status=ReviewStatus.PENDING,
+                                    visibility=effective_visibility,
+                                    uri_path=item_uri,
+                                    target_key=fact_hash,
+                                    payload={
+                                        "text": cleaned_text,
+                                        "summary_l0": fact.summary_l0.strip() or cleaned_text[:80],
+                                        "fact_type": fact.fact_type.value,
+                                        "uri_subpath": fact.uri_subpath,
+                                        "uri_path": item_uri,
+                                        "content_hash": fact_hash,
+                                        "valid_from": valid_from.isoformat(),
+                                        "valid_to": valid_to.isoformat() if valid_to else None,
+                                        "mentioned_at": batch_valid_from.isoformat(),
+                                        "confidence": float(fact.confidence),
+                                        "source_ids": normal_ids,
+                                        "extractor_model": extractor_model,
+                                        "prompt_version": self.cfg.prompt_version,
+                                        "entities": [name for name, _ in bounded_entities],
+                                        "tags": list(batch_tags),
+                                        "inference_kind": "derives",
+                                    },
+                                    submitted_by=actor_ctx.user_id,
+                                    submitted_agent_id=agent_id,
+                                    created_at=now,
+                                )
+                                await self.repo.create_review(actor_ctx, derives_review)
+                                continue
+
                             entity_uri = (
                                 normalize_restricted_uri_bucket(item_uri)
                                 if effective_visibility == Visibility.RESTRICTED
@@ -1213,7 +1328,27 @@ class ExtractionBufferWorker:
                                 uri_path=entity_uri,
                             )
                             persisted_entities: list[EntityRecord] = []
+                            seen_ent_ids: set[str] = set()
                             for display_name, canonical_name in bounded_entities:
+                                resolved = await self.repo.resolve_entity_alias(
+                                    actor_ctx,
+                                    space_id,
+                                    effective_visibility,
+                                    owner_scope,
+                                    canonical_name,
+                                )
+                                if resolved is not None:
+                                    if resolved.id not in seen_ent_ids:
+                                        seen_ent_ids.add(resolved.id)
+                                        persisted_entities.append(resolved)
+                                    continue
+                                raw_etype = (
+                                    fact.entity_types.get(display_name)
+                                    or fact.entity_types.get(canonical_name)
+                                    or "concept"
+                                ).strip().lower()
+                                if allowed_entity_types and raw_etype not in allowed_entity_types:
+                                    raw_etype = "concept"
                                 ent_rec = EntityRecord(
                                     tenant_id=actor_ctx.tenant_id,
                                     space_id=space_id,
@@ -1224,6 +1359,7 @@ class ExtractionBufferWorker:
                                     uri_path=entity_uri,
                                     name=display_name,
                                     canonical_name=canonical_name,
+                                    entity_type=raw_etype or "concept",
                                     created_at=now,
                                     updated_at=now,
                                 )
@@ -1239,7 +1375,38 @@ class ExtractionBufferWorker:
                                         actor_ctx.user_id,
                                     )
                                     continue
-                                persisted_entities.append(persisted)
+                                if persisted.id not in seen_ent_ids:
+                                    seen_ent_ids.add(persisted.id)
+                                    persisted_entities.append(persisted)
+
+                                alias_list = (
+                                    fact.entity_aliases.get(display_name)
+                                    or fact.entity_aliases.get(canonical_name)
+                                    or []
+                                )
+                                for alias_raw in alias_list:
+                                    alias_canon = normalize_entity_name(alias_raw)
+                                    if not alias_canon or alias_canon == persisted.canonical_name:
+                                        continue
+                                    try:
+                                        await self.repo.upsert_entity_alias(
+                                            actor_ctx,
+                                            EntityAliasRecord(
+                                                tenant_id=actor_ctx.tenant_id,
+                                                space_id=space_id,
+                                                visibility=effective_visibility,
+                                                owner_scope=owner_scope,
+                                                user_id=item_user_id,
+                                                agent_id=agent_id,
+                                                uri_path=entity_uri,
+                                                entity_id=persisted.id,
+                                                alias_name=alias_raw.strip(),
+                                                canonical_alias=alias_canon,
+                                                created_at=now,
+                                            ),
+                                        )
+                                    except PermissionError:
+                                        continue
 
                             item_attrs: dict[str, Any] = (
                                 {
@@ -1249,6 +1416,16 @@ class ExtractionBufferWorker:
                                 if persisted_entities
                                 else {}
                             )
+                            eff_speaker_role = fact.speaker_role or default_speaker_role
+                            if eff_speaker_role:
+                                item_attrs["speaker_role"] = eff_speaker_role
+                            deferred_indices = deferred_supersedes_by_hash.get(fact_hash, [])
+                            if deferred_indices:
+                                item_attrs["low_conf_supersedes_deferred"] = [
+                                    index_to_item[i].id
+                                    for i in deferred_indices
+                                    if i in index_to_item
+                                ]
                             item = MemoryItem(
                                 id=memory_id,
                                 tenant_id=actor_ctx.tenant_id,
@@ -1264,6 +1441,7 @@ class ExtractionBufferWorker:
                                 content_hash=fact_hash,
                                 attrs=item_attrs,
                                 valid_from=valid_from,
+                                valid_to=valid_to,
                                 recorded_at=now,
                                 mentioned_at=batch_valid_from,
                                 confidence=fact.confidence,
@@ -1286,6 +1464,49 @@ class ExtractionBufferWorker:
                                     uri_path=item.uri_path,
                                     agent_id=item.agent_id,
                                     tags=batch_tags,
+                                )
+
+                            for def_idx in deferred_indices:
+                                if def_idx in index_to_item:
+                                    old_active = index_to_item[def_idx]
+                                    if old_active.id != item.id:
+                                        await self.repo.upsert_memory_link(
+                                            actor_ctx,
+                                            MemoryLink(
+                                                tenant_id=actor_ctx.tenant_id,
+                                                space_id=space_id,
+                                                from_memory_id=item.id,
+                                                to_memory_id=old_active.id,
+                                                link_type=LinkType.EXTENDS,
+                                                entity_id="",
+                                                weight=max(0.1, float(fact.confidence)),
+                                                created_at=now,
+                                            ),
+                                        )
+
+                            for rl in fact.relation_links:
+                                if rl.target_index not in index_to_item:
+                                    continue
+                                if (
+                                    allowed_relation_types
+                                    and rl.link_type not in allowed_relation_types
+                                ):
+                                    continue
+                                target_mem = index_to_item[rl.target_index]
+                                if target_mem.id == item.id:
+                                    continue
+                                await self.repo.upsert_memory_link(
+                                    actor_ctx,
+                                    MemoryLink(
+                                        tenant_id=actor_ctx.tenant_id,
+                                        space_id=space_id,
+                                        from_memory_id=item.id,
+                                        to_memory_id=target_mem.id,
+                                        link_type=LinkType(rl.link_type),
+                                        entity_id="",
+                                        weight=max(0.1, float(rl.confidence)),
+                                        created_at=now,
+                                    ),
                                 )
 
                             for ent in persisted_entities:
@@ -1382,7 +1603,11 @@ class ExtractionBufferWorker:
                             profile.dynamic_context, result.profile_dynamic
                         )
                         profile.updated_at = utc_now()
-                        profile.rendered_md = self.projector.render_profile_md(profile)
+                        raw_pt = space_cfg.get("profile_template")
+                        profile.rendered_md = self.projector.render_profile_md(
+                            profile,
+                            profile_template=raw_pt if isinstance(raw_pt, dict) else None,
+                        )
                         try:
                             await self.repo.save_profile(actor_ctx, profile)
                         except PermissionError:

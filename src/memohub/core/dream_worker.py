@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import time
@@ -10,7 +11,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from memohub.config import Settings
 from memohub.core.buffer_worker import ExtractionBufferWorker, _fact_md5
@@ -31,6 +32,9 @@ from memohub.models import (
     MemoryLink,
     MemoryStatus,
     RequestContext,
+    ReviewItem,
+    ReviewKind,
+    ReviewStatus,
     SpaceKind,
     UsageOperation,
     Visibility,
@@ -79,6 +83,7 @@ class DreamWorker:
         lock: DistributedLockBackend | None = None,
         usage_recorder: Callable[..., Awaitable[None]] | None = None,
         quota_enforcer: Callable[[str], Awaitable[None]] | None = None,
+        mental_model_service: Any | None = None,
     ) -> None:
         self.cfg = cfg
         self.repo = repo
@@ -89,6 +94,7 @@ class DreamWorker:
         self.lock = lock
         self._usage_recorder = usage_recorder
         self._quota_enforcer = quota_enforcer
+        self._mental_model_service = mental_model_service
         self._system_ctx = system_ctx or RequestContext(
             tenant_id="local",
             user_id="owner",
@@ -262,7 +268,9 @@ class DreamWorker:
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             )
 
-        buckets_map: dict[tuple[Visibility, str], list[MemoryItem]] = defaultdict(list)
+        buckets_map: dict[
+            tuple[Visibility, str, Literal["observation", "procedure"]], list[MemoryItem]
+        ] = defaultdict(list)
         for item in l1_items:
             if item.layer != MemoryLayer.L1_FACT:
                 continue
@@ -273,7 +281,10 @@ class DreamWorker:
                 agent_id=item.agent_id,
                 uri_path=item.uri_path,
             )
-            buckets_map[(vis, owner_scope)].append(item)
+            track: Literal["observation", "procedure"] = (
+                "procedure" if item.fact_type == FactType.PROCEDURE else "observation"
+            )
+            buckets_map[(vis, owner_scope, track)].append(item)
 
         existing_space_items = await self.repo.list_by_uri(ctx, space_id, "mem://")
         existing_observations = [
@@ -281,19 +292,34 @@ class DreamWorker:
             for m in existing_space_items
             if m.layer == MemoryLayer.L2_OBSERVATION
             and m.status == MemoryStatus.ACTIVE
-            and m.valid_to is None
+            and (m.valid_to is None or m.valid_to > now)
         ]
 
         buckets_scanned = 0
         deduped_facts = 0
         decay_updated = 0
         observations_created = 0
+        observations_corroborated = 0
+        observations_refined = 0
+        observations_corrected = 0
+        procedures_evolved = 0
+        mental_models_refreshed = 0
         skipped_buckets = 0
         aborted_buckets = 0
         bucket_summaries: list[DreamBucketSummary] = []
 
-        for vis, owner_scope in sorted(buckets_map, key=lambda k: (k[0].value, k[1])):
-            bucket_items = buckets_map[(vis, owner_scope)]
+        try:
+            _consolidate_params = inspect.signature(self.router.consolidate).parameters
+            _router_accepts_track = "track" in _consolidate_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in _consolidate_params.values()
+            )
+        except (TypeError, ValueError):
+            _router_accepts_track = False
+
+        for vis, owner_scope, track in sorted(
+            buckets_map, key=lambda k: (k[0].value, k[1], k[2])
+        ):
+            bucket_items = buckets_map[(vis, owner_scope, track)]
             buckets_scanned += 1
             bucket_subjects = {m.user_id for m in bucket_items if m.user_id}
             epochs = self.buffer_worker.capture_subject_epochs(
@@ -395,6 +421,7 @@ class DreamWorker:
                     DreamBucketSummary(
                         visibility=vis,
                         owner_scope=owner_scope,
+                        track=track,
                         active_l1_count=len(surviving),
                         deduped_count=bucket_deduped,
                         decay_updated_count=bucket_decay_updated,
@@ -408,8 +435,20 @@ class DreamWorker:
             existing_bucket_obs = [
                 obs
                 for obs in existing_observations
-                if obs.visibility == vis and obs.attrs.get("bucket_scope") == owner_scope
+                if obs.visibility == vis
+                and obs.attrs.get("bucket_scope") == owner_scope
+                and (
+                    obs.attrs.get("track")
+                    or ("procedure" if obs.fact_type == FactType.PROCEDURE else "observation")
+                )
+                == track
             ]
+            has_other_track_obs = any(
+                obs.visibility == vis
+                and obs.attrs.get("bucket_scope") == owner_scope
+                and obs not in existing_bucket_obs
+                for obs in existing_observations
+            )
             matched_existing = next(
                 (
                     obs
@@ -424,6 +463,7 @@ class DreamWorker:
                     DreamBucketSummary(
                         visibility=vis,
                         owner_scope=owner_scope,
+                        track=track,
                         active_l1_count=len(surviving),
                         deduped_count=bucket_deduped,
                         decay_updated_count=bucket_decay_updated,
@@ -438,6 +478,7 @@ class DreamWorker:
                     DreamBucketSummary(
                         visibility=vis,
                         owner_scope=owner_scope,
+                        track=track,
                         active_l1_count=len(surviving),
                         deduped_count=bucket_deduped,
                         decay_updated_count=bucket_decay_updated,
@@ -454,6 +495,7 @@ class DreamWorker:
                     DreamBucketSummary(
                         visibility=vis,
                         owner_scope=owner_scope,
+                        track=track,
                         active_l1_count=len(surviving),
                         deduped_count=bucket_deduped,
                         decay_updated_count=bucket_decay_updated,
@@ -463,7 +505,7 @@ class DreamWorker:
                 )
                 continue
 
-            # 4. Same-bucket LLM synthesis with 1..N integer index guard + WriteGuard
+            # 4. Same-bucket LLM synthesis with 1..N facts + [O1]..[OK] obs + 4 actions + WriteGuard
             ordered_surviving = sorted(
                 surviving,
                 key=lambda m: (_ensure_utc(m.recorded_at), m.id),
@@ -488,10 +530,17 @@ class DreamWorker:
             existing_obs_texts = [obs.text for obs in continuity_obs if obs.text.strip()]
             t_cons = time.perf_counter()
             with capture_model_usage() as cons_captured:
-                res = await self.router.consolidate(
-                    indexed_facts,
-                    existing_observations=existing_obs_texts or None,
-                )
+                if _router_accepts_track:
+                    res = await self.router.consolidate(
+                        indexed_facts,
+                        existing_observations=existing_obs_texts or None,
+                        track=track,
+                    )
+                else:
+                    res = await self.router.consolidate(
+                        indexed_facts,
+                        existing_observations=existing_obs_texts or None,
+                    )
             cons_latency_ms = (time.perf_counter() - t_cons) * 1000.0
             if self._usage_recorder is not None:
                 facts_prompt = "\n".join(text for _, text in indexed_facts)
@@ -510,7 +559,17 @@ class DreamWorker:
                     latency_ms=cons_latency_ms,
                 )
 
-            selected: tuple[str, str, list[MemoryItem], float] | None = None
+            selected: (
+                tuple[
+                    str,
+                    str,
+                    list[MemoryItem],
+                    float,
+                    Literal["create", "corroborate", "refine", "correct"],
+                    MemoryItem | None,
+                ]
+                | None
+            ) = None
             for cand in res.observations:
                 raw_text = cand.text.strip()
                 if not raw_text:
@@ -578,7 +637,32 @@ class DreamWorker:
                     if not isinstance(cand.confidence, bool)
                     else 0.85
                 )
-                selected = (sanitized_text, sanitized_summary, parents, confidence)
+                raw_act = getattr(cand, "action", "create")
+                action: Literal["create", "corroborate", "refine", "correct"] = (
+                    raw_act
+                    if raw_act in {"create", "corroborate", "refine", "correct"}
+                    else "create"
+                )
+                target_obs: MemoryItem | None = None
+                target_idx = getattr(cand, "target_observation_index", None)
+                if (
+                    isinstance(target_idx, int)
+                    and not isinstance(target_idx, bool)
+                    and 1 <= target_idx <= len(continuity_obs)
+                ):
+                    target_obs = continuity_obs[target_idx - 1]
+                elif action in {"corroborate", "refine", "correct"} and len(continuity_obs) == 1:
+                    target_obs = continuity_obs[0]
+                if action in {"corroborate", "refine", "correct"} and target_obs is None:
+                    action = "create"
+                selected = (
+                    sanitized_text,
+                    sanitized_summary,
+                    parents,
+                    confidence,
+                    action,
+                    target_obs,
+                )
                 break
 
             if selected is None:
@@ -586,6 +670,7 @@ class DreamWorker:
                     DreamBucketSummary(
                         visibility=vis,
                         owner_scope=owner_scope,
+                        track=track,
                         active_l1_count=len(surviving),
                         deduped_count=bucket_deduped,
                         decay_updated_count=bucket_decay_updated,
@@ -595,7 +680,76 @@ class DreamWorker:
                 )
                 continue
 
-            sanitized_text, sanitized_summary, parents, confidence = selected
+            sanitized_text, sanitized_summary, parents, confidence, action, target_obs = selected
+
+            # Post-LLM, Pre-Commit Erasure-Epoch Barrier
+            if self.buffer_worker.has_subject_epoch_changed(ctx.tenant_id, space_id, epochs):
+                aborted_buckets += 1
+                bucket_summaries.append(
+                    DreamBucketSummary(
+                        visibility=vis,
+                        owner_scope=owner_scope,
+                        track=track,
+                        action=action,
+                        active_l1_count=len(surviving),
+                        deduped_count=bucket_deduped,
+                        decay_updated_count=bucket_decay_updated,
+                        observation_id=None,
+                        status="aborted_erasure",
+                    )
+                )
+                continue
+
+            obs_fact_type = FactType.PROCEDURE if track == "procedure" else FactType.WORLD
+            expected_parent_versions = {p.id: int(p.version) for p in parents}
+            sorted_parent_ids = sorted(expected_parent_versions.keys())
+
+            # Action 1: CORROBORATE existing L2 observation in-place (zero redundant re-embed)
+            if action == "corroborate" and target_obs is not None:
+                prev_pids = target_obs.attrs.get("parent_memory_ids") or []
+                merged_pids = sorted(
+                    {*(str(x) for x in prev_pids if isinstance(x, str)), *sorted_parent_ids}
+                )
+                updated = await self.repo.update_memory_attrs_and_text(
+                    ctx,
+                    target_obs.id,
+                    attrs_patch={
+                        "consolidation_fingerprint": fingerprint,
+                        "parent_memory_ids": merged_pids,
+                        "evolution_action": "corroborate",
+                        "track": track,
+                    },
+                    proof_count=max(int(target_obs.proof_count) + 1, len(merged_pids)),
+                    confidence=min(1.0, max(float(target_obs.confidence), confidence) + 0.03),
+                    reason="dream_corroborate",
+                    actor_id=ctx.user_id,
+                )
+                if updated is not None:
+                    observations_corroborated += 1
+                    if track == "procedure":
+                        procedures_evolved += 1
+                    bucket_summaries.append(
+                        DreamBucketSummary(
+                            visibility=vis,
+                            owner_scope=owner_scope,
+                            track=track,
+                            action="corroborate",
+                            active_l1_count=len(surviving),
+                            deduped_count=bucket_deduped,
+                            decay_updated_count=bucket_decay_updated,
+                            observation_id=updated.id,
+                            status="corroborated",
+                        )
+                    )
+                    if self._mental_model_service is not None:
+                        mental_models_refreshed += (
+                            await self._mental_model_service.refresh_bucket_models(
+                                ctx, space_id, visibility=vis, owner_scope=owner_scope
+                            )
+                        )
+                    continue
+
+            # Embed synthesized text for REFINE / CORRECT / CREATE
             t_emb = time.perf_counter()
             with capture_model_usage() as emb_captured:
                 vec = (await self.router.embed([sanitized_text]))[0]
@@ -611,13 +765,14 @@ class DreamWorker:
                     latency_ms=emb_latency_ms,
                 )
 
-            # Post-LLM, Pre-Commit Erasure-Epoch Barrier
             if self.buffer_worker.has_subject_epoch_changed(ctx.tenant_id, space_id, epochs):
                 aborted_buckets += 1
                 bucket_summaries.append(
                     DreamBucketSummary(
                         visibility=vis,
                         owner_scope=owner_scope,
+                        track=track,
+                        action=action,
                         active_l1_count=len(surviving),
                         deduped_count=bucket_deduped,
                         decay_updated_count=bucket_decay_updated,
@@ -627,6 +782,125 @@ class DreamWorker:
                 )
                 continue
 
+            # Action 2: REFINE existing L2 observation in-place with updated text & embedding
+            if action == "refine" and target_obs is not None:
+                refined = await self.repo.update_memory_attrs_and_text(
+                    ctx,
+                    target_obs.id,
+                    text=sanitized_text,
+                    summary_l0=sanitized_summary,
+                    embedding=vec,
+                    attrs_patch={
+                        "consolidation_fingerprint": fingerprint,
+                        "parent_memory_ids": sorted_parent_ids,
+                        "evolution_action": "refine",
+                        "track": track,
+                    },
+                    proof_count=len(parents),
+                    confidence=confidence,
+                    reason="dream_refine",
+                    actor_id=ctx.user_id,
+                )
+                if refined is not None:
+                    commit_now = utc_now()
+                    for p in parents:
+                        await self.repo.upsert_memory_link(
+                            ctx,
+                            MemoryLink(
+                                tenant_id=ctx.tenant_id,
+                                space_id=space_id,
+                                from_memory_id=refined.id,
+                                to_memory_id=p.id,
+                                link_type=LinkType.EXTENDS,
+                                entity_id="",
+                                weight=confidence,
+                                created_at=commit_now,
+                            ),
+                        )
+                    observations_refined += 1
+                    if track == "procedure":
+                        procedures_evolved += 1
+                    bucket_summaries.append(
+                        DreamBucketSummary(
+                            visibility=vis,
+                            owner_scope=owner_scope,
+                            track=track,
+                            action="refine",
+                            active_l1_count=len(surviving),
+                            deduped_count=bucket_deduped,
+                            decay_updated_count=bucket_decay_updated,
+                            observation_id=refined.id,
+                            status="refined",
+                        )
+                    )
+                    if self._mental_model_service is not None:
+                        mental_models_refreshed += (
+                            await self._mental_model_service.refresh_bucket_models(
+                                ctx, space_id, visibility=vis, owner_scope=owner_scope
+                            )
+                        )
+                    continue
+
+            # Low-confidence CREATE/CORRECT on non-private bucket routes into review_queue
+            if confidence < 0.70 and vis != Visibility.PRIVATE:
+                obs_id = f"obs_{uuid.uuid4().hex[:12]}"
+                obs_user_id = ctx.user_id
+                obs_agent_id = (
+                    ordered_surviving[0].agent_id if vis == Visibility.AGENT else ctx.agent_id
+                )
+                obs_uri = build_observation_uri(
+                    space_id,
+                    vis,
+                    user_id=obs_user_id,
+                    agent_id=obs_agent_id,
+                    uri_path=ordered_surviving[0].uri_path,
+                    obs_id=obs_id,
+                )
+                rev_item = ReviewItem(
+                    id=f"revq_{uuid.uuid4().hex[:12]}",
+                    tenant_id=ctx.tenant_id,
+                    space_id=space_id,
+                    subject_id=obs_user_id,
+                    kind=ReviewKind.MEMORY_ITEM,
+                    status=ReviewStatus.PENDING,
+                    visibility=vis,
+                    uri_path=obs_uri,
+                    target_key=_fact_md5(sanitized_text),
+                    payload={
+                        "text": sanitized_text,
+                        "summary_l0": sanitized_summary,
+                        "fact_type": obs_fact_type.value,
+                        "layer": MemoryLayer.L2_OBSERVATION.value,
+                        "uri_path": obs_uri,
+                        "content_hash": _fact_md5(sanitized_text),
+                        "confidence": confidence,
+                        "parent_memory_ids": sorted_parent_ids,
+                        "track": track,
+                        "evolution_action": action,
+                        "inference_kind": "dream_low_confidence",
+                    },
+                    submitted_by=ctx.user_id,
+                    submitted_agent_id=obs_agent_id,
+                    created_at=utc_now(),
+                )
+                created_rev = await self.repo.create_review(ctx, rev_item)
+                bucket_summaries.append(
+                    DreamBucketSummary(
+                        visibility=vis,
+                        owner_scope=owner_scope,
+                        track=track,
+                        action=action,
+                        active_l1_count=len(surviving),
+                        deduped_count=bucket_deduped,
+                        decay_updated_count=bucket_decay_updated,
+                        observation_id=None,
+                        review_id=created_rev.id,
+                        status="queued_for_review",
+                    )
+                )
+                continue
+
+            # Action 3 & 4: CORRECT or CREATE new L2_observation
             obs_id = f"obs_{uuid.uuid4().hex[:12]}"
             obs_user_id = (
                 ordered_surviving[0].user_id if vis == Visibility.PRIVATE else ctx.user_id
@@ -642,7 +916,6 @@ class DreamWorker:
                 uri_path=ordered_surviving[0].uri_path,
                 obs_id=obs_id,
             )
-            expected_parent_versions = {p.id: int(p.version) for p in parents}
             parent_source_pairs = [
                 (p.id, sid) for p in parents for sid in p.source_ids if sid
             ]
@@ -657,15 +930,17 @@ class DreamWorker:
                 visibility=vis,
                 uri_path=obs_uri,
                 layer=MemoryLayer.L2_OBSERVATION,
-                fact_type=FactType.WORLD,
+                fact_type=obs_fact_type,
                 text=sanitized_text,
                 summary_l0=sanitized_summary,
                 content_hash=_fact_md5(sanitized_text),
                 attrs={
                     "bucket_scope": owner_scope,
                     "consolidation_fingerprint": fingerprint,
-                    "parent_memory_ids": sorted(expected_parent_versions.keys()),
+                    "parent_memory_ids": sorted_parent_ids,
                     "decay_weight": 1.0,
+                    "track": track,
+                    "evolution_action": action,
                 },
                 valid_from=commit_now,
                 recorded_at=commit_now,
@@ -679,6 +954,9 @@ class DreamWorker:
                 version=1,
             )
 
+            use_bulk_supersede = (
+                action == "create" and track == "observation" and not has_other_track_obs
+            )
             committed = await self.repo.commit_dream_observation(
                 ctx,
                 obs_item,
@@ -686,7 +964,7 @@ class DreamWorker:
                 bucket_scope=owner_scope,
                 expected_parent_versions=expected_parent_versions,
                 parent_source_pairs=parent_source_pairs,
-                supersede_existing_in_bucket=True,
+                supersede_existing_in_bucket=use_bulk_supersede,
             )
             if committed is None:
                 aborted_buckets += 1
@@ -694,6 +972,8 @@ class DreamWorker:
                     DreamBucketSummary(
                         visibility=vis,
                         owner_scope=owner_scope,
+                        track=track,
+                        action=action,
                         active_l1_count=len(surviving),
                         deduped_count=bucket_deduped,
                         decay_updated_count=bucket_decay_updated,
@@ -703,18 +983,72 @@ class DreamWorker:
                 )
                 continue
 
+            if action == "correct" and target_obs is not None:
+                await self.repo.invalidate_memory(
+                    ctx,
+                    target_obs.id,
+                    valid_to=commit_now,
+                    reason="dream_corrected",
+                )
+                await self.repo.upsert_memory_link(
+                    ctx,
+                    MemoryLink(
+                        tenant_id=ctx.tenant_id,
+                        space_id=space_id,
+                        from_memory_id=committed.id,
+                        to_memory_id=target_obs.id,
+                        link_type=LinkType.SUPERSEDES,
+                        entity_id="",
+                        weight=1.0,
+                        created_at=commit_now,
+                    ),
+                )
+                observations_corrected += 1
+            elif not use_bulk_supersede:
+                for old_same_track in existing_bucket_obs:
+                    if old_same_track.id != committed.id:
+                        await self.repo.invalidate_memory(
+                            ctx,
+                            old_same_track.id,
+                            valid_to=commit_now,
+                            reason="dream_superseded_same_track",
+                        )
+
+            for p in parents:
+                await self.repo.upsert_memory_link(
+                    ctx,
+                    MemoryLink(
+                        tenant_id=ctx.tenant_id,
+                        space_id=space_id,
+                        from_memory_id=committed.id,
+                        to_memory_id=p.id,
+                        link_type=LinkType.DERIVES,
+                        entity_id="",
+                        weight=confidence,
+                        created_at=commit_now,
+                    ),
+                )
+
             observations_created += 1
+            if track == "procedure":
+                procedures_evolved += 1
             bucket_summaries.append(
                 DreamBucketSummary(
                     visibility=vis,
                     owner_scope=owner_scope,
+                    track=track,
+                    action=action,
                     active_l1_count=len(surviving),
                     deduped_count=bucket_deduped,
                     decay_updated_count=bucket_decay_updated,
                     observation_id=committed.id,
-                    status="consolidated",
+                    status="corrected" if action == "correct" else "consolidated",
                 )
             )
+            if self._mental_model_service is not None:
+                mental_models_refreshed += await self._mental_model_service.refresh_bucket_models(
+                    ctx, space_id, visibility=vis, owner_scope=owner_scope
+                )
             merged_epochs = {**space_user_epochs, **epochs}
             if not self.buffer_worker.has_subject_epoch_changed(
                 ctx.tenant_id, space_id, merged_epochs
@@ -753,6 +1087,11 @@ class DreamWorker:
             deduped_facts=deduped_facts,
             decay_updated=decay_updated,
             observations_created=observations_created,
+            observations_corroborated=observations_corroborated,
+            observations_refined=observations_refined,
+            observations_corrected=observations_corrected,
+            procedures_evolved=procedures_evolved,
+            mental_models_refreshed=mental_models_refreshed,
             skipped_buckets=skipped_buckets,
             aborted_buckets=aborted_buckets,
             buckets=bucket_summaries,

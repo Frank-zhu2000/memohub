@@ -43,6 +43,9 @@ from memohub.models import (
     CertificateVerifyResponse,
     DreamRequest,
     DreamResponse,
+    EntityAliasCreateRequest,
+    EntityAliasListResponse,
+    EntityAliasRecord,
     ErasureExecuteRequest,
     ErasureExecuteResponse,
     ErasureRequestListResponse,
@@ -50,13 +53,22 @@ from memohub.models import (
     GraphQueryResponse,
     GrepRequest,
     GrepResponse,
+    InsightsListResponse,
     MdSyncRequest,
     MdSyncResponse,
+    MemoryFeedbackRequest,
+    MemoryFeedbackResponse,
+    MemoryInvalidateRequest,
+    MemoryInvalidateResponse,
     MemoryItem,
     MemoryResource,
     MemoryRevision,
     MemorySlot,
     MemorySource,
+    MentalModelCreateRequest,
+    MentalModelDeleteResponse,
+    MentalModelListResponse,
+    MentalModelRecord,
     ProfileUpdateRequest,
     RecallRequest,
     RecallResponse,
@@ -73,6 +85,8 @@ from memohub.models import (
     ReviewListResponse,
     ReviewStatus,
     ReviewSubmitRequest,
+    SemanticForgetRequest,
+    SemanticForgetResponse,
     SlotInvalidateRequest,
     SlotListResponse,
     SlotUpsertRequest,
@@ -86,6 +100,7 @@ from memohub.models import (
     UriTier,
     UsageOperation,
     UserProfile,
+    Visibility,
 )
 from memohub.storage.base import StorageRepository
 
@@ -1751,6 +1766,262 @@ async def get_tenant_usage(
         space_id=space_id,
         operation=operation,
     )
+
+
+@app.post(
+    "/v1/spaces/{space_id}/memories/{memory_id}:invalidate",
+    tags=["memory-core"],
+    response_model=MemoryInvalidateResponse,
+    summary="Invalidate a single memory and cascade retraction recalculation",
+    description=(
+        "Bi-temporally invalidate an active memory item under write ACL and cascade "
+        "retractions into dependent L2_observations (invalidating orphaned observations "
+        "or locally recalculating observations that still have surviving active parents)."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 404: _ERR_404, 422: _ERR_422},
+)
+async def invalidate_memory_endpoint(
+    space_id: str,
+    memory_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    payload: Annotated[
+        MemoryInvalidateRequest, Body(default_factory=MemoryInvalidateRequest)
+    ],
+) -> MemoryInvalidateResponse:
+    res = await engine.invalidate_memory(ctx, space_id, memory_id, payload)
+    if not res.invalidated:
+        raise HTTPException(status_code=404, detail="Memory not found or write access denied")
+    return res
+
+
+@app.post(
+    "/v1/spaces/{space_id}/memories/{memory_id}:feedback",
+    tags=["memory-core"],
+    response_model=MemoryFeedbackResponse,
+    summary="Record positive or negative ranking feedback on a memory",
+    description=(
+        "Update bounded positive/negative feedback counters and ranking multiplier "
+        "(`0.5..1.5`) on an active memory (especially procedure SOPs) with revision audit."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 404: _ERR_404, 422: _ERR_422},
+)
+async def memory_feedback_endpoint(
+    space_id: str,
+    memory_id: str,
+    req: MemoryFeedbackRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> MemoryFeedbackResponse:
+    res = await engine.record_memory_feedback(ctx, space_id, memory_id, req)
+    if res is None:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return res
+
+
+@app.post(
+    "/v1/spaces/{space_id}/memories:semantic-forget",
+    tags=["governance"],
+    response_model=SemanticForgetResponse,
+    summary="ACL-enforced semantic forget with dry_run=true default preview",
+    description=(
+        "Search authorized memories matching a semantic query. Defaults to `dry_run=true` "
+        "with zero side effects; `dry_run=false` invalidates matched memories the caller "
+        "may write and cascades observation retraction recalculation."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422, 429: _ERR_429},
+)
+async def semantic_forget_endpoint(
+    space_id: str,
+    req: SemanticForgetRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> SemanticForgetResponse:
+    return await engine.semantic_forget(ctx, space_id, req)
+
+
+@app.get(
+    "/v1/spaces/{space_id}/insights",
+    tags=["dream"],
+    response_model=InsightsListResponse,
+    summary="Read-only authorized listing of L2 observations and evolved procedures",
+    description=(
+        "List active `L2_observation` insights strictly enforced by SQL 4-tier ACL, "
+        "filterable by evolution track (`all`, `observation`, `procedure`) and visibility."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403},
+)
+async def list_insights_endpoint(
+    space_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    track: Annotated[Literal["all", "observation", "procedure"], Query()] = "all",
+    visibility: Annotated[Visibility | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> InsightsListResponse:
+    return await engine.list_insights(
+        ctx, space_id, track=track, visibility=visibility, limit=limit, offset=offset
+    )
+
+
+@app.post(
+    "/v1/spaces/{space_id}/mental-models",
+    tags=["dream"],
+    response_model=MentalModelRecord,
+    summary="Create or update a zero-LLM standing Mental Model topic page",
+    description=(
+        "Build a standing Markdown topic page strictly from memories in the same "
+        "`(visibility, owner_scope)` bucket (zero private-to-team laundering) and cache it."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422, 429: _ERR_429},
+)
+async def create_mental_model_endpoint(
+    space_id: str,
+    req: MentalModelCreateRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> MentalModelRecord:
+    return await engine.create_mental_model(ctx, space_id, req)
+
+
+@app.get(
+    "/v1/spaces/{space_id}/mental-models",
+    tags=["dream"],
+    response_model=MentalModelListResponse,
+    summary="List authorized standing Mental Models in a space",
+    description=(
+        "List authorized standing Mental Model topic pages in `space_id` strictly under "
+        "SQL 4-tier ACL and PostgreSQL FORCE RLS."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403},
+)
+async def list_mental_models_endpoint(
+    space_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    visibility: Annotated[Visibility | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> MentalModelListResponse:
+    return await engine.list_mental_models(
+        ctx, space_id, visibility=visibility, limit=limit, offset=offset
+    )
+
+
+@app.get(
+    "/v1/spaces/{space_id}/mental-models/{slug}",
+    tags=["dream"],
+    response_model=MentalModelRecord,
+    summary="Zero-LLM millisecond read of a standing Mental Model topic page",
+    description=(
+        "Read a standing Mental Model topic page by slug with zero LLM calls, preferring "
+        "caller-scope-isolated hot cache before SQL 4-tier ACL fallback."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 404: _ERR_404},
+)
+async def get_mental_model_endpoint(
+    space_id: str,
+    slug: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    visibility: Annotated[Visibility | None, Query()] = None,
+) -> MentalModelRecord:
+    found = await engine.get_mental_model(ctx, space_id, slug, visibility=visibility)
+    if found is None:
+        raise HTTPException(status_code=404, detail="Mental model not found")
+    return found
+
+
+@app.post(
+    "/v1/spaces/{space_id}/mental-models/{slug}:refresh",
+    tags=["dream"],
+    response_model=MentalModelRecord,
+    summary="Incrementally refresh a standing Mental Model inside its visibility bucket",
+    description=(
+        "Re-aggregate active memories strictly within the Mental Model's `(visibility, "
+        "owner_scope)` bucket, bump its version, and refresh hot caches."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 404: _ERR_404, 429: _ERR_429},
+)
+async def refresh_mental_model_endpoint(
+    space_id: str,
+    slug: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    visibility: Annotated[Visibility | None, Query()] = None,
+    top_k: Annotated[int, Query(ge=1, le=50)] = 12,
+) -> MentalModelRecord:
+    refreshed = await engine.refresh_mental_model(
+        ctx, space_id, slug, visibility=visibility, top_k=top_k
+    )
+    if refreshed is None:
+        raise HTTPException(status_code=404, detail="Mental model not found")
+    return refreshed
+
+
+@app.delete(
+    "/v1/spaces/{space_id}/mental-models/{slug}",
+    tags=["dream"],
+    response_model=MentalModelDeleteResponse,
+    summary="Delete a standing Mental Model enforcing write ACL",
+    description=(
+        "Delete a standing Mental Model by slug after verifying SQL write ACL and "
+        "immediately invalidate space Mental Model caches."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 404: _ERR_404},
+)
+async def delete_mental_model_endpoint(
+    space_id: str,
+    slug: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    visibility: Annotated[Visibility | None, Query()] = None,
+) -> MentalModelDeleteResponse:
+    res = await engine.delete_mental_model(ctx, space_id, slug, visibility=visibility)
+    if not res.deleted:
+        raise HTTPException(status_code=404, detail="Mental model not found")
+    return res
+
+
+@app.post(
+    "/v1/spaces/{space_id}/entity-aliases",
+    tags=["graph"],
+    response_model=EntityAliasRecord,
+    summary="Register a same-visibility-bucket alias for an authorized entity",
+    description=(
+        "Bind an alias string to an existing authorized entity strictly inside the target "
+        "entity's `(visibility, owner_scope)` bucket for lightweight entity resolution."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422},
+)
+async def create_entity_alias_endpoint(
+    space_id: str,
+    req: EntityAliasCreateRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> EntityAliasRecord:
+    return await engine.create_entity_alias(ctx, space_id, req)
+
+
+@app.get(
+    "/v1/spaces/{space_id}/entity-aliases",
+    tags=["graph"],
+    response_model=EntityAliasListResponse,
+    summary="List authorized entity aliases in a space",
+    description=(
+        "List authorized entity aliases in `space_id` (optionally filtered by `entity_id`) "
+        "strictly under SQL 4-tier ACL and PostgreSQL FORCE RLS."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403},
+)
+async def list_entity_aliases_endpoint(
+    space_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    entity_id: Annotated[str | None, Query()] = None,
+) -> EntityAliasListResponse:
+    return await engine.list_entity_aliases(ctx, space_id, entity_id=entity_id)
 
 
 def _custom_openapi() -> dict[str, Any]:

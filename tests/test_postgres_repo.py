@@ -22,6 +22,7 @@ from memohub.models import (
     AclEntry,
     AclPermission,
     ColdArchiveBlob,
+    EntityAliasRecord,
     EntityRecord,
     ErasureRequestRecord,
     ErasureStatus,
@@ -34,6 +35,7 @@ from memohub.models import (
     MemoryResource,
     MemorySlot,
     MemorySource,
+    MentalModelRecord,
     PostScanVerificationResult,
     RecallFilters,
     RequestContext,
@@ -78,6 +80,8 @@ _TENANT_TABLES = (
     "memory_resources",
     "resource_chunks",
     "memory_tags",
+    "mental_models",
+    "entity_aliases",
 )
 
 
@@ -275,7 +279,7 @@ def test_postgres_migration_sql_has_parity_tables_rls_and_indexes() -> None:
     assert "WHERE external_ref IS NULL AND deleted_at IS NULL" in ddl
     assert "WHERE deleted_at IS NULL" in ddl
 
-    assert len(_TENANT_TABLES) == 19
+    assert len(_TENANT_TABLES) == 21
     assert PostgresRepository._TENANT_TABLES == _TENANT_TABLES
     for table in _TENANT_TABLES:
         assert re.search(rf"CREATE TABLE IF NOT EXISTS {table}\b", ddl), table
@@ -446,13 +450,13 @@ def test_docker_compose_uses_named_volume_and_no_host_bind_mount() -> None:
 
 
 async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -> None:
-    # All 73 abstract methods of StorageRepository must be concrete on PostgresRepository
+    # All 82 abstract methods of StorageRepository must be concrete on PostgresRepository
     abstract_methods = {
         name
         for name, val in inspect.getmembers(StorageRepository)
         if getattr(val, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 73
+    assert len(abstract_methods) == 82
     for method_name in abstract_methods:
         impl = getattr(PostgresRepository, method_name)
         assert impl is not getattr(StorageRepository, method_name)
@@ -527,7 +531,7 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     pool.next_rowcount = 1
     await repo.cascade_erase_subject(boss_admin, None, "alice")
     delete_sqls = [sql for sql, _ in pool.executed if "DELETE FROM" in sql]
-    assert len(delete_sqls) == 13
+    assert len(delete_sqls) == 15
     assert any("DELETE FROM memory_slots" in sql for sql in delete_sqls)
     assert any("DELETE FROM review_queue" in sql for sql in delete_sqls)
     assert any("DELETE FROM memory_links" in sql for sql in delete_sqls)
@@ -536,6 +540,8 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     assert any("DELETE FROM memory_resources" in sql for sql in delete_sqls)
     assert any("DELETE FROM resource_chunks" in sql for sql in delete_sqls)
     assert any("DELETE FROM memory_tags" in sql for sql in delete_sqls)
+    assert any("DELETE FROM mental_models" in sql for sql in delete_sqls)
+    assert any("DELETE FROM entity_aliases" in sql for sql in delete_sqls)
     assert any("UPDATE subject_keys" in sql for sql, _ in pool.executed)
     assert any(
         "DELETE FROM memory_revisions" in sql and "FROM memory_slots" in sql
@@ -710,6 +716,8 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
         "memory_resources": 2,
         "resource_chunks": 2,
         "memory_tags": 2,
+        "mental_models": 2,
+        "entity_aliases": 2,
         "destroyed_keys": 2,
     }
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_rls",))
@@ -3633,6 +3641,8 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
             {"cnt": 2},  # memory_resources
             {"cnt": 3},  # resource_chunks
             {"cnt": 4},  # memory_tags
+            {"cnt": 1},  # mental_models
+            {"cnt": 2},  # entity_aliases
             {"cnt": 1},  # total_subject_blobs in tenant -> remaining == 0!
             {"cnt": 1},  # active subject_keys
         ]
@@ -3653,6 +3663,8 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
         "memory_resources": 2,
         "resource_chunks": 3,
         "memory_tags": 4,
+        "mental_models": 1,
+        "entity_aliases": 2,
         "active_keys": 1,
     }
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_m2",))
@@ -3679,6 +3691,8 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
             {"cnt": 0},  # memory_resources
             {"cnt": 0},  # resource_chunks
             {"cnt": 0},  # memory_tags
+            {"cnt": 0},  # mental_models
+            {"cnt": 0},  # entity_aliases
             {"cnt": 2},  # total_subject_blobs > 1 -> remaining == 1!
         ]
     )
@@ -3688,7 +3702,7 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
     assert not any("FROM subject_keys" in sql for sql, _ in pool.executed)
     _assert_sql_placeholders_balanced(pool)
 
-    # 3. verify_subject_erasure_residue returns all 19 keys with SQLite vec/fts indexes = 0 on PG
+    # 3. verify_subject_erasure_residue returns all 21 keys with SQLite vec/fts indexes = 0 on PG
     pool.executed.clear()
     pool.fetchall_queue.extend([[], []])  # own_mem_rows, source_derived_rows
     pool.fetchone_queue.extend(
@@ -3705,12 +3719,14 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
             {"cnt": 0},  # memory_resources
             {"cnt": 0},  # resource_chunks
             {"cnt": 0},  # memory_tags
+            {"cnt": 0},  # mental_models
+            {"cnt": 0},  # entity_aliases
             {"cnt": 0},  # total_subject_blobs
             {"cnt": 0},  # active_subject_keys
         ]
     )
     residue = await repo.verify_subject_erasure_residue(admin, None, "alice")
-    assert len(residue) == 19
+    assert len(residue) == 21
     assert residue["memory_vec"] == 0
     assert residue["memory_fts"] == 0
     assert residue["resource_chunks_vec"] == 0
@@ -4188,6 +4204,120 @@ async def test_postgres_v11_m1_resources_tags_grep_and_prefix_ref_mock() -> None
     )
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_v11",))
     assert "prefix_external_ref" in pool.executed[1][0]
+    _assert_sql_placeholders_balanced(pool)
+
+
+async def test_postgres_v11_m2_mental_models_aliases_and_retraction_mock() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    alice = RequestContext(
+        tenant_id="t_v11m2", user_id="alice", agent_id="claude", roles=["member"]
+    )
+    now = datetime(2026, 12, 6, 2, 0, tzinfo=UTC)
+
+    # 1. upsert_mental_model enforces RLS and writes to mental_models
+    mm = MentalModelRecord(
+        id="mm_pg_1",
+        tenant_id="t_v11m2",
+        space_id="team:eng",
+        slug="pg-arch",
+        title="PG Arch",
+        topic_query="postgres",
+        visibility=Visibility.TEAM,
+        owner_scope="team",
+        user_id="alice",
+        agent_id="claude",
+        uri_path="mem://team/eng/mental-models/pg-arch.md",
+        summary_md="# PG Arch",
+        source_memory_ids=["m1"],
+        evidence_count=1,
+        created_at=now,
+        updated_at=now,
+        refreshed_at=now,
+    )
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "alice", "has_write_acl": True},
+            {
+                "id": mm.id,
+                "tenant_id": mm.tenant_id,
+                "space_id": mm.space_id,
+                "slug": mm.slug,
+                "title": mm.title,
+                "topic_query": mm.topic_query,
+                "visibility": "team",
+                "owner_scope": "team",
+                "user_id": "alice",
+                "agent_id": "claude",
+                "uri_path": mm.uri_path,
+                "summary_md": mm.summary_md,
+                "source_memory_ids_json": ["m1"],
+                "evidence_count": 1,
+                "version": 1,
+                "refreshed_at": now,
+                "created_at": now,
+                "updated_at": now,
+            },
+        ]
+    )
+    saved = await repo.upsert_mental_model(alice, mm)
+    assert saved.slug == "pg-arch"
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_v11m2",))
+    assert any("INSERT INTO mental_models" in sql for sql, _ in pool.executed)
+    _assert_sql_placeholders_balanced(pool)
+
+    # 2. upsert_entity_alias & resolve_entity_alias enforce RLS and visibility bucket
+    pool.executed.clear()
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "alice", "has_write_acl": True},
+            {
+                "id": "ealias_pg_1",
+                "tenant_id": "t_v11m2",
+                "space_id": "team:eng",
+                "visibility": "team",
+                "owner_scope": "team",
+                "user_id": "alice",
+                "agent_id": "claude",
+                "uri_path": "mem://team/eng/infra.md",
+                "entity_id": "ent_1",
+                "alias_name": "PG16",
+                "canonical_alias": "pg16",
+                "created_at": now,
+            },
+        ]
+    )
+    saved_alias = await repo.upsert_entity_alias(
+        alice,
+        EntityAliasRecord(
+            id="ealias_pg_1",
+            tenant_id="t_v11m2",
+            space_id="team:eng",
+            visibility=Visibility.TEAM,
+            owner_scope="team",
+            user_id="alice",
+            agent_id="claude",
+            uri_path="mem://team/eng/infra.md",
+            entity_id="ent_1",
+            alias_name="PG16",
+            canonical_alias="pg16",
+            created_at=now,
+        ),
+    )
+    assert saved_alias.canonical_alias == "pg16"
+    assert any("INSERT INTO entity_aliases" in sql for sql, _ in pool.executed)
+    _assert_sql_placeholders_balanced(pool)
+
+    # 3. find_observations_by_parent_memory queries L2_observation with RLS
+    pool.executed.clear()
+    pool.fetchall_queue.append([])
+    assert await repo.find_observations_by_parent_memory(alice, "team:eng", "m_parent") == []
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_v11m2",))
+    assert any("L2_observation" in sql for sql, _ in pool.executed)
     _assert_sql_placeholders_balanced(pool)
 
 

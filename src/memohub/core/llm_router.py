@@ -193,14 +193,26 @@ and a new conversation/note snippet, output ONLY a strict JSON object with these
   - "valid_from": ISO-8601 UTC timestamp string (or null). Resolve relative CN/EN expressions
     ("今天", "昨天", "前天", "上周", "上个月", "today", "yesterday", "last week")
     against reference_time.
+  - "valid_to": optional ISO-8601 UTC timestamp string (or null) ONLY for temporary/time-bounded
+    events (e.g., maintenance windows, travel dates, temporary freezes) indicating when the fact
+    expires automatically.
+  - "speaker_role": optional one of "user", "assistant", "system". Explicitly extract confirmed
+    decisions, solutions, and SOPs stated by the assistant/agent as first-class facts with
+    "speaker_role": "assistant".
   - "confidence": float between 0.0 and 1.0
   - "supersedes_indices": array of 1-based integers from the provided existing facts list
     that this new fact updates or contradicts. NEVER invent indices or IDs not in the list.
   - "entities": optional array of up to 8 key proper nouns, projects, services, tools, people,
     or core concepts mentioned in this fact (preserved in the original language).
+  - "entity_types": optional object mapping entity names to ontology types
+    (e.g. {"PG16": "database"}).
+  - "entity_aliases": optional object mapping canonical entity names to arrays of alias strings.
   - "causal_parent_indices": optional array of 1-based integers from the provided existing
     facts list `[1]..[N]` that directly caused or motivated this new fact. NEVER invent
     indices or IDs not in the list.
+  - "relation_links": optional array of typed relation edges to existing `[1]..[N]` facts:
+    {"target_index": int, "link_type": "causal"|"extends"|"derives"|"supersedes",
+     "confidence": float}.
 - "invalidate_indices": array of 1-based integers from the provided existing facts list
   that are no longer valid.
 - "profile_static": array of durable long-term user attributes/preferences inferred or stated.
@@ -229,6 +241,12 @@ supported by those facts.
 Output ONLY a strict JSON object with this schema:
 - "observations": array of synthesized observation objects (typically 1 concise observation;
   return an empty array [] if the facts cannot be meaningfully consolidated), each with:
+  - "action": one of "create", "corroborate", "refine", "correct" (default "create").
+    Use "corroborate" when existing observation [Ok] is confirmed by additional facts,
+    "refine" when [Ok] should be enriched/tightened, "correct" when [Ok] is contradicted,
+    or "create" for a brand-new pattern.
+  - "target_observation_index": optional 1-based integer matching existing observation `[O1]..[OK]`
+    when action is "corroborate", "refine", or "correct". NEVER invent indices.
   - "text": concise, self-contained synthesized observation grounded strictly in the provided facts
   - "summary_l0": one-line summary (<= 80 characters)
   - "parent_indices": array of 1-based integers from `[1]..[N]` indicating which provided facts
@@ -327,12 +345,40 @@ def _normalize_consolidation_payload(payload: Any) -> dict[str, Any]:
             except (TypeError, ValueError):
                 confidence = 0.85
 
+        raw_action = raw_item.get("action")
+        action = (
+            raw_action.strip().lower()
+            if isinstance(raw_action, str)
+            and raw_action.strip().lower() in {"create", "corroborate", "refine", "correct"}
+            else "create"
+        )
+        raw_target = raw_item.get("target_observation_index")
+        target_obs_idx: int | None = None
+        if isinstance(raw_target, int) and not isinstance(raw_target, bool) and raw_target > 0:
+            target_obs_idx = raw_target
+        elif isinstance(raw_target, str):
+            stripped_t = raw_target.strip().upper()
+            if stripped_t.startswith("O"):
+                stripped_t = stripped_t[1:]
+            if stripped_t.isdigit() and int(stripped_t) > 0:
+                target_obs_idx = int(stripped_t)
+        raw_track = raw_item.get("track")
+        track = (
+            raw_track.strip().lower()
+            if isinstance(raw_track, str)
+            and raw_track.strip().lower() in {"observation", "procedure"}
+            else "observation"
+        )
+
         cleaned_observations.append(
             {
                 "text": text,
                 "summary_l0": summary_l0,
                 "parent_indices": parent_indices,
                 "confidence": confidence,
+                "action": action,
+                "target_observation_index": target_obs_idx,
+                "track": track,
             }
         )
 
@@ -458,11 +504,75 @@ def _normalize_extraction_payload(payload: Any) -> dict[str, Any]:
                 fact["valid_from"] = None
             elif _DATE_ONLY_RE.match(vf_stripped):
                 fact["valid_from"] = f"{vf_stripped}T00:00:00Z"
+        vt = fact.get("valid_to")
+        if isinstance(vt, str):
+            vt_stripped = vt.strip()
+            if not vt_stripped:
+                fact["valid_to"] = None
+            elif _DATE_ONLY_RE.match(vt_stripped):
+                fact["valid_to"] = f"{vt_stripped}T23:59:59Z"
+        elif vt is not None and not isinstance(vt, datetime):
+            fact["valid_to"] = None
+        raw_role = fact.get("speaker_role")
+        if isinstance(raw_role, str) and raw_role.strip().lower() in {
+            "user",
+            "assistant",
+            "system",
+        }:
+            fact["speaker_role"] = raw_role.strip().lower()
+        else:
+            fact["speaker_role"] = None
         fact["supersedes_indices"] = _coerce_int_indices(fact.get("supersedes_indices"))
         fact["entities"] = _coerce_entities(fact.get("entities"), max_entities=8)
         fact["causal_parent_indices"] = _coerce_strict_int_indices(
             fact.get("causal_parent_indices")
         )
+        raw_rel_links = fact.get("relation_links")
+        cleaned_links: list[dict[str, Any]] = []
+        if isinstance(raw_rel_links, list):
+            for rl in raw_rel_links:
+                if not isinstance(rl, dict):
+                    continue
+                t_idx = rl.get("target_index")
+                if not isinstance(t_idx, int) or isinstance(t_idx, bool) or t_idx <= 0:
+                    continue
+                lt = rl.get("link_type")
+                lt_norm = lt.strip().lower() if isinstance(lt, str) else "extends"
+                if lt_norm not in {"causal", "extends", "derives", "supersedes"}:
+                    continue
+                rl_conf_raw = rl.get("confidence", 0.85)
+                try:
+                    rl_conf = (
+                        max(0.0, min(1.0, float(rl_conf_raw)))
+                        if not isinstance(rl_conf_raw, bool)
+                        else 0.85
+                    )
+                except (TypeError, ValueError):
+                    rl_conf = 0.85
+                cleaned_links.append(
+                    {"target_index": t_idx, "link_type": lt_norm, "confidence": rl_conf}
+                )
+        fact["relation_links"] = cleaned_links
+        raw_etypes = fact.get("entity_types")
+        fact["entity_types"] = (
+            {
+                str(k).strip(): str(v).strip().lower()
+                for k, v in raw_etypes.items()
+                if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+            }
+            if isinstance(raw_etypes, dict)
+            else {}
+        )
+        raw_ealiases = fact.get("entity_aliases")
+        cleaned_aliases: dict[str, list[str]] = {}
+        if isinstance(raw_ealiases, dict):
+            for k, vals in raw_ealiases.items():
+                if not isinstance(k, str) or not k.strip() or not isinstance(vals, list):
+                    continue
+                items = [v.strip() for v in vals if isinstance(v, str) and v.strip()]
+                if items:
+                    cleaned_aliases[k.strip()] = items[:8]
+        fact["entity_aliases"] = cleaned_aliases
         cleaned_facts.append(fact)
 
     normalized["add"] = cleaned_facts
@@ -533,6 +643,37 @@ class ModelRouter:
         """Configured LLM model identifier."""
         return self.cfg.llm_model
 
+    def resolve_decision_model_config(self) -> tuple[str, str, str, float]:
+        """Resolve optional Decision Model endpoint/key/model/timeout with fail-fast check.
+
+        When all MEMOHUB_DECISION_MODEL_* fields are empty, seamlessly reuses MEMOHUB_LLM_*.
+        When base_url or model name is explicitly set without api_key, raises ConfigurationError.
+        """
+        dec_url = self.cfg.decision_model_base_url.strip()
+        dec_key = self.cfg.decision_model_api_key.strip()
+        dec_model = self.cfg.decision_model_name.strip()
+        timeout_s = float(self.cfg.decision_model_timeout_s)
+
+        if not dec_url and not dec_key and not dec_model:
+            llm_key = self.cfg.llm_api_key.strip()
+            if not llm_key:
+                raise ConfigurationError(
+                    "MEMOHUB_LLM_API_KEY is required when falling back from Decision Model."
+                )
+            return self.cfg.llm_base_url, llm_key, self.cfg.llm_model, timeout_s
+
+        if not dec_key:
+            raise ConfigurationError(
+                "MEMOHUB_DECISION_MODEL_API_KEY is required when "
+                "MEMOHUB_DECISION_MODEL_BASE_URL or MEMOHUB_DECISION_MODEL_NAME is set."
+            )
+        return (
+            dec_url or self.cfg.llm_base_url,
+            dec_key,
+            dec_model or self.cfg.llm_model,
+            timeout_s,
+        )
+
     async def embed(self, texts: list[str]) -> list[list[float]]:
         """Generate embedding vectors via OpenAI-compatible /embeddings endpoint."""
         api_key = self.cfg.embedding_api_key.strip()
@@ -601,6 +742,10 @@ class ModelRouter:
         existing_indexed_facts: list[tuple[int, str]],
         reference_time: datetime | None = None,
         existing_slots: list[tuple[int, str, Any, str]] | None = None,
+        *,
+        extraction_guide: str | None = None,
+        supporting_context: str | None = None,
+        ontology: dict[str, Any] | None = None,
     ) -> ExtractionResult:
         """Extract atomic facts, conflict indices (1..N), slot proposals (S1..SK), and profile."""
         api_key = self.cfg.llm_api_key.strip()
@@ -630,10 +775,30 @@ class ModelRouter:
             )
             slot_section = f"\n\nexisting_active_slots:\n{formatted_slots}"
 
+        guide_section = ""
+        if extraction_guide and extraction_guide.strip():
+            guide_section = f"\n\nspace_extraction_guide:\n{extraction_guide.strip()}"
+
+        ontology_section = ""
+        if isinstance(ontology, dict) and (
+            ontology.get("entity_types") or ontology.get("relation_types")
+        ):
+            ontology_section = (
+                "\n\nspace_ontology_whitelist:\n"
+                f"{json.dumps(ontology, ensure_ascii=False)}"
+            )
+
+        context_section = ""
+        if supporting_context and supporting_context.strip():
+            context_section = f"\n\nsupporting_context:\n{supporting_context.strip()}"
+
         user_prompt = (
             f"reference_time_utc: {ref_dt.isoformat()}\n\n"
             f"existing_active_facts:\n{formatted_existing}"
-            f"{slot_section}\n\n"
+            f"{slot_section}"
+            f"{guide_section}"
+            f"{ontology_section}"
+            f"{context_section}\n\n"
             f"conversation:\n{conversation_text}"
         )
 
@@ -671,6 +836,8 @@ class ModelRouter:
         self,
         facts: list[tuple[int, str]],
         existing_observations: list[str] | None = None,
+        *,
+        track: str = "observation",
     ) -> ConsolidationResult:
         """Synthesize same-bucket L1 facts `[1]..[N]` into L2_observation candidates."""
         api_key = self.cfg.llm_api_key.strip()
@@ -686,9 +853,13 @@ class ModelRouter:
             if isinstance(obs, str) and obs.strip()
         ]
         existing_block = (
-            "\n".join(f"- {obs}" for obs in cleaned_existing) if cleaned_existing else "(none)"
+            "\n".join(f"[O{idx}] {obs}" for idx, obs in enumerate(cleaned_existing, start=1))
+            if cleaned_existing
+            else "(none)"
         )
+        track_line = f"evolution_track: {track}\n\n" if track != "observation" else ""
         user_prompt = (
+            f"{track_line}"
             f"same_bucket_active_facts:\n{formatted_facts}\n\n"
             f"existing_observations:\n{existing_block}"
         )

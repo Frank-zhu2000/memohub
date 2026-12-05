@@ -200,6 +200,28 @@ def build_session_seen_invalidation_pattern(
     return f"mh:v1:t:{enc_tenant}:sp:{_encode_key_part(space_id)}:seen:*"
 
 
+def build_mental_model_cache_key(
+    tenant_id: str, space_id: str, caller_scope: str, slug: str
+) -> str:
+    """Build caller-scope-isolated cache key for a zero-LLM Mental Model read."""
+    return (
+        f"mh:v1:t:{_encode_key_part(tenant_id)}"
+        f":sp:{_encode_key_part(space_id)}"
+        f":mm:{caller_scope}"
+        f":slug:{_encode_key_part(slug)}"
+    )
+
+
+def build_mental_model_invalidation_pattern(
+    tenant_id: str, space_id: str | None
+) -> str:
+    """Build wildcard invalidation pattern for Mental Model cache entries."""
+    enc_tenant = _encode_key_part(tenant_id)
+    if space_id is None:
+        return f"mh:v1:t:{enc_tenant}:sp:*:mm:*"
+    return f"mh:v1:t:{enc_tenant}:sp:{_encode_key_part(space_id)}:mm:*"
+
+
 def build_lock_key(lock_name: str) -> str:
     """Build percent-encoded Redis key for a distributed lock."""
     return f"mh:v1:lock:{_encode_key_part(lock_name)}"
@@ -365,6 +387,40 @@ class HotCacheBackend(ABC):
     ) -> int:
         """Invalidate session seen sets for one space or an entire tenant (e.g. on erasure)."""
         pattern = build_session_seen_invalidation_pattern(tenant_id, space_id)
+        return await self.delete_pattern(pattern)
+
+    async def get_mental_model(
+        self, tenant_id: str, space_id: str, caller_scope: str, slug: str
+    ) -> dict[str, Any] | None:
+        """Return a cached Mental Model payload scoped strictly to caller_scope."""
+        key = build_mental_model_cache_key(tenant_id, space_id, caller_scope, slug)
+        payload = await self.get_json(key)
+        if payload is None:
+            return None
+        if not isinstance(payload, dict):
+            await self.delete(key)
+            return None
+        return payload
+
+    async def set_mental_model(
+        self,
+        tenant_id: str,
+        space_id: str,
+        caller_scope: str,
+        slug: str,
+        payload: dict[str, Any],
+        *,
+        ttl_s: int | None = None,
+    ) -> None:
+        """Cache an authorized Mental Model payload under caller_scope."""
+        key = build_mental_model_cache_key(tenant_id, space_id, caller_scope, slug)
+        await self.set_json(key, payload, ttl_s=ttl_s)
+
+    async def invalidate_space_mental_models(
+        self, tenant_id: str, space_id: str | None
+    ) -> int:
+        """Invalidate cached Mental Models for one space or an entire tenant."""
+        pattern = build_mental_model_invalidation_pattern(tenant_id, space_id)
         return await self.delete_pattern(pattern)
 
     async def get_tenant_quota(self, tenant_id: str) -> dict[str, Any] | None:

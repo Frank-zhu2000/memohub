@@ -911,16 +911,50 @@ class UriProjector:
         return f"# {norm} (L2 Details)\n\n" + "\n\n".join(blocks)
 
     @staticmethod
-    def render_profile_md(profile: UserProfile) -> str:
+    def render_profile_md(
+        profile: UserProfile,
+        *,
+        profile_template: dict[str, Any] | None = None,
+    ) -> str:
         """Render canonical Markdown + YAML frontmatter for a UserProfile."""
         static_md = "\n".join(f"- {s}" for s in profile.static_facts) or "- (暂无)"
         dynamic_md = "\n".join(f"- {d}" for d in profile.dynamic_context) or "- (暂无)"
+        template_block = ""
+        if isinstance(profile_template, dict):
+            raw_sections = profile_template.get("sections")
+            if isinstance(raw_sections, list) and raw_sections:
+                sec_lines: list[str] = ["\n## Template Sections"]
+                for sec in raw_sections:
+                    if not isinstance(sec, dict):
+                        continue
+                    key = str(sec.get("key", "")).strip()
+                    title = str(sec.get("title", "")).strip() or key
+                    if not title:
+                        continue
+                    key_lower = key.lower()
+                    matched = [
+                        fact
+                        for fact in (*profile.static_facts, *profile.dynamic_context)
+                        if key_lower
+                        and (
+                            key_lower in fact.lower()
+                            or title.lower() in fact.lower()
+                        )
+                    ]
+                    sec_lines.append(f"\n### {title}")
+                    if matched:
+                        sec_lines.extend(f"- {m}" for m in matched)
+                    else:
+                        sec_lines.append("- (暂无)")
+                if len(sec_lines) > 1:
+                    template_block = "\n".join(sec_lines) + "\n"
         return (
             f"---\nsubject_id: {profile.subject_id}\nspace_id: {profile.space_id}\n"
             f"updated_at: {profile.updated_at.isoformat()}\nsource_of_truth: memohub_db\n---\n\n"
             f"# User Profile ({profile.subject_id})\n\n"
             f"## Static Facts\n{static_md}\n\n"
             f"## Dynamic Context\n{dynamic_md}\n"
+            f"{template_block}"
         )
 
     @staticmethod

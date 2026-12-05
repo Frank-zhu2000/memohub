@@ -1,0 +1,50 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "memohub.configMapName" . }}
+  labels:
+    {{- include "memohub.labels" . | nindent 4 }}
+data:
+  PYTHONUTF8: "1"
+  MEMOHUB_MODE: {{ .Values.config.mode | toString | quote }}
+  MEMOHUB_HOST: {{ .Values.config.host | toString | quote }}
+  MEMOHUB_PORT: {{ .Values.config.port | int | toString | quote }}
+  MEMOHUB_LLM_BASE_URL: {{ .Values.config.llmBaseUrl | toString | quote }}
+  MEMOHUB_LLM_MODEL: {{ .Values.config.llmModel | toString | quote }}
+  MEMOHUB_LLM_TIMEOUT_S: {{ .Values.config.llmTimeoutS | toString | quote }}
+  MEMOHUB_LLM_REASONING_EFFORT: {{ .Values.config.llmReasoningEffort | toString | quote }}
+  MEMOHUB_EMBEDDING_BASE_URL: {{ .Values.config.embeddingBaseUrl | toString | quote }}
+  MEMOHUB_EMBEDDING_MODEL: {{ .Values.config.embeddingModel | toString | quote }}
+  MEMOHUB_EMBEDDING_DIM: {{ .Values.config.embeddingDim | toString | quote }}
+  MEMOHUB_EMBEDDING_TIMEOUT_S: {{ .Values.config.embeddingTimeoutS | toString | quote }}
+  MEMOHUB_ENABLE_RERANK: {{ .Values.config.enableRerank | toString | quote }}
+  MEMOHUB_RERANK_BASE_URL: {{ .Values.config.rerankBaseUrl | toString | quote }}
+  MEMOHUB_RERANK_MODEL: {{ .Values.config.rerankModel | toString | quote }}
+  MEMOHUB_RERANK_TIMEOUT_S: {{ .Values.config.rerankTimeoutS | toString | quote }}
+  MEMOHUB_BUFFER_TURNS: {{ .Values.config.bufferTurns | toString | quote }}
+  MEMOHUB_DEFAULT_RECALL_BUDGET_TOKENS: {{ .Values.config.defaultRecallBudgetTokens | toString | quote }}
+  MEMOHUB_RECALL_TIMEOUT_MS: {{ .Values.config.recallTimeoutMs | toString | quote }}
+  MEMOHUB_BLOCK_PROMPT_INJECTION: {{ .Values.config.blockPromptInjection | toString | quote }}
+  MEMOHUB_DREAM_INTERVAL_S: {{ .Values.config.dreamIntervalS | toString | quote }}
+  MEMOHUB_DREAM_MIN_FACTS: {{ .Values.config.dreamMinFacts | toString | quote }}
+  MEMOHUB_DREAM_DECAY_HALF_LIFE_DAYS: {{ .Values.config.dreamDecayHalfLifeDays | toString | quote }}
+  MEMOHUB_OFFLOAD_THRESHOLD_CHARS: {{ .Values.config.offloadThresholdChars | toString | quote }}
+  MEMOHUB_ENABLE_REDIS: {{ (or .Values.config.enableRedis .Values.redis.internal.enabled) | toString | quote }}
+  MEMOHUB_REDIS_CACHE_TTL_S: {{ .Values.config.redisCacheTtlS | toString | quote }}
+  MEMOHUB_REDIS_LOCK_TTL_MS: {{ .Values.config.redisLockTtlMs | toString | quote }}
+  MEMOHUB_KMS_PROVIDER: {{ .Values.config.kmsProvider | toString | quote }}
+  MEMOHUB_KMS_KEY_ID: {{ .Values.config.kmsKeyId | toString | quote }}
+  MEMOHUB_KMS_HTTP_URL: {{ .Values.config.kmsHttpUrl | toString | quote }}
+  MEMOHUB_KMS_TIMEOUT_S: {{ .Values.config.kmsTimeoutS | toString | quote }}
+  MEMOHUB_ENABLE_ARCHIVE: {{ .Values.config.enableArchive | toString | quote }}
+  MEMOHUB_ARCHIVE_S3_ENDPOINT: {{ .Values.config.archiveS3Endpoint | toString | quote }}
+  MEMOHUB_ARCHIVE_S3_REGION: {{ .Values.config.archiveS3Region | toString | quote }}
+  MEMOHUB_ARCHIVE_S3_BUCKET: {{ .Values.config.archiveS3Bucket | toString | quote }}
+  MEMOHUB_ARCHIVE_S3_PREFIX: {{ .Values.config.archiveS3Prefix | toString | quote }}
+  MEMOHUB_ARCHIVE_S3_PATH_STYLE: {{ .Values.config.archiveS3PathStyle | toString | quote }}
+  MEMOHUB_ARCHIVE_AFTER_DAYS: {{ .Values.config.archiveAfterDays | toString | quote }}
+  MEMOHUB_ARCHIVE_TIMEOUT_S: {{ .Values.config.archiveTimeoutS | toString | quote }}
+  MEMOHUB_MODEL_PRICING_JSON: {{ .Values.config.modelPricingJson | toString | quote }}
+  {{- range $key, $val := .Values.config.extraEnv }}
+  {{ $key }}: {{ $val | toString | quote }}
+  {{- end }}

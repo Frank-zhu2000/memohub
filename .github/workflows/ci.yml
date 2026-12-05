@@ -30,11 +30,29 @@ jobs:
       - name: Sync dependencies (personal + team + dev)
         run: uv sync --frozen --extra personal --extra team --extra dev
 
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+
       - name: Ruff lint
         run: uv run ruff check src tests plugins/claude-code/scripts plugins/cursor/scripts plugins/codex/scripts
 
       - name: Pytest full suite (-W error)
         run: uv run pytest -v -W error
+
+      - name: Helm Chart lint & multi-profile template validation
+        run: |
+          helm lint --strict charts/memohub
+          helm template mh-default charts/memohub > /dev/null
+          helm template mh-ext charts/memohub --set secrets.existingSecret=corp-memohub-secret > /dev/null
+          helm template mh-full charts/memohub \
+            --set api.autoscaling.enabled=true \
+            --set mcp.enabled=true \
+            --set proxy.enabled=true \
+            --set postgresql.internal.enabled=true \
+            --set redis.internal.enabled=true \
+            --set ingress.enabled=true \
+            --set networkPolicy.enabled=true \
+            --set serviceMonitor.enabled=true > /dev/null
 
       - name: 96-case Q1-Q12 benchmark eval gate
         run: uv run memohub eval --json

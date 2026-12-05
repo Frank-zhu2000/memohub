@@ -1,0 +1,13 @@
+apiVersion: v2
+name: memohub
+description: Unified governable memory platform for personal, team, and enterprise agent infra.
+type: application
+version: 0.9.0
+appVersion: "0.3.0"
+keywords:
+  - memohub
+  - ai-memory
+  - mcp
+  - pgvector
+  - multi-tenant
+home: https://github.com/memohub/memohub

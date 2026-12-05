@@ -1,0 +1,262 @@
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ghcr.io/memohub/memohub
+  pullPolicy: IfNotPresent
+  tag: ""
+
+imagePullSecrets: []
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+
+config:
+  mode: "team"
+  host: "0.0.0.0"
+  port: 8765
+  llmBaseUrl: "https://api.deepseek.com/v1"
+  llmModel: "deepseek-chat"
+  llmTimeoutS: "90"
+  llmReasoningEffort: ""
+  embeddingBaseUrl: "https://api.siliconflow.cn/v1"
+  embeddingModel: "BAAI/bge-m3"
+  embeddingDim: "1024"
+  embeddingTimeoutS: "30"
+  enableRerank: false
+  rerankBaseUrl: ""
+  rerankModel: ""
+  rerankTimeoutS: "15"
+  bufferTurns: "5"
+  defaultRecallBudgetTokens: "2048"
+  recallTimeoutMs: "500"
+  blockPromptInjection: true
+  dreamIntervalS: "0"
+  dreamMinFacts: "3"
+  dreamDecayHalfLifeDays: "30.0"
+  offloadThresholdChars: "8000"
+  enableRedis: false
+  redisCacheTtlS: "120"
+  redisLockTtlMs: "30000"
+  kmsProvider: "local"
+  kmsKeyId: "master-v1"
+  kmsHttpUrl: ""
+  kmsTimeoutS: "10"
+  enableArchive: false
+  archiveS3Endpoint: ""
+  archiveS3Region: "us-east-1"
+  archiveS3Bucket: ""
+  archiveS3Prefix: "memohub"
+  archiveS3PathStyle: true
+  archiveAfterDays: "30"
+  archiveTimeoutS: "30"
+  modelPricingJson: ""
+  extraEnv: {}
+
+# Set secrets.existingSecret to mount a pre-provisioned Kubernetes Secret
+# containing MEMOHUB_API_KEY, MEMOHUB_POSTGRES_DSN, MEMOHUB_LLM_API_KEY,
+# MEMOHUB_EMBEDDING_API_KEY, MEMOHUB_REDIS_URL, MEMOHUB_KMS_MASTER_KEY,
+# MEMOHUB_ARCHIVE_S3_ACCESS_KEY, MEMOHUB_ARCHIVE_S3_SECRET_KEY, and
+# MEMOHUB_ERASURE_CERT_SIGNING_KEY.
+secrets:
+  existingSecret: ""
+  apiKey: ""
+  postgresDsn: ""
+  llmApiKey: ""
+  embeddingApiKey: ""
+  rerankApiKey: ""
+  webhookSigningSecret: ""
+  redisUrl: ""
+  kmsMasterKey: ""
+  kmsHttpToken: ""
+  archiveS3AccessKey: ""
+  archiveS3SecretKey: ""
+  erasureCertSigningKey: ""
+
+api:
+  replicaCount: 2
+  port: 8765
+  service:
+    type: ClusterIP
+    port: 8765
+    annotations: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  livenessProbe:
+    httpGet:
+      path: /health
+      port: http
+    initialDelaySeconds: 15
+    periodSeconds: 15
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readinessProbe:
+    httpGet:
+      path: /health
+      port: http
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: 80
+  pdb:
+    enabled: true
+    minAvailable: 1
+    maxUnavailable: null
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+mcp:
+  enabled: false
+  replicaCount: 1
+  port: 8766
+  path: "/mcp"
+  tenantId: "local"
+  spaceId: "personal:owner"
+  userId: "owner"
+  agentId: "mcp-client"
+  service:
+    type: ClusterIP
+    port: 8766
+    annotations: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+proxy:
+  enabled: false
+  replicaCount: 1
+  port: 8767
+  tenantId: "local"
+  spaceId: "personal:owner"
+  userId: "owner"
+  agentId: "llm-proxy"
+  openaiUpstream: "https://api.openai.com/v1"
+  anthropicUpstream: "https://api.anthropic.com"
+  allowedUpstreamHosts: ""
+  recallTimeoutMs: "200"
+  service:
+    type: ClusterIP
+    port: 8767
+    annotations: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Production deployments should use managed external PostgreSQL + pgvector via secrets.postgresDsn
+# or secrets.existingSecret. Enable postgresql.internal only for dev/staging self-contained tests.
+postgresql:
+  internal:
+    enabled: false
+    image:
+      repository: pgvector/pgvector
+      tag: pg16
+      pullPolicy: IfNotPresent
+    port: 5432
+    auth:
+      username: memohub
+      password: memohub
+      database: memohub
+    persistence:
+      enabled: true
+      storageClass: ""
+      size: 20Gi
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        cpu: "1"
+        memory: 2Gi
+
+# Production deployments should use managed external Redis via secrets.redisUrl
+# or secrets.existingSecret. Enable redis.internal only for dev/staging self-contained tests.
+redis:
+  internal:
+    enabled: false
+    image:
+      repository: redis
+      tag: 7-alpine
+      pullPolicy: IfNotPresent
+    port: 6379
+    appendonly: true
+    persistence:
+      enabled: true
+      storageClass: ""
+      size: 5Gi
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: memohub.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+networkPolicy:
+  enabled: false
+  ingressFrom: []
+  allowExternalEgress: true
+
+serviceMonitor:
+  enabled: false
+  namespace: ""
+  interval: 30s
+  scrapeTimeout: 10s
+  path: /metrics
+  labels: {}
+  bearerTokenSecret:
+    name: ""
+    key: MEMOHUB_API_KEY

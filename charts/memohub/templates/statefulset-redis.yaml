@@ -1,0 +1,105 @@
+{{- if .Values.redis.internal.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "memohub.fullname" . }}-redis
+  labels:
+    {{- include "memohub.labels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+spec:
+  type: ClusterIP
+  ports:
+    - name: redis
+      port: {{ .Values.redis.internal.port }}
+      targetPort: redis
+      protocol: TCP
+  selector:
+    {{- include "memohub.redisSelectorLabels" . | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "memohub.fullname" . }}-redis
+  labels:
+    {{- include "memohub.labels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+spec:
+  serviceName: {{ include "memohub.fullname" . }}-redis
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "memohub.redisSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "memohub.labels" . | nindent 8 }}
+        app.kubernetes.io/component: redis
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+      containers:
+        - name: redis
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          image: {{ printf "%s:%s" .Values.redis.internal.image.repository .Values.redis.internal.image.tag | quote }}
+          imagePullPolicy: {{ .Values.redis.internal.image.pullPolicy }}
+          command:
+            - redis-server
+            {{- if .Values.redis.internal.appendonly }}
+            - --appendonly
+            - "yes"
+            {{- end }}
+          ports:
+            - name: redis
+              containerPort: {{ .Values.redis.internal.port }}
+              protocol: TCP
+          livenessProbe:
+            exec:
+              command:
+                - redis-cli
+                - ping
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+          readinessProbe:
+            exec:
+              command:
+                - redis-cli
+                - ping
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          resources:
+            {{- toYaml .Values.redis.internal.resources | nindent 12 }}
+      {{- if not .Values.redis.internal.persistence.enabled }}
+      volumes:
+        - name: data
+          emptyDir: {}
+      {{- end }}
+  {{- if .Values.redis.internal.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        {{- if .Values.redis.internal.persistence.storageClass }}
+        storageClassName: {{ .Values.redis.internal.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.redis.internal.persistence.size }}
+  {{- end }}
+{{- end }}

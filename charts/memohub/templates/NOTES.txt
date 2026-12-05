@@ -1,0 +1,27 @@
+MemoHub ({{ .Chart.AppVersion }}) has been deployed!
+
+1. Core API Service:
+   kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "memohub.fullname" . }}-api {{ .Values.api.service.port }}:{{ .Values.api.service.port }}
+   Health check:  http://127.0.0.1:{{ .Values.api.service.port }}/health
+   Metrics:       http://127.0.0.1:{{ .Values.api.service.port }}/metrics (requires Bearer token + admin role in team mode)
+{{- if .Values.mcp.enabled }}
+
+2. MCP Streamable HTTP Service:
+   svc/{{ include "memohub.fullname" . }}-mcp:{{ .Values.mcp.service.port }}{{ .Values.mcp.path }}
+{{- end }}
+{{- if .Values.proxy.enabled }}
+
+3. LLM Proxy Service:
+   svc/{{ include "memohub.fullname" . }}-proxy:{{ .Values.proxy.service.port }}
+{{- end }}
+{{- if .Values.ingress.enabled }}
+
+4. Ingress Hosts:
+{{- range .Values.ingress.hosts }}
+   - {{ .host }}
+{{- end }}
+{{- end }}
+
+Security reminder:
+- For production, provide credentials via `secrets.existingSecret` rather than inline Helm values.
+- Internal PostgreSQL/Redis StatefulSets (`postgresql.internal.enabled` / `redis.internal.enabled`) are intended for dev/staging only.

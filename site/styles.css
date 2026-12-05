@@ -852,6 +852,99 @@ a:focus-visible {
   font-family: var(--font-mono);
   font-size: 13px;
   line-height: 1.8;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Console Product Tour Frame */
+.console-frame {
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: var(--surface);
+  box-shadow: var(--shadow-soft);
+}
+
+.console-shot {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: var(--bg-subtle);
+}
+
+.console-caption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 13.5px;
+  color: var(--ink-secondary);
+}
+
+.console-route {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+/* Multi-Harness 1px Hairline Grid */
+.eco-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--border);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.eco-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 24px 24px 22px;
+  background: var(--surface);
+  color: inherit;
+  text-decoration: none;
+  transition: background-color 140ms var(--ease-out);
+}
+
+.eco-cell:hover {
+  background: var(--surface-hover);
+}
+
+.eco-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.eco-name {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+}
+
+.eco-tag {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.eco-desc {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--ink-secondary);
 }
 
 /* Footer */
@@ -910,6 +1003,10 @@ a:focus-visible {
     grid-template-columns: 1fr;
   }
 
+  .eco-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .bench-index {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -947,6 +1044,15 @@ a:focus-visible {
 
   .editorial-cell {
     padding: 28px 24px;
+  }
+
+  .eco-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .console-caption {
+    padding: 12px 16px;
+    font-size: 13px;
   }
 
   .bench-index {

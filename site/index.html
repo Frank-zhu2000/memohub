@@ -24,6 +24,8 @@
       <nav class="main-nav" aria-label="Primary Navigation">
         <a href="#architecture" data-i18n="nav.arch">架构</a>
         <a href="#enterprise" data-i18n="nav.enterprise">能力</a>
+        <a href="#console-tour" data-i18n="nav.console">控制台</a>
+        <a href="#ecosystem" data-i18n="nav.eco">生态</a>
         <a href="#benchmarks" data-i18n="nav.bench">验证</a>
         <a href="#quickstart" data-i18n="nav.start">部署</a>
       </nav>
@@ -214,6 +216,47 @@
       </div>
     </section>
 
+    <!-- Console Product Tour (Live Dark/Light Captures) -->
+    <section id="console-tour" class="section">
+      <div class="container">
+        <div class="section-bar">
+          <h2 class="section-title" data-i18n="tour.title">治理控制台</h2>
+
+          <div class="seg-group" role="tablist" aria-label="Console Views">
+            <button class="seg-btn is-active" type="button" role="tab" aria-selected="true" data-console="explore" data-i18n="tour.tabExplore">检索溯源</button>
+            <button class="seg-btn" type="button" role="tab" aria-selected="false" data-console="reviews" data-i18n="tour.tabReviews">团队审批</button>
+            <button class="seg-btn" type="button" role="tab" aria-selected="false" data-console="erasure" data-i18n="tour.tabErasure">遗忘证书</button>
+            <button class="seg-btn" type="button" role="tab" aria-selected="false" data-console="quotas" data-i18n="tour.tabQuotas">配额成本</button>
+          </div>
+        </div>
+
+        <figure class="console-frame">
+          <img
+            id="console-tour-img"
+            class="console-shot"
+            src="assets/console/console-explore-light.png"
+            alt="MemoHub Governance Console"
+            loading="lazy"
+          >
+          <figcaption class="console-caption">
+            <span id="console-tour-caption" data-i18n="tour.capExplore">按 mem:// 分层渐进浏览、混合向量与中文 BM25 召回，以及带编号引用的 Reflect 溯源问答。</span>
+            <span class="console-route">/console</span>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <!-- Multi-Harness Ecosystem (1px Hairline Grid) -->
+    <section id="ecosystem" class="section section-tinted">
+      <div class="container">
+        <div class="section-bar">
+          <h2 class="section-title" data-i18n="eco.title">多端生态</h2>
+        </div>
+
+        <div id="eco-grid" class="eco-grid" aria-label="Supported Harnesses and Protocols"></div>
+      </div>
+    </section>
+
     <!-- Benchmarks -->
     <section id="benchmarks" class="section">
       <div class="container">
@@ -249,7 +292,8 @@
         <div class="code-window">
           <div class="code-header">
             <div class="code-tabs" role="tablist" aria-label="Deployment Modes">
-              <button class="code-tab is-active" type="button" data-snippet="personal" data-i18n="start.tabPersonal">单机</button>
+              <button class="code-tab is-active" type="button" data-snippet="agent" data-i18n="start.tabAgent">Agent 安装</button>
+              <button class="code-tab" type="button" data-snippet="personal" data-i18n="start.tabPersonal">单机</button>
               <button class="code-tab" type="button" data-snippet="compose" data-i18n="start.tabCompose">Compose</button>
               <button class="code-tab" type="button" data-snippet="helm" data-i18n="start.tabHelm">Helm</button>
               <button class="code-tab" type="button" data-snippet="mcp" data-i18n="start.tabMcp">评测与代理</button>
@@ -272,6 +316,7 @@
       </div>
       <div class="footer-links">
         <a href="https://github.com/Frank-zhu2000/memohub" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/Frank-zhu2000/memohub/blob/main/INSTALL.md" target="_blank" rel="noopener noreferrer">INSTALL.md</a>
         <a href="diagrams/memohub-architecture.html" target="_blank" rel="noopener noreferrer" data-i18n="footer.arch">架构图</a>
         <a href="diagrams/memohub-dataflow.html" target="_blank" rel="noopener noreferrer" data-i18n="footer.flow">数据流</a>
         <a href="https://github.com/Frank-zhu2000/memohub/blob/main/docs/openapi.json" target="_blank" rel="noopener noreferrer">OpenAPI</a>

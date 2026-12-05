@@ -11,6 +11,99 @@ const SVG_ASSETS = Object.freeze({
   },
 });
 
+const CONSOLE_SHOTS = Object.freeze({
+  explore: {
+    light: "assets/console/console-explore-light.png",
+    dark: "assets/console/console-explore-dark.png",
+    captionKey: "tour.capExplore",
+    route: "/console · explore",
+  },
+  reviews: {
+    light: "assets/console/console-reviews-light.png",
+    dark: "assets/console/console-reviews-dark.png",
+    captionKey: "tour.capReviews",
+    route: "/console · reviews",
+  },
+  erasure: {
+    light: "assets/console/console-erasure-light.png",
+    dark: "assets/console/console-erasure-dark.png",
+    captionKey: "tour.capErasure",
+    route: "/console · rtbf",
+  },
+  quotas: {
+    light: "assets/console/console-quotas-light.png",
+    dark: "assets/console/console-quotas-dark.png",
+    captionKey: "tour.capQuotas",
+    route: "/console · finops",
+  },
+});
+
+const ECOSYSTEM_ITEMS = Object.freeze([
+  {
+    name: "Claude Code",
+    tag: "Hook · Fail-Open",
+    zh: "SessionStart / UserPromptSubmit / Stop 原生钩子，零额外 Tool Call。",
+    en: "Native lifecycle hooks with zero extra tool calls and strict fail-open safety.",
+    href: "https://github.com/Frank-zhu2000/memohub/blob/main/plugins/claude-code/README.md",
+  },
+  {
+    name: "Cursor",
+    tag: "Hook · Stdlib",
+    zh: "纯 Python 标准库原生 Hook，支持双引号路径与 Windows UTF-8。",
+    en: "Pure-stdlib native hooks engineered for cross-platform UTF-8 reliability.",
+    href: "https://github.com/Frank-zhu2000/memohub/blob/main/plugins/cursor/README.md",
+  },
+  {
+    name: "Codex CLI",
+    tag: "Notify + MCP",
+    zh: "原生 notify 回合捕获并配套标准 MCP 配置模板。",
+    en: "Native turn-capture notify hook paired with ready-to-use MCP config.",
+    href: "https://github.com/Frank-zhu2000/memohub/blob/main/plugins/codex/README.md",
+  },
+  {
+    name: "OpenCode",
+    tag: "ESM · Zero-Dep",
+    zh: "零三方依赖原生 ESM 插件，纯 fetch 异步注入记忆上下文。",
+    en: "Zero-dependency ESM plugin built on native fetch and AbortSignal timeouts.",
+    href: "https://github.com/Frank-zhu2000/memohub/blob/main/plugins/opencode/README.md",
+  },
+  {
+    name: "Agent Plugins 1.0",
+    tag: "Portable · SKILL",
+    zh: "跨 IDE / CLI 便携插件包，内置 Personal 与 Team 双模式模板。",
+    en: "Portable multi-harness bundle shipping Personal stdio & Team HTTP configs.",
+    href: "https://github.com/Frank-zhu2000/memohub/blob/main/packages/agent-plugin/README.md",
+  },
+  {
+    name: "MCP Server",
+    tag: "11 Tools",
+    zh: "纯 HTTP 薄壳，覆盖 Recall、Reflect、槽位、审批与 RTBF 证书核验。",
+    en: "11 thin-shell tools over stdio or Bearer-authenticated Streamable HTTP.",
+    href: "https://github.com/Frank-zhu2000/memohub/blob/main/packages/agent-plugin/skills/memohub-memory/SKILL.md",
+  },
+  {
+    name: "Zero-Code LLM Proxy",
+    tag: "OpenAI / Anthropic",
+    zh: "透明代理 SSE 流式对话，自动注入与捕获记忆且 SSRF 白名单隔离。",
+    en: "Transparent SSE proxy injecting and capturing memory with SSRF allowlists.",
+    href: "#quickstart",
+  },
+  {
+    name: "Mem0 Compatibility",
+    tag: "/compat/mem0",
+    zh: "兼容 /v1/memories 与 /v3/memories/*，现有 Mem0 客户端平滑迁移。",
+    en: "Drop-in /v1/memories & /v3/memories/* base URL for seamless migration.",
+    href: "https://github.com/Frank-zhu2000/memohub/blob/main/docs/openapi.json",
+  },
+  {
+    name: "AgentScope Adapter",
+    tag: "Python · Async/Sync",
+    zh: "零重依赖独立适配器，支持异步与同步记忆读写接口。",
+    en: "Standalone zero-heavy-dep adapter exposing async and sync memory calls.",
+    href: "https://github.com/Frank-zhu2000/memohub/blob/main/src/memohub/adapters/agentscope.py",
+  },
+]);
+
 const DIAGRAM_PAGES = Object.freeze({
   arch: "diagrams/memohub-architecture.html",
   dataflow: "diagrams/memohub-dataflow.html",
@@ -20,6 +113,8 @@ const I18N = {
   zh: {
     "nav.arch": "架构",
     "nav.enterprise": "能力",
+    "nav.console": "控制台",
+    "nav.eco": "生态",
     "nav.bench": "验证",
     "nav.start": "部署",
     "btn.themeLight": "浅色",
@@ -67,6 +162,16 @@ const I18N = {
     "ent.m3Desc": "按租户实时管控并发、用量与存储上限，自动归集各类模型开销并暴露监控指标。",
     "ent.m4Title": "零构建治理控制台",
     "ent.m4Desc": "内置独立 Web 后台并支持宿主嵌入，统一管理空间检索、团队审批、权限与审计。",
+    "tour.title": "治理控制台",
+    "tour.tabExplore": "检索溯源",
+    "tour.tabReviews": "团队审批",
+    "tour.tabErasure": "遗忘证书",
+    "tour.tabQuotas": "配额成本",
+    "tour.capExplore": "按 mem:// 分层渐进浏览、混合向量与中文 BM25 召回，以及带编号引用的 Reflect 溯源问答。",
+    "tour.capReviews": "配置空间级审批策略，待审提案与主检索隔离零污染，支持逐条批准、拒绝与 CAS 一键撤回。",
+    "tour.capErasure": "执行前零副作用预演全库与冷存影响，擦除并销毁主体 DEK 后签发防篡改 HMAC-SHA256 证书。",
+    "tour.capQuotas": "四维实时租户配额进度监控、零 PII Prometheus 指标与五类模型操作成本台账。",
+    "eco.title": "多端生态",
     "bench.title": "全链路验证",
     "bench.filterAll": "全部",
     "bench.filterV01": "核心",
@@ -74,6 +179,7 @@ const I18N = {
     "bench.filterV03": "认知",
     "bench.filterV10": "企业",
     "start.title": "三分钟启动",
+    "start.tabAgent": "Agent 安装",
     "start.tabPersonal": "单机",
     "start.tabCompose": "Compose",
     "start.tabHelm": "Helm",
@@ -87,6 +193,8 @@ const I18N = {
   en: {
     "nav.arch": "Architecture",
     "nav.enterprise": "Governance",
+    "nav.console": "Console",
+    "nav.eco": "Integrations",
     "nav.bench": "Verification",
     "nav.start": "Deploy",
     "btn.themeLight": "Light",
@@ -134,6 +242,16 @@ const I18N = {
     "ent.m3Desc": "Enforce per-tenant QPS, token budgets, item limits, and storage caps alongside itemized model cost tracking.",
     "ent.m4Title": "Built-In Governance Console",
     "ent.m4Desc": "Zero-build admin interface ready for standalone or embedded use across search, approvals, access, and audits.",
+    "tour.title": "Governance Console",
+    "tour.tabExplore": "Recall & Reflect",
+    "tour.tabReviews": "Approvals",
+    "tour.tabErasure": "Signed RTBF",
+    "tour.tabQuotas": "Quotas & Cost",
+    "tour.capExplore": "Drill down mem:// tiers, run hybrid vector + BM25 + graph recall, and answer via read-only Reflect citations.",
+    "tour.capReviews": "Gate shared spaces with review policies, isolate pending drafts, and approve, reject, or CAS-retract entries.",
+    "tour.capErasure": "Run zero-side-effect dry-run impact scans, shred subject DEKs, and verify tamper-evident HMAC-SHA256 certificates.",
+    "tour.capQuotas": "Monitor 4D tenant quotas in real time alongside zero-PII Prometheus metrics and 5-operation USD cost ledgers.",
+    "eco.title": "Integrations",
     "bench.title": "Verified Coverage",
     "bench.filterAll": "All",
     "bench.filterV01": "Core",
@@ -141,6 +259,7 @@ const I18N = {
     "bench.filterV03": "Cognition",
     "bench.filterV10": "Enterprise",
     "start.title": "Deploy in Minutes",
+    "start.tabAgent": "Agent Setup",
     "start.tabPersonal": "Local",
     "start.tabCompose": "Compose",
     "start.tabHelm": "Helm",
@@ -248,6 +367,11 @@ const BENCHMARKS = [
 ];
 
 const SNIPPETS = {
+  agent: {
+    zh: `请帮我检查或克隆 https://github.com/Frank-zhu2000/memohub，严格按照仓库根目录的 INSTALL.md 引导我完成本地安装、环境自检与接入验证。注意：绝不要在对话中索要或打印我的明文 API Key，让我自己在本地编辑 .env，并用 \`uv run memohub doctor --json\` 和 \`uv run memohub eval --json\` 验证就绪。`,
+    en: `Help me clone https://github.com/Frank-zhu2000/memohub if needed, then follow INSTALL.md to install, configure, and verify MemoHub locally. Do not ask me to paste plaintext API keys in chat or print .env—let me edit .env locally and verify readiness via \`uv run memohub doctor --json\` and \`uv run memohub eval --json\`.`,
+  },
+
   personal: `cp .env.example .env
 uv sync --extra personal --extra dev
 PYTHONUTF8=1 uv run memohub up --mode personal --with-mcp
@@ -280,8 +404,9 @@ const state = {
   preview: "acl",
   diagram: "arch",
   render: "interactive",
+  consoleTab: "explore",
   group: "all",
-  snippet: "personal",
+  snippet: "agent",
 };
 
 function el(tag, className = "", text = "") {
@@ -301,6 +426,7 @@ function applyTheme(theme) {
   }
   updateThemeButton();
   updateDiagramView();
+  updateConsoleTour();
 }
 
 function updateThemeButton() {
@@ -333,7 +459,10 @@ function applyLang(lang) {
 
   updateThemeButton();
   renderPreview();
+  updateConsoleTour();
+  renderEcosystem();
   renderBenchmarks();
+  renderSnippet();
 }
 
 function renderPreview() {
@@ -419,10 +548,56 @@ function renderBenchmarks() {
   }
 }
 
+function updateConsoleTour() {
+  const img = document.getElementById("console-tour-img");
+  const cap = document.getElementById("console-tour-caption");
+  const route = document.querySelector(".console-route");
+  if (!img || !cap) return;
+
+  const spec = CONSOLE_SHOTS[state.consoleTab] || CONSOLE_SHOTS.explore;
+  const src = spec[state.theme] || spec.light;
+  if (img.getAttribute("src") !== src) {
+    img.setAttribute("src", src);
+  }
+  const dict = I18N[state.lang] || I18N.zh;
+  cap.textContent = dict[spec.captionKey] || "";
+  if (route) {
+    route.textContent = spec.route;
+  }
+}
+
+function renderEcosystem() {
+  const grid = document.getElementById("eco-grid");
+  if (!grid) return;
+  grid.replaceChildren();
+
+  for (const item of ECOSYSTEM_ITEMS) {
+    const link = el("a", "eco-cell");
+    link.setAttribute("href", item.href);
+    if (item.href.startsWith("http")) {
+      link.setAttribute("target", "_blank");
+      link.setAttribute("rel", "noopener noreferrer");
+    }
+    const head = el("div", "eco-head");
+    head.append(el("h3", "eco-name", item.name), el("span", "eco-tag", item.tag));
+    const desc = el("p", "eco-desc", state.lang === "en" ? item.en : item.zh);
+    link.append(head, desc);
+    grid.append(link);
+  }
+}
+
+function getActiveSnippetText() {
+  const entry = SNIPPETS[state.snippet] || SNIPPETS.personal;
+  if (typeof entry === "string") {
+    return entry;
+  }
+  return entry[state.lang] || entry.zh;
+}
+
 function renderSnippet() {
   const codeEl = document.getElementById("quickstart-code");
   if (!codeEl) return;
-  codeEl.textContent = SNIPPETS[state.snippet] || SNIPPETS.personal;
+  codeEl.textContent = getActiveSnippetText();
 }
 
 function bindControls() {
@@ -480,6 +655,20 @@ function bindControls() {
     });
   });
 
+  document.querySelectorAll("[data-console]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.getAttribute("data-console");
+      if (!target) return;
+      state.consoleTab = target;
+      document.querySelectorAll("[data-console]").forEach((other) => {
+        const active = other === btn;
+        other.classList.toggle("is-active", active);
+        other.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      updateConsoleTour();
+    });
+  });
+
   document.querySelectorAll("[data-group]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const grp = btn.getAttribute("data-group");
@@ -507,7 +696,7 @@ function bindControls() {
   const copyBtn = document.getElementById("copy-code-btn");
   if (copyBtn) {
     copyBtn.addEventListener("click", async () => {
-      const text = SNIPPETS[state.snippet] || "";
+      const text = getActiveSnippetText();
       try {
         await navigator.clipboard.writeText(text);
         copyBtn.textContent = I18N[state.lang]["start.copied"];

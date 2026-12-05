@@ -214,7 +214,11 @@ async function apiRequest(method, routeKey, options = {}) {
 
   if (!response.ok) {
     let detail = typeof payload === "string" ? payload : payload?.detail || response.statusText;
-    if (response.status === 429) {
+    if (response.status === 401) {
+      setContextDrawerOpen(true);
+      byId("ctx-token").focus();
+      setStatus(`401 Unauthorized — 请在上方会话上下文中填写有效的 Bearer Token`, "danger");
+    } else if (response.status === 429) {
       const retryAfter = response.headers.get("Retry-After") || payload?.retry_after_s || "?";
       const dim = payload?.quota_dimension ? ` [${payload.quota_dimension}]` : "";
       detail = `429 Quota Exceeded${dim} (Retry-After: ${retryAfter}s) — ${detail}`;
@@ -289,6 +293,31 @@ function parseSlotValue(rawText, valueType) {
  * Theme, SessionStorage Token & Navigation
  * ========================================================================== */
 
+function setContextDrawerOpen(open) {
+  const drawer = byId("context-drawer");
+  const toggleBtn = byId("btn-context-toggle");
+  const embedToggleBtn = byId("btn-context-toggle-embed");
+  drawer.hidden = !open;
+  toggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  embedToggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+function syncContextSummary() {
+  const ctx = getContext();
+  byId("ctx-summary-tenant").textContent = ctx.tenantId;
+  byId("ctx-summary-space").textContent = ctx.spaceId;
+  byId("ctx-summary-embed").textContent = `${ctx.tenantId} · ${ctx.spaceId}`;
+  const authTag = byId("ctx-summary-auth");
+  authTag.hidden = !ctx.token;
+}
+
+function syncThemeButtons() {
+  const isDark = document.documentElement.dataset.theme === "dark";
+  const label = isDark ? "浅色" : "深色";
+  byId("btn-theme").textContent = label;
+  byId("btn-theme-embed").textContent = label;
+}
+
 function initThemeAndSession() {
   const tokenInput = byId("ctx-token");
   try {
@@ -299,16 +328,40 @@ function initThemeAndSession() {
   } catch {
     // Ignore restricted storage contexts.
   }
-  tokenInput.addEventListener("input", () => {
-    try {
-      const val = tokenInput.value;
-      if (val) {
-        window.sessionStorage.setItem(SESSION_KEYS.token, val);
-      } else {
-        window.sessionStorage.removeItem(SESSION_KEYS.token);
+
+  for (const fieldId of [
+    "ctx-token",
+    "ctx-tenant",
+    "ctx-user",
+    "ctx-agent",
+    "ctx-roles",
+    "ctx-space",
+    "ctx-subject",
+  ]) {
+    byId(fieldId).addEventListener("input", () => {
+      if (fieldId === "ctx-token") {
+        try {
+          const val = tokenInput.value;
+          if (val) {
+            window.sessionStorage.setItem(SESSION_KEYS.token, val);
+          } else {
+            window.sessionStorage.removeItem(SESSION_KEYS.token);
+          }
+        } catch {
+          // Ignore restricted storage contexts.
+        }
       }
-    } catch {
-      // Ignore restricted storage contexts.
+      syncContextSummary();
+    });
+  }
+
+  const toggleDrawer = () => setContextDrawerOpen(byId("context-drawer").hidden);
+  byId("btn-context-toggle").addEventListener("click", toggleDrawer);
+  byId("btn-context-toggle-embed").addEventListener("click", toggleDrawer);
+  byId("btn-context-close").addEventListener("click", () => setContextDrawerOpen(false));
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !byId("context-drawer").hidden) {
+      setContextDrawerOpen(false);
     }
   });
 
@@ -316,6 +369,7 @@ function initThemeAndSession() {
     const root = document.documentElement;
     const next = root.dataset.theme === "light" ? "dark" : "light";
     root.dataset.theme = next;
+    syncThemeButtons();
     try {
       window.sessionStorage.setItem(SESSION_KEYS.theme, next);
     } catch {
@@ -324,6 +378,9 @@ function initThemeAndSession() {
   };
   byId("btn-theme").addEventListener("click", toggleTheme);
   byId("btn-theme-embed").addEventListener("click", toggleTheme);
+
+  syncContextSummary();
+  syncThemeButtons();
 }
 
 function initTabs() {
@@ -352,11 +409,11 @@ async function pingHealth() {
   const pill = byId("health-pill");
   try {
     const data = await apiRequest("GET", "health");
-    pill.className = "badge badge-ok";
-    pill.textContent = `Health: ${data.status} · ${data.mode} · v${data.version}`;
+    pill.className = "health-status is-ok";
+    pill.textContent = `${data.status} · v${data.version}`;
   } catch {
-    pill.className = "badge badge-danger";
-    pill.textContent = "Health: unreachable";
+    pill.className = "health-status is-danger";
+    pill.textContent = "offline";
   }
 }
 

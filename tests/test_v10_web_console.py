@@ -133,7 +133,7 @@ async def test_console_routes_security_headers_and_openapi_isolation() -> None:
             assert "base-uri 'none'" in csp
             assert "frame-ancestors 'none'" in csp
             assert 'data-embed="0"' in resp.text
-            assert 'data-theme="dark"' in resp.text
+            assert 'data-theme="light"' in resp.text
 
 
 @pytest.mark.asyncio
@@ -142,10 +142,10 @@ async def test_console_embed_mode_theme_sanitization_and_csp_switch() -> None:
     console_app = _make_standalone_console_app()
     transport = httpx.ASGITransport(app=console_app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/console?embed=1&theme=light")
+        resp = await client.get("/console?embed=1&theme=dark")
         assert resp.status_code == 200
         assert 'data-embed="1"' in resp.text
-        assert 'data-theme="light"' in resp.text
+        assert 'data-theme="dark"' in resp.text
         assert "x-frame-options" not in resp.headers
         csp = resp.headers["content-security-policy"]
         assert "frame-ancestors 'self'" in csp
@@ -172,7 +172,7 @@ async def test_console_embed_mode_theme_sanitization_and_csp_switch() -> None:
         assert "<script>alert" not in xss_probe.text
         assert 'onload="alert' not in xss_probe.text
         assert 'data-embed="0"' in xss_probe.text
-        assert 'data-theme="dark"' in xss_probe.text
+        assert 'data-theme="light"' in xss_probe.text
         assert xss_probe.headers["x-frame-options"] == "DENY"
 
 
@@ -199,6 +199,16 @@ async def test_console_assets_allowlist_and_traversal_rejection() -> None:
         assert js_resp.headers["referrer-policy"] == "no-referrer"
         assert js_resp.headers["cache-control"] == "no-store"
         assert "default-src 'self'" in js_resp.headers["content-security-policy"]
+
+        for font_asset in (
+            "/console/assets/fonts/inter-latin-var.woff2",
+            "/console/assets/fonts/jetbrains-mono-latin-var.woff2",
+        ):
+            font_resp = await client.get(font_asset)
+            assert font_resp.status_code == 200
+            assert font_resp.headers["content-type"].lower() == "font/woff2"
+            assert font_resp.content[:4] == b"wOF2"
+            assert font_resp.headers["x-content-type-options"] == "nosniff"
 
         for bad_path in (
             "/console/assets/..%2Frouter.py",

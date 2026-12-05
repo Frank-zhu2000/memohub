@@ -1,0 +1,18 @@
+{{- if .Values.api.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "memohub.fullname" . }}-api
+  labels:
+    {{- include "memohub.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  {{- if not (kindIs "invalid" .Values.api.pdb.minAvailable) }}
+  minAvailable: {{ .Values.api.pdb.minAvailable }}
+  {{- else if not (kindIs "invalid" .Values.api.pdb.maxUnavailable) }}
+  maxUnavailable: {{ .Values.api.pdb.maxUnavailable }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "memohub.apiSelectorLabels" . | nindent 6 }}
+{{- end }}

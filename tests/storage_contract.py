@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -36,6 +36,9 @@ from memohub.models import (
     SpaceRecord,
     SubjectKeyRecord,
     SubjectKeyStatus,
+    TenantQuotaRecord,
+    UsageLedgerEntry,
+    UsageOperation,
     UserProfile,
     Visibility,
     compute_subject_key_hash,
@@ -6552,6 +6555,480 @@ async def assert_v10_m2_erasure_preview_verify_and_audit_contract(
     ]
 
 
+async def assert_v10_m3_quotas_and_usage_ledger_contract(
+    repo: StorageRepository, dim: int
+) -> None:
+    tenant_a = "tenant_m3_a"
+    tenant_b = "tenant_m3_b"
+    tz_plus8 = timezone(timedelta(hours=8))
+    month_start_utc = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+    month_start_plus8 = datetime(2026, 12, 1, 8, 0, tzinfo=tz_plus8)
+
+    # 1. Clean initial state: unset quota, zero summary, zero resources
+    assert await repo.get_tenant_quota(tenant_a) is None
+    empty_summary = await repo.query_usage_summary(tenant_a)
+    assert empty_summary.tenant_id == tenant_a
+    assert empty_summary.total_calls == 0
+    assert empty_summary.prompt_tokens == 0
+    assert empty_summary.completion_tokens == 0
+    assert empty_summary.total_tokens == 0
+    assert empty_summary.total_cost_usd == 0.0
+    assert empty_summary.estimated_calls == 0
+    assert empty_summary.by_operation == []
+    assert empty_summary.by_model == []
+    assert empty_summary.by_space == []
+    assert empty_summary.by_day == []
+
+    empty_res = await repo.get_tenant_resource_usage(tenant_a, month_start=month_start_utc)
+    assert empty_res.active_memories == 0
+    assert empty_res.storage_bytes == 0
+    assert empty_res.current_month_tokens == 0
+    assert empty_res.current_month_cost_usd == 0.0
+
+    # 2. tenant_quotas upsert, update, nullable clearing, and cross-tenant isolation
+    t_q1 = datetime(2026, 12, 1, 1, 0, tzinfo=UTC)
+    t_q2 = datetime(2026, 12, 2, 2, 0, tzinfo=UTC)
+    saved_a = await repo.upsert_tenant_quota(
+        TenantQuotaRecord(
+            tenant_id=tenant_a,
+            max_qps=20,
+            monthly_token_budget=1_000_000,
+            max_active_memories=500,
+            max_storage_bytes=10_000_000,
+            updated_by="admin_a",
+            updated_at=t_q1,
+        )
+    )
+    assert saved_a.tenant_id == tenant_a
+    assert saved_a.max_qps == 20
+    assert saved_a.monthly_token_budget == 1_000_000
+    assert saved_a.max_active_memories == 500
+    assert saved_a.max_storage_bytes == 10_000_000
+    assert saved_a.updated_by == "admin_a"
+
+    got_a = await repo.get_tenant_quota(tenant_a)
+    assert got_a is not None
+    assert got_a.max_qps == 20
+    assert got_a.monthly_token_budget == 1_000_000
+    assert await repo.get_tenant_quota(tenant_b) is None
+
+    await repo.upsert_tenant_quota(
+        TenantQuotaRecord(
+            tenant_id=tenant_b,
+            max_qps=5,
+            monthly_token_budget=None,
+            max_active_memories=10,
+            max_storage_bytes=None,
+            updated_by="admin_b",
+            updated_at=t_q1,
+        )
+    )
+    cleared_a = await repo.upsert_tenant_quota(
+        TenantQuotaRecord(
+            tenant_id=tenant_a,
+            max_qps=None,
+            monthly_token_budget=2_500_000,
+            max_active_memories=500,
+            max_storage_bytes=None,
+            updated_by="admin_a2",
+            updated_at=t_q2,
+        )
+    )
+    assert cleared_a.max_qps is None
+    assert cleared_a.monthly_token_budget == 2_500_000
+    assert cleared_a.max_storage_bytes is None
+    assert cleared_a.updated_by == "admin_a2"
+
+    got_b = await repo.get_tenant_quota(tenant_b)
+    assert got_b is not None
+    assert got_b.max_qps == 5
+    assert got_b.max_active_memories == 10
+    assert got_b.monthly_token_budget is None
+
+    # 3. usage_ledger recording, conflict guards, multi-dimensional filters, UTC day grouping
+    e1 = UsageLedgerEntry(
+        id="usage_m3_1",
+        tenant_id=tenant_a,
+        space_id="team:alpha",
+        operation=UsageOperation.EXTRACT,
+        model="deepseek-chat",
+        prompt_tokens=100,
+        completion_tokens=50,
+        total_tokens=150,
+        cost_usd=0.000123456,
+        estimated=False,
+        latency_ms=120.5,
+        created_at=datetime(2026, 11, 30, 23, 59, 59, tzinfo=UTC),
+    )
+    # 2026-12-01 08:10+08:00 == 2026-12-01 00:10 UTC
+    e2 = UsageLedgerEntry(
+        id="usage_m3_2",
+        tenant_id=tenant_a,
+        space_id="team:alpha",
+        operation=UsageOperation.EXTRACT,
+        model="deepseek-chat",
+        prompt_tokens=200,
+        completion_tokens=100,
+        total_tokens=300,
+        cost_usd=0.0001,
+        estimated=False,
+        latency_ms=80.0,
+        created_at=datetime(2026, 12, 1, 8, 10, 0, tzinfo=tz_plus8),
+    )
+    # 2026-12-02 07:30+08:00 == 2026-12-01 23:30 UTC -> MUST bucket into UTC day 2026-12-01!
+    e3 = UsageLedgerEntry(
+        id="usage_m3_3",
+        tenant_id=tenant_a,
+        space_id="team:beta",
+        operation=UsageOperation.EMBED,
+        model="BAAI/bge-m3",
+        prompt_tokens=50,
+        completion_tokens=0,
+        total_tokens=50,
+        cost_usd=0.0002,
+        estimated=True,
+        latency_ms=15.0,
+        created_at=datetime(2026, 12, 2, 7, 30, 0, tzinfo=tz_plus8),
+    )
+    e4 = UsageLedgerEntry(
+        id="usage_m3_4",
+        tenant_id=tenant_a,
+        space_id="",
+        operation=UsageOperation.REFLECT,
+        model="qwen-plus",
+        prompt_tokens=400,
+        completion_tokens=200,
+        total_tokens=600,
+        cost_usd=0.000333333,
+        estimated=True,
+        latency_ms=250.0,
+        created_at=datetime(2026, 12, 2, 12, 0, 0, tzinfo=UTC),
+    )
+    e5 = UsageLedgerEntry(
+        id="usage_m3_5",
+        tenant_id=tenant_a,
+        space_id="team:alpha",
+        operation=UsageOperation.RERANK,
+        model="BAAI/bge-reranker-v2-m3",
+        prompt_tokens=80,
+        completion_tokens=0,
+        total_tokens=80,
+        cost_usd=0.00001,
+        estimated=False,
+        latency_ms=22.0,
+        created_at=datetime(2026, 12, 3, 6, 0, 0, tzinfo=UTC),
+    )
+    e6 = UsageLedgerEntry(
+        id="usage_m3_6",
+        tenant_id=tenant_a,
+        space_id="team:alpha",
+        operation=UsageOperation.CONSOLIDATE,
+        model="deepseek-chat",
+        prompt_tokens=300,
+        completion_tokens=120,
+        total_tokens=420,
+        cost_usd=0.00025,
+        estimated=False,
+        latency_ms=190.0,
+        created_at=datetime(2026, 12, 3, 18, 0, 0, tzinfo=UTC),
+    )
+    e_b1 = UsageLedgerEntry(
+        id="usage_m3_b1",
+        tenant_id=tenant_b,
+        space_id="team:alpha",
+        operation=UsageOperation.EXTRACT,
+        model="deepseek-chat",
+        prompt_tokens=9999,
+        completion_tokens=9999,
+        total_tokens=19998,
+        cost_usd=9.99,
+        estimated=False,
+        latency_ms=50.0,
+        created_at=datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC),
+    )
+
+    for entry in (e1, e2, e3, e4, e5, e6, e_b1):
+        rec = await repo.record_usage_entry(entry)
+        assert rec.id == entry.id
+        assert rec.tenant_id == entry.tenant_id
+        assert rec.operation == entry.operation
+        assert rec.estimated is entry.estimated
+
+    # Duplicate ID (same or cross-tenant) -> symmetric ConflictError without mutating tenant_a
+    with pytest.raises(ConflictError):
+        await repo.record_usage_entry(e1)
+    with pytest.raises(ConflictError):
+        await repo.record_usage_entry(e1.model_copy(update={"tenant_id": tenant_b}))
+
+    # Unfiltered summary for tenant_a (zero bleed from tenant_b)
+    full_a = await repo.query_usage_summary(tenant_a)
+    assert full_a.total_calls == 6
+    assert full_a.prompt_tokens == 1130
+    assert full_a.completion_tokens == 470
+    assert full_a.total_tokens == 1600
+    expected_full_cost = round(0.000123456 + 0.0001 + 0.0002 + 0.000333333 + 0.00001 + 0.00025, 8)
+    assert full_a.total_cost_usd == expected_full_cost
+    assert full_a.estimated_calls == 2
+
+    # by_day strictly ascending UTC YYYY-MM-DD (e3 at +08:00 Dec 2 MUST land in Dec 1 UTC!)
+    assert [d.key for d in full_a.by_day] == [
+        "2026-11-30",
+        "2026-12-01",
+        "2026-12-02",
+        "2026-12-03",
+    ]
+    day_map = {d.key: d for d in full_a.by_day}
+    assert day_map["2026-12-01"].call_count == 2
+    assert day_map["2026-12-01"].total_tokens == 350
+    assert day_map["2026-12-01"].cost_usd == round(0.0001 + 0.0002, 8)
+    assert day_map["2026-12-01"].estimated_calls == 1
+    assert day_map["2026-12-02"].call_count == 1
+    assert day_map["2026-12-02"].total_tokens == 600
+    assert day_map["2026-12-03"].call_count == 2
+    assert day_map["2026-12-03"].total_tokens == 500
+
+    # by_operation covers all 5 operations deterministically
+    assert [o.key for o in full_a.by_operation] == [
+        "consolidate",
+        "embed",
+        "extract",
+        "reflect",
+        "rerank",
+    ]
+    op_map = {o.key: o for o in full_a.by_operation}
+    assert op_map["extract"].call_count == 2
+    assert op_map["extract"].total_tokens == 450
+    assert op_map["embed"].estimated_calls == 1
+
+    # by_model & by_space
+    assert [m.key for m in full_a.by_model] == [
+        "BAAI/bge-m3",
+        "BAAI/bge-reranker-v2-m3",
+        "deepseek-chat",
+        "qwen-plus",
+    ]
+    model_map = {m.key: m for m in full_a.by_model}
+    assert model_map["deepseek-chat"].call_count == 3
+    assert model_map["deepseek-chat"].total_tokens == 870
+
+    assert [s.key for s in full_a.by_space] == ["", "team:alpha", "team:beta"]
+    space_map = {s.key: s for s in full_a.by_space}
+    assert space_map[""].call_count == 1
+    assert space_map["team:alpha"].call_count == 4
+    assert space_map["team:beta"].call_count == 1
+
+    # Inclusive time window across +08:00 and UTC boundaries (matches e2, e3, e4)
+    window_a = await repo.query_usage_summary(
+        tenant_a,
+        from_ts=datetime(2026, 12, 1, 8, 10, 0, tzinfo=tz_plus8),
+        to_ts=datetime(2026, 12, 2, 12, 0, 0, tzinfo=UTC),
+    )
+    assert window_a.total_calls == 3
+    assert window_a.total_tokens == 950
+    assert window_a.estimated_calls == 2
+    assert [d.key for d in window_a.by_day] == ["2026-12-01", "2026-12-02"]
+
+    # space_id="" filter matches only empty-space entries (must not be ignored as falsy)
+    empty_space_summary = await repo.query_usage_summary(tenant_a, space_id="")
+    assert empty_space_summary.total_calls == 1
+    assert empty_space_summary.total_tokens == 600
+    assert [o.key for o in empty_space_summary.by_operation] == ["reflect"]
+
+    # Combined space_id + operation filter
+    filtered_a = await repo.query_usage_summary(
+        tenant_a, space_id="team:alpha", operation=UsageOperation.EXTRACT
+    )
+    assert filtered_a.total_calls == 2
+    assert filtered_a.total_tokens == 450
+    assert filtered_a.operation == UsageOperation.EXTRACT
+    assert filtered_a.space_id == "team:alpha"
+
+    # Cross-tenant isolation on query_usage_summary
+    summary_b = await repo.query_usage_summary(tenant_b)
+    assert summary_b.total_calls == 1
+    assert summary_b.total_tokens == 19998
+    assert summary_b.total_cost_usd == 9.99
+
+    # 4. get_tenant_resource_usage: active vs invalidated items, UTF-8 multibyte Chinese+emoji
+    #    byte lengths, unarchived + archived sources, monthly token/cost boundary & tenant isolation
+    admin_a = RequestContext(tenant_id=tenant_a, user_id="boss_a", agent_id="a1", roles=["admin"])
+    alice_a = RequestContext(tenant_id=tenant_a, user_id="alice", agent_id="a1", roles=["member"])
+    admin_b = RequestContext(tenant_id=tenant_b, user_id="boss_b", agent_id="b1", roles=["admin"])
+
+    await repo.ensure_space(
+        admin_a,
+        SpaceRecord(id="team:alpha", tenant_id=tenant_a, kind=SpaceKind.TEAM, owner_id="boss_a"),
+    )
+    await repo.grant_acl(
+        admin_a,
+        AclEntry(
+            id="acl_m3_alice",
+            tenant_id=tenant_a,
+            space_id="team:alpha",
+            resource_uri_prefix="mem://team/alpha/",
+            principal_id="alice",
+            permission=AclPermission.WRITE,
+        ),
+    )
+    await repo.ensure_space(
+        admin_b,
+        SpaceRecord(id="team:b", tenant_id=tenant_b, kind=SpaceKind.TEAM, owner_id="boss_b"),
+    )
+
+    active_text = "北京研发团队使用MemoHub🚀"  # multi-byte CJK + ASCII + 4-byte emoji
+    assert len(active_text.encode("utf-8")) > len(active_text)
+    inv_text = "第二条随后失效的中文记忆"
+    src1_text = "原始中文对话记录：喜欢深色主题"
+    src2_orig_text = "即将归档的超长中文日志正文内容"
+    src2_placeholder = "[ARCHIVED:src_m3_arch]"
+
+    src1 = MemorySource(
+        id="src_m3_1",
+        tenant_id=tenant_a,
+        space_id="team:alpha",
+        subject_id="alice",
+        content=src1_text,
+        content_hash=hashlib.md5(src1_text.encode("utf-8")).hexdigest(),
+        operation_id="op_m3_1",
+        extract_status=ExtractStatus.DONE,
+    )
+    src2 = MemorySource(
+        id="src_m3_arch",
+        tenant_id=tenant_a,
+        space_id="team:alpha",
+        subject_id="alice",
+        content=src2_orig_text,
+        content_hash=hashlib.md5(src2_orig_text.encode("utf-8")).hexdigest(),
+        operation_id="op_m3_2",
+        extract_status=ExtractStatus.DONE,
+    )
+    await repo.save_source(alice_a, src1)
+    await repo.save_source(alice_a, src2)
+    archived_plaintext_bytes = 4096
+    assert (
+        await repo.mark_source_archived(
+            admin_a,
+            ColdArchiveBlob(
+                source_id=src2.id,
+                tenant_id=tenant_a,
+                space_id="team:alpha",
+                subject_id="alice",
+                object_key="memohub/tenant_m3_a/team%3Aalpha/h/src_m3_arch.mha1",
+                archive_uri="s3://bucket/memohub/tenant_m3_a/team%3Aalpha/h/src_m3_arch.mha1",
+                key_id="skey_m3_1",
+                ciphertext_sha256="a" * 64,
+                plaintext_sha256="b" * 64,
+                plaintext_bytes=archived_plaintext_bytes,
+                ciphertext_bytes=archived_plaintext_bytes + 32,
+                archived_at=month_start_utc,
+            ),
+            placeholder=src2_placeholder,
+        )
+        is True
+    )
+
+    m1 = MemoryItem(
+        id="mem_m3_active",
+        tenant_id=tenant_a,
+        space_id="team:alpha",
+        user_id="alice",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/alpha/m1.md",
+        text=active_text,
+        content_hash=hashlib.md5(active_text.encode("utf-8")).hexdigest(),
+        source_ids=[src1.id],
+        valid_from=month_start_utc,
+    )
+    m2 = MemoryItem(
+        id="mem_m3_inv",
+        tenant_id=tenant_a,
+        space_id="team:alpha",
+        user_id="alice",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/alpha/m2.md",
+        text=inv_text,
+        content_hash=hashlib.md5(inv_text.encode("utf-8")).hexdigest(),
+        valid_from=month_start_utc,
+    )
+    await repo.upsert_memory(alice_a, m1, deterministic_embed(active_text, dim))
+    await repo.upsert_memory(alice_a, m2, deterministic_embed(inv_text, dim))
+    assert (
+        await repo.invalidate_memory(
+            alice_a, m2.id, month_start_utc + timedelta(hours=1), "superseded"
+        )
+        is True
+    )
+
+    # Seed tenant_b control memory & source to verify zero cross-tenant bleed
+    src_b = MemorySource(
+        id="src_m3_b",
+        tenant_id=tenant_b,
+        space_id="team:b",
+        subject_id="boss_b",
+        content="租户B独立数据不应计入租户A",
+        content_hash="h_src_m3_b",
+        operation_id="op_m3_b",
+    )
+    await repo.save_source(admin_b, src_b)
+    await repo.upsert_memory(
+        admin_b,
+        MemoryItem(
+            id="mem_m3_b",
+            tenant_id=tenant_b,
+            space_id="team:b",
+            user_id="boss_b",
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/b/m1.md",
+            text="租户B活跃记忆",
+            content_hash="h_mem_m3_b",
+        ),
+        deterministic_embed("租户B活跃记忆", dim),
+    )
+
+    expected_storage_bytes = (
+        len(active_text.encode("utf-8"))
+        + len(inv_text.encode("utf-8"))
+        + len(src1_text.encode("utf-8"))
+        + len(src2_placeholder.encode("utf-8"))
+        + archived_plaintext_bytes
+    )
+    expected_month_tokens = 300 + 50 + 600 + 80 + 420
+    expected_month_cost = round(0.0001 + 0.0002 + 0.000333333 + 0.00001 + 0.00025, 8)
+
+    res_a = await repo.get_tenant_resource_usage(tenant_a, month_start=month_start_utc)
+    assert res_a.active_memories == 1
+    assert res_a.storage_bytes == expected_storage_bytes
+    assert res_a.current_month_tokens == expected_month_tokens
+    assert res_a.current_month_cost_usd == expected_month_cost
+
+    # Equivalent month_start in +08:00 yields byte-for-byte identical result
+    res_a_plus8 = await repo.get_tenant_resource_usage(tenant_a, month_start=month_start_plus8)
+    assert res_a_plus8 == res_a
+
+    # 5. RTBF preview/erase/verify MUST NOT count or delete tenant_quotas or usage_ledger
+    preview = await repo.preview_subject_erasure(admin_a, None, "alice")
+    assert "tenant_quotas" not in preview
+    assert "usage_ledger" not in preview
+
+    await repo.cascade_erase_subject(admin_a, None, "alice")
+
+    residue = await repo.verify_subject_erasure_residue(admin_a, None, "alice")
+    assert "tenant_quotas" not in residue
+    assert "usage_ledger" not in residue
+    assert sum(residue.values()) == 0
+
+    # tenant_quotas & usage_ledger survive subject erasure intact; active/storage drop to 0
+    quota_after = await repo.get_tenant_quota(tenant_a)
+    assert quota_after is not None and quota_after.monthly_token_budget == 2_500_000
+    summary_after = await repo.query_usage_summary(tenant_a)
+    assert summary_after.total_calls == 6
+    assert summary_after.total_tokens == 1600
+    res_after = await repo.get_tenant_resource_usage(tenant_a, month_start=month_start_utc)
+    assert res_after.active_memories == 0
+    assert res_after.storage_bytes == 0
+    assert res_after.current_month_tokens == expected_month_tokens
+
+
 async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_bitemporal_and_hybrid_search(repo, dim)
     await assert_zero_acl_and_cross_tenant_leakage(repo, dim)
@@ -6567,3 +7044,4 @@ async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_reflect_provenance_acl_and_erasure_contract(repo, dim)
     await assert_v10_subject_keys_and_cold_archive_contract(repo, dim)
     await assert_v10_m2_erasure_preview_verify_and_audit_contract(repo, dim)
+    await assert_v10_m3_quotas_and_usage_ledger_contract(repo, dim)

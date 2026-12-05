@@ -41,6 +41,9 @@ from memohub.models import (
     SpaceKind,
     SpaceRecord,
     SubjectKeyRecord,
+    TenantQuotaRecord,
+    UsageLedgerEntry,
+    UsageOperation,
     UserProfile,
     Visibility,
     compute_subject_key_hash,
@@ -68,6 +71,8 @@ _TENANT_TABLES = (
     "subject_keys",
     "cold_archive_blobs",
     "erasure_requests",
+    "tenant_quotas",
+    "usage_ledger",
 )
 
 
@@ -265,7 +270,7 @@ def test_postgres_migration_sql_has_parity_tables_rls_and_indexes() -> None:
     assert "WHERE external_ref IS NULL AND deleted_at IS NULL" in ddl
     assert "WHERE deleted_at IS NULL" in ddl
 
-    assert len(_TENANT_TABLES) == 14
+    assert len(_TENANT_TABLES) == 16
     assert PostgresRepository._TENANT_TABLES == _TENANT_TABLES
     for table in _TENANT_TABLES:
         assert re.search(rf"CREATE TABLE IF NOT EXISTS {table}\b", ddl), table
@@ -317,6 +322,58 @@ def test_postgres_migration_sql_has_parity_tables_rls_and_indexes() -> None:
     assert "idx_erasure_requests_tenant_created" in sqlite_006_ddl
     assert "idx_erasure_requests_tenant_subj_hash" in sqlite_006_ddl
 
+    # 007_v10_quotas_and_ledger: symmetric tables, indexes, zero-PII usage_ledger & PG FORCE RLS
+    tq_match = re.search(
+        r"CREATE TABLE IF NOT EXISTS tenant_quotas\s*\((.*?)\);",
+        ddl,
+        flags=re.DOTALL,
+    )
+    assert tq_match is not None
+    tq_body = tq_match.group(1)
+    assert "monthly_token_budget BIGINT" in tq_body
+    assert "max_storage_bytes BIGINT" in tq_body
+    assert "updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()" in tq_body
+
+    ul_match = re.search(
+        r"CREATE TABLE IF NOT EXISTS usage_ledger\s*\((.*?)\);",
+        ddl,
+        flags=re.DOTALL,
+    )
+    assert ul_match is not None
+    ul_body = ul_match.group(1)
+    assert not re.search(r"(?m)^\s*(?:subject_id|user_id)\b", ul_body)
+    assert "cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0" in ul_body
+    assert "estimated BOOLEAN NOT NULL DEFAULT FALSE" in ul_body
+    assert "latency_ms DOUBLE PRECISION NOT NULL DEFAULT 0.0" in ul_body
+    assert "created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()" in ul_body
+    for idx_name in (
+        "idx_usage_ledger_tenant_created",
+        "idx_usage_ledger_tenant_op_created",
+        "idx_usage_ledger_tenant_space_created",
+    ):
+        assert idx_name in ddl, idx_name
+
+    sqlite_007 = (
+        _REPO_ROOT
+        / "src"
+        / "memohub"
+        / "storage"
+        / "migrations"
+        / "sqlite"
+        / "007_v10_quotas_and_ledger.sql"
+    )
+    assert sqlite_007.is_file()
+    sqlite_007_ddl = sqlite_007.read_text(encoding="utf-8")
+    assert "CREATE TABLE IF NOT EXISTS tenant_quotas" in sqlite_007_ddl
+    assert "CREATE TABLE IF NOT EXISTS usage_ledger" in sqlite_007_ddl
+    assert not re.search(r"(?m)^\s*(?:subject_id|user_id)\b", sqlite_007_ddl)
+    for idx_name in (
+        "idx_usage_ledger_tenant_created",
+        "idx_usage_ledger_tenant_op_created",
+        "idx_usage_ledger_tenant_space_created",
+    ):
+        assert idx_name in sqlite_007_ddl, idx_name
+
     with pytest.raises(ValueError):
         render_postgres_migration_sql(0)
     with pytest.raises(ValueError):
@@ -342,13 +399,13 @@ def test_docker_compose_uses_named_volume_and_no_host_bind_mount() -> None:
 
 
 async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -> None:
-    # All 58 abstract methods of StorageRepository must be concrete on PostgresRepository
+    # All 63 abstract methods of StorageRepository must be concrete on PostgresRepository
     abstract_methods = {
         name
         for name, val in inspect.getmembers(StorageRepository)
         if getattr(val, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 58
+    assert len(abstract_methods) == 63
     for method_name in abstract_methods:
         impl = getattr(PostgresRepository, method_name)
         assert impl is not getattr(StorageRepository, method_name)
@@ -3466,6 +3523,8 @@ async def test_postgres_v10_subject_keys_cold_archive_and_13_table_erasure() -> 
     assert partial_counts["destroyed_keys"] == 0
     assert not any("UPDATE subject_keys" in sql for sql, _ in pool.executed)
     assert not any("DELETE FROM erasure_requests" in sql for sql, _ in pool.executed)
+    assert not any("DELETE FROM tenant_quotas" in sql for sql, _ in pool.executed)
+    assert not any("DELETE FROM usage_ledger" in sql for sql, _ in pool.executed)
     _assert_sql_placeholders_balanced(pool)
 
 
@@ -3700,6 +3759,216 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
     assert "ORDER BY created_at DESC, id DESC" in list_sql
     assert "LIMIT %s" in list_sql
     assert list_params[-2:] == ["team:eng", 10]
+    _assert_sql_placeholders_balanced(pool)
+
+
+async def test_postgres_v10_m3_quotas_usage_ledger_and_resource_usage() -> None:
+    """Verify PG RLS tenant binding, SQL pushdown, OCTET_LENGTH & UTC day grouping for M3."""
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    now = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    month_start = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+
+    # 1. get_tenant_quota & upsert_tenant_quota set app.tenant_id first
+    pool.fetchone_queue.append(None)
+    assert await repo.get_tenant_quota("t_m3") is None
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_m3",))
+    assert "FROM tenant_quotas" in pool.executed[1][0]
+    _assert_sql_placeholders_balanced(pool)
+
+    quota = TenantQuotaRecord(
+        tenant_id="t_m3",
+        max_qps=15,
+        monthly_token_budget=500_000,
+        max_active_memories=200,
+        max_storage_bytes=2_000_000,
+        updated_by="admin_1",
+        updated_at=now,
+    )
+    pool.executed.clear()
+    pool.fetchone_queue.append(
+        {
+            "tenant_id": "t_m3",
+            "max_qps": 15,
+            "monthly_token_budget": 500_000,
+            "max_active_memories": 200,
+            "max_storage_bytes": 2_000_000,
+            "updated_by": "admin_1",
+            "updated_at": now,
+        }
+    )
+    stored_q = await repo.upsert_tenant_quota(quota)
+    assert stored_q.max_qps == 15
+    assert stored_q.monthly_token_budget == 500_000
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_m3",))
+    assert "INSERT INTO tenant_quotas" in pool.executed[1][0]
+    assert "ON CONFLICT (tenant_id) DO UPDATE" in pool.executed[1][0]
+    _assert_sql_placeholders_balanced(pool)
+
+    # 2. record_usage_entry + RLS InsufficientPrivilege / UniqueViolation mapping
+    entry = UsageLedgerEntry(
+        id="usage_pg_1",
+        tenant_id="t_m3",
+        space_id="team:eng",
+        operation=UsageOperation.EXTRACT,
+        model="deepseek-chat",
+        prompt_tokens=120,
+        completion_tokens=60,
+        total_tokens=180,
+        cost_usd=0.00025,
+        estimated=True,
+        latency_ms=42.5,
+        created_at=now,
+    )
+    pool.executed.clear()
+    pool.fetchone_queue.append(
+        {
+            "id": entry.id,
+            "tenant_id": entry.tenant_id,
+            "space_id": entry.space_id,
+            "operation": entry.operation.value,
+            "model": entry.model,
+            "prompt_tokens": entry.prompt_tokens,
+            "completion_tokens": entry.completion_tokens,
+            "total_tokens": entry.total_tokens,
+            "cost_usd": entry.cost_usd,
+            "estimated": entry.estimated,
+            "latency_ms": entry.latency_ms,
+            "created_at": now,
+        }
+    )
+    stored_e = await repo.record_usage_entry(entry)
+    assert stored_e.id == "usage_pg_1"
+    assert stored_e.estimated is True
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_m3",))
+    assert "INSERT INTO usage_ledger" in pool.executed[1][0]
+    _assert_sql_placeholders_balanced(pool)
+
+    for exc_cls, expected_cls in (
+        (psycopg.errors.InsufficientPrivilege, PermissionError),
+        (psycopg.errors.UniqueViolation, ConflictError),
+    ):
+
+        def _raise_usage_err(sql: str, _params: Any, _cls: Any = exc_cls) -> None:
+            if "INSERT INTO usage_ledger" in sql:
+                raise _cls("pg error")
+
+        pool.on_execute = _raise_usage_err
+        try:
+            with pytest.raises(expected_cls):
+                await repo.record_usage_entry(entry)
+        finally:
+            pool.on_execute = None
+
+    # 3. query_usage_summary sets RLS, filters inclusively, groups UTC day via AT TIME ZONE 'UTC'
+    pool.executed.clear()
+    pool.fetchone_queue.append(
+        {
+            "total_calls": 2,
+            "prompt_tokens": 300,
+            "completion_tokens": 100,
+            "total_tokens": 400,
+            "total_cost_usd": 0.00030000000000000003,
+            "estimated_calls": 1,
+        }
+    )
+    pool.fetchall_queue.extend(
+        [
+            [
+                {
+                    "bucket_key": "extract",
+                    "call_count": 2,
+                    "prompt_tokens": 300,
+                    "completion_tokens": 100,
+                    "total_tokens": 400,
+                    "cost_usd": 0.00030000000000000003,
+                    "estimated_calls": 1,
+                }
+            ],
+            [
+                {
+                    "bucket_key": "deepseek-chat",
+                    "call_count": 2,
+                    "prompt_tokens": 300,
+                    "completion_tokens": 100,
+                    "total_tokens": 400,
+                    "cost_usd": 0.0003,
+                    "estimated_calls": 1,
+                }
+            ],
+            [
+                {
+                    "bucket_key": "team:eng",
+                    "call_count": 2,
+                    "prompt_tokens": 300,
+                    "completion_tokens": 100,
+                    "total_tokens": 400,
+                    "cost_usd": 0.0003,
+                    "estimated_calls": 1,
+                }
+            ],
+            [
+                {
+                    "bucket_key": "2026-12-05",
+                    "call_count": 2,
+                    "prompt_tokens": 300,
+                    "completion_tokens": 100,
+                    "total_tokens": 400,
+                    "cost_usd": 0.0003,
+                    "estimated_calls": 1,
+                }
+            ],
+        ]
+    )
+    summary = await repo.query_usage_summary(
+        "t_m3",
+        from_ts=month_start,
+        to_ts=now,
+        space_id="team:eng",
+        operation=UsageOperation.EXTRACT,
+    )
+    assert summary.total_calls == 2
+    assert summary.total_cost_usd == 0.0003
+    assert summary.by_operation[0].cost_usd == 0.0003
+    assert summary.by_day[0].key == "2026-12-05"
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_m3",))
+    totals_sql = pool.executed[1][0]
+    assert "created_at >= %s" in totals_sql
+    assert "created_at <= %s" in totals_sql
+    assert "space_id = %s" in totals_sql
+    assert "operation = %s" in totals_sql
+    day_sql = pool.executed[5][0]
+    assert "AT TIME ZONE 'UTC'" in day_sql
+    assert "ORDER BY bucket_key ASC" in day_sql
+    _assert_sql_placeholders_balanced(pool)
+
+    # 4. get_tenant_resource_usage uses OCTET_LENGTH(text), OCTET_LENGTH(content), archive & ledger
+    pool.executed.clear()
+    pool.fetchone_queue.extend(
+        [
+            {"active_memories": 7, "items_bytes": 1200},
+            {"sources_bytes": 3400},
+            {"archive_bytes": 8192},
+            {"current_month_tokens": 9500, "current_month_cost_usd": 0.0123456789},
+        ]
+    )
+    res = await repo.get_tenant_resource_usage("t_m3", month_start=month_start)
+    assert res.active_memories == 7
+    assert res.storage_bytes == 1200 + 3400 + 8192
+    assert res.current_month_tokens == 9500
+    assert res.current_month_cost_usd == 0.01234568
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_m3",))
+    assert "OCTET_LENGTH(text)" in pool.executed[1][0]
+    assert "status != 'deleted'" in pool.executed[1][0]
+    assert "OCTET_LENGTH(content)" in pool.executed[2][0]
+    assert "deleted_at IS NULL" in pool.executed[2][0]
+    assert "plaintext_bytes" in pool.executed[3][0]
+    assert "FROM usage_ledger" in pool.executed[4][0]
+    assert "created_at >= %s" in pool.executed[4][0]
     _assert_sql_placeholders_balanced(pool)
 
 

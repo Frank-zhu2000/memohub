@@ -1,5 +1,7 @@
 """FastAPI main application for MemoHub Core (Dual-Mode Personal & Team/Infra)."""
 
+import inspect
+import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -18,6 +20,7 @@ from memohub.config import settings
 from memohub.core.engine import MemoHubEngine
 from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
+from memohub.core.metrics import PROMETHEUS_CONTENT_TYPE
 from memohub.core.uri_projector import UriProjector
 from memohub.exceptions import (
     ArchiveIntegrityError,
@@ -25,6 +28,7 @@ from memohub.exceptions import (
     ConflictError,
     CryptoShreddedError,
     InvalidInputError,
+    QuotaExceededError,
     SignatureVerificationError,
     WriteBlockedError,
 )
@@ -68,8 +72,12 @@ from memohub.models import (
     SlotUpsertRequest,
     SpaceConfigUpdateRequest,
     SpaceRecord,
+    TenantQuotaRecord,
+    TenantQuotaUpdateRequest,
+    TenantUsageSummaryResponse,
     UriNode,
     UriTier,
+    UsageOperation,
     UserProfile,
 )
 from memohub.storage.base import StorageRepository
@@ -78,7 +86,8 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
     {
         "name": "health",
         "description": (
-            "Service liveness, active runtime profile (`personal` or `team`), and version."
+            "Service liveness, active runtime profile (`personal` or `team`), version, "
+            "and auth-gated zero-PII Prometheus `/metrics`."
         ),
     },
     {
@@ -106,7 +115,7 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
         "name": "governance",
         "description": (
             "Four-tier ACL management, L0 provenance, revision audit trails, invalidation, "
-            "encrypted cold archiving, and GDPR erasure."
+            "encrypted cold archiving, GDPR erasure, tenant quotas, and model usage/cost ledger."
         ),
     },
     {
@@ -205,16 +214,32 @@ def get_request_context(
     x_tenant_id: str = Header(default="local"),
     x_user_id: str = Header(default="owner"),
     x_agent_id: str = Header(default="default"),
+    x_roles: str | None = Header(default=None),
 ) -> RequestContext:
     """Zero-trust identity extraction: team mode requires valid Bearer (or mem0 Token) API key."""
     configured_key = settings.api_key.strip()
-    if settings.mode == "team" and configured_key:
-        allowed = {f"Bearer {configured_key}"}
-        if request.url.path.startswith("/compat/mem0/"):
-            allowed.add(f"Token {configured_key}")
-        if authorization not in allowed:
-            raise HTTPException(status_code=401, detail="Invalid or missing API key")
-    return RequestContext(tenant_id=x_tenant_id, user_id=x_user_id, agent_id=x_agent_id)
+    if settings.mode == "team":
+        if request.url.path == "/metrics" and not configured_key:
+            raise HTTPException(
+                status_code=401,
+                detail="MEMOHUB_API_KEY must be configured to access /metrics in team mode",
+            )
+        if configured_key:
+            allowed = {f"Bearer {configured_key}"}
+            if request.url.path.startswith("/compat/mem0/"):
+                allowed.add(f"Token {configured_key}")
+            if authorization not in allowed:
+                raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    if x_roles is None:
+        roles = ["owner"]
+    else:
+        roles = [r.strip() for r in x_roles.split(",") if r.strip()] or ["member"]
+    return RequestContext(
+        tenant_id=x_tenant_id,
+        user_id=x_user_id,
+        agent_id=x_agent_id,
+        roles=roles,
+    )
 
 
 @asynccontextmanager
@@ -255,6 +280,51 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.include_router(build_mem0_router(get_engine, get_request_context))
+
+
+def _resolve_active_metrics() -> Any | None:
+    """Safely resolve the active engine's MetricsRegistry without instantiating a new engine."""
+    override = app.dependency_overrides.get(get_engine)
+    if override is not None:
+        if (
+            inspect.iscoroutinefunction(override)
+            or inspect.isasyncgenfunction(override)
+            or inspect.isgeneratorfunction(override)
+        ):
+            return None
+        try:
+            candidate = override()
+        except Exception:
+            return None
+        if inspect.isawaitable(candidate):
+            if inspect.iscoroutine(candidate):
+                candidate.close()
+            return None
+        return getattr(candidate, "metrics", None)
+    if _engine is not None:
+        return getattr(_engine, "metrics", None)
+    return None
+
+
+@app.middleware("http")
+async def record_http_metrics(request: Request, call_next: Any) -> Any:
+    """Record zero-PII HTTP request count and latency histogram on the active engine."""
+    t0 = time.perf_counter()
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        return response
+    finally:
+        duration_s = time.perf_counter() - t0
+        metrics_reg = _resolve_active_metrics()
+        if metrics_reg is not None:
+            inc_fn = getattr(metrics_reg, "inc_http_request", None)
+            obs_fn = getattr(metrics_reg, "observe_http_duration", None)
+            if callable(inc_fn):
+                inc_fn(request.method, status_code)
+            if callable(obs_fn):
+                obs_fn(request.method, status_code, duration_s)
 
 
 @app.exception_handler(WriteBlockedError)
@@ -311,6 +381,23 @@ async def handle_archive_integrity_error(
     _request: Request, exc: ArchiveIntegrityError
 ) -> JSONResponse:
     return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+
+@app.exception_handler(QuotaExceededError)
+async def handle_quota_exceeded_error(
+    _request: Request, exc: QuotaExceededError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        headers={"Retry-After": str(exc.retry_after_s)},
+        content={
+            "detail": str(exc),
+            "quota_dimension": exc.dimension,
+            "limit": exc.limit,
+            "current": exc.current,
+            "retry_after_s": exc.retry_after_s,
+        },
+    )
 
 
 class InvalidatePayload(BaseModel):
@@ -378,6 +465,22 @@ class ConflictErrorResponse(BaseModel):
     )
 
 
+class QuotaExceededErrorResponse(BaseModel):
+    detail: str = Field(description="Human-readable tenant quota limit explanation.")
+    quota_dimension: str = Field(
+        description=(
+            "Exceeded quota dimension (`qps`, `monthly_tokens`, "
+            "`active_memories`, or `storage_bytes`)."
+        )
+    )
+    limit: int = Field(description="Configured tenant quota limit.")
+    current: int = Field(description="Observed or projected tenant resource usage.")
+    retry_after_s: int = Field(
+        ge=1,
+        description="Recommended wait duration in seconds before retrying (`Retry-After` header).",
+    )
+
+
 _ERR_401: dict[str, Any] = {
     "model": ErrorResponse,
     "description": (
@@ -415,6 +518,10 @@ _ERR_422_GUARD: dict[str, Any] = {
     "model": WriteBlockedErrorResponse,
     "description": "Blocked by WriteGuard (prompt injection) or invalid input.",
 }
+_ERR_429: dict[str, Any] = {
+    "model": QuotaExceededErrorResponse,
+    "description": "Tenant quota exceeded (`Retry-After` response header included).",
+}
 _ERR_502: dict[str, Any] = {
     "model": ErrorResponse,
     "description": "Cold archive object storage error or cryptographic integrity check failure.",
@@ -446,6 +553,38 @@ EngineDep = Annotated[MemoHubEngine, Depends(get_engine)]
 ContextDep = Annotated[RequestContext, Depends(get_request_context)]
 
 
+@app.get(
+    "/metrics",
+    tags=["health"],
+    response_class=PlainTextResponse,
+    summary="Zero-PII Prometheus 0.0.4 metrics exposition",
+    description=(
+        "Export process-level Prometheus 0.0.4 metrics covering HTTP traffic, five-operation "
+        "model calls/tokens/cost, quota rejections, hot-cache events, and erasure executions "
+        "with strictly zero PII labels. Team mode requires valid Bearer API key (`401`) and "
+        "`admin` role (`403`); Personal mode allows local `owner` or `admin`."
+    ),
+    responses={
+        200: {
+            "description": "Prometheus 0.0.4 text exposition format.",
+            "content": {
+                "text/plain": {
+                    "schema": {"type": "string"},
+                }
+            },
+        },
+        401: _ERR_401,
+        403: _ERR_403,
+    },
+)
+async def get_metrics(
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> PlainTextResponse:
+    text = engine.render_metrics(ctx)
+    return PlainTextResponse(content=text, media_type=PROMETHEUS_CONTENT_TYPE)
+
+
 @app.post(
     "/v1/spaces/{space_id}/retain",
     status_code=202,
@@ -460,6 +599,7 @@ ContextDep = Annotated[RequestContext, Depends(get_request_context)]
         401: _ERR_401,
         403: _ERR_403,
         422: _ERR_422_GUARD,
+        429: _ERR_429,
     },
 )
 async def retain(
@@ -480,7 +620,7 @@ async def retain(
         "Fetch precomputed static facts and dynamic context for `subject_id` in `space_id` "
         "(ACL-isolated; returns an empty profile envelope when unauthorized or absent)."
     ),
-    responses={401: _ERR_401, 422: _ERR_422},
+    responses={401: _ERR_401, 422: _ERR_422, 429: _ERR_429},
 )
 async def get_profile(
     space_id: str,
@@ -500,7 +640,7 @@ async def get_profile(
         "Guard, merge or replace `static_facts` and `dynamic_context`, persist the profile in DB "
         "truth, and sync Personal-mode local Markdown views when applicable."
     ),
-    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422_GUARD},
+    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422_GUARD, 429: _ERR_429},
 )
 async def update_profile(
     space_id: str,
@@ -580,7 +720,7 @@ async def list_acl(
         "optional 1-2 hop light-graph expansion, optional cloud Rerank, fast-path `UserProfile` "
         "inclusion, bi-temporal `as_of` replay, and token budget assembly with timeout degradation."
     ),
-    responses={401: _ERR_401, 422: _ERR_422, 503: _ERR_503},
+    responses={401: _ERR_401, 422: _ERR_422, 429: _ERR_429, 503: _ERR_503},
 )
 async def recall(
     space_id: str,
@@ -612,6 +752,7 @@ async def recall(
         },
         401: _ERR_401,
         422: _ERR_422,
+        429: _ERR_429,
     },
 )
 async def query_graph(
@@ -663,6 +804,7 @@ async def query_graph(
         401: _ERR_401,
         403: _ERR_403,
         422: _ERR_422,
+        429: _ERR_429,
         503: _ERR_503,
     },
 )
@@ -692,6 +834,7 @@ async def run_dream(
         403: _ERR_403,
         410: _ERR_410,
         422: _ERR_422_GUARD,
+        429: _ERR_429,
         502: _ERR_502,
         503: _ERR_503,
     },
@@ -720,6 +863,7 @@ async def reflect(
         403: _ERR_403,
         409: _ERR_409,
         422: _ERR_422_GUARD,
+        429: _ERR_429,
     },
 )
 async def upsert_slot(
@@ -848,6 +992,7 @@ def _sanitize_validation_errors(exc: ValidationError) -> list[Any]:
         401: _ERR_401_WEBHOOK,
         403: _ERR_403,
         422: _ERR_422_GUARD,
+        429: _ERR_429,
     },
     openapi_extra={
         "requestBody": {
@@ -1126,7 +1271,7 @@ async def retract_review(
         "Enumerate ACL-visible virtual child directories and leaf memory nodes under a `mem://` "
         "URI prefix, optionally evaluated at historical timestamp `as_of`."
     ),
-    responses={401: _ERR_401, 422: _ERR_422},
+    responses={401: _ERR_401, 422: _ERR_422, 429: _ERR_429},
 )
 async def list_uri(
     space_id: Annotated[str, Query()],
@@ -1148,7 +1293,7 @@ async def list_uri(
         "Render progressive `L0` (one-line `.abstract`), `L1` (structured `.overview`), or `L2` "
         "(full text + provenance) views for a `mem://` URI under strict ACL and `as_of` filters."
     ),
-    responses={401: _ERR_401, 410: _ERR_410, 422: _ERR_422, 502: _ERR_502},
+    responses={401: _ERR_401, 410: _ERR_410, 422: _ERR_422, 429: _ERR_429, 502: _ERR_502},
 )
 async def read_uri(
     space_id: Annotated[str, Query()],
@@ -1255,6 +1400,7 @@ async def invalidate_memory(
         401: _ERR_401,
         403: _ERR_403,
         422: _ERR_422,
+        429: _ERR_429,
         502: _ERR_502,
         503: _ERR_503,
     },
@@ -1405,6 +1551,80 @@ async def verify_erasure_certificate(
     return result
 
 
+@app.get(
+    "/v1/tenants/{tenant_id}/quotas",
+    tags=["governance"],
+    response_model=TenantQuotaRecord,
+    summary="Read configured tenant resource quotas",
+    description=(
+        "Return per-tenant quota limits (`max_qps`, `monthly_token_budget`, "
+        "`max_active_memories`, `max_storage_bytes`; `null` means unlimited). "
+        "Restricted to `admin` role within the matching tenant."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403},
+)
+async def get_tenant_quota(
+    tenant_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> TenantQuotaRecord:
+    return await engine.get_tenant_quota(ctx, tenant_id)
+
+
+@app.put(
+    "/v1/tenants/{tenant_id}/quotas",
+    tags=["governance"],
+    response_model=TenantQuotaRecord,
+    summary="Configure or update tenant resource quotas",
+    description=(
+        "Upsert per-tenant real-time quota limits (`max_qps`, `monthly_token_budget`, "
+        "`max_active_memories`, `max_storage_bytes`; `null` removes the limit) and "
+        "immediately invalidate cached quota state. Restricted to `admin` role within "
+        "the matching tenant."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422},
+)
+async def update_tenant_quota(
+    tenant_id: str,
+    req: TenantQuotaUpdateRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> TenantQuotaRecord:
+    return await engine.update_tenant_quota(ctx, tenant_id, req)
+
+
+@app.get(
+    "/v1/tenants/{tenant_id}/usage",
+    tags=["governance"],
+    response_model=TenantUsageSummaryResponse,
+    summary="Query multi-dimensional tenant token and USD cost ledger",
+    description=(
+        "Aggregate immutable zero-PII `usage_ledger` totals and breakdowns by operation "
+        "(`extract`, `consolidate`, `reflect`, `embed`, `rerank`), model, space, and UTC "
+        "day alongside current configured quotas and live resource usage. Restricted to "
+        "`admin` role within the matching tenant."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422},
+)
+async def get_tenant_usage(
+    tenant_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    from_ts: Annotated[datetime | None, Query()] = None,
+    to_ts: Annotated[datetime | None, Query()] = None,
+    space_id: Annotated[str | None, Query()] = None,
+    operation: Annotated[UsageOperation | None, Query()] = None,
+) -> TenantUsageSummaryResponse:
+    return await engine.get_tenant_usage(
+        ctx,
+        tenant_id,
+        from_ts=from_ts,
+        to_ts=to_ts,
+        space_id=space_id,
+        operation=operation,
+    )
+
+
 def _custom_openapi() -> dict[str, Any]:
     if app.openapi_schema:
         return app.openapi_schema
@@ -1449,7 +1669,7 @@ def _custom_openapi() -> dict[str, Any]:
     for path, path_item in schema.get("paths", {}).items():
         if not isinstance(path_item, dict):
             continue
-        if path.startswith("/v1/"):
+        if path.startswith("/v1/") or path == "/metrics":
             sec: list[dict[str, list[str]]] | None = [{"BearerAuth": []}]
         elif path.startswith("/compat/mem0/"):
             sec = [{"BearerAuth": []}, {"Mem0TokenAuth": []}]

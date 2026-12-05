@@ -49,3 +49,22 @@ class ArchiveIntegrityError(MemoHubError):
 
 class CryptoShreddedError(MemoHubError):
     """Raised when attempting to unwrap or decrypt content whose subject DEK was destroyed."""
+
+
+class QuotaExceededError(MemoHubError):
+    """Raised when a tenant exceeds a configured quota dimension (mapped to HTTP 429)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        dimension: str,
+        limit: int,
+        current: int,
+        retry_after_s: int = 1,
+    ) -> None:
+        super().__init__(message)
+        self.dimension: str = dimension
+        self.limit: int = int(limit)
+        self.current: int = int(current)
+        self.retry_after_s: int = max(1, int(retry_after_s))

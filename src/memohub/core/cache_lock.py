@@ -11,7 +11,7 @@ import re
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
@@ -32,6 +32,35 @@ REDIS_UNLOCK_LUA = (
     'return redis.call("del", KEYS[1]) '
     "else return 0 end"
 )
+
+REDIS_QPS_SLIDING_WINDOW_LUA = """\
+local key = KEYS[1]
+local now_ms = tonumber(ARGV[1])
+local window_ms = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local member = ARGV[4]
+local cutoff = now_ms - window_ms
+redis.call("ZREMRANGEBYSCORE", key, "-inf", cutoff)
+local count = redis.call("ZCARD", key)
+if count >= limit then
+  local oldest = redis.call("ZRANGE", key, 0, 0, "WITHSCORES")
+  local retry_after_s = 1
+  if oldest and #oldest >= 2 then
+    local oldest_ms = tonumber(oldest[2])
+    local wait_ms = (oldest_ms + window_ms) - now_ms
+    if wait_ms > 0 then
+      retry_after_s = math.ceil(wait_ms / 1000.0)
+    end
+    if retry_after_s < 1 then
+      retry_after_s = 1
+    end
+  end
+  return {0, count, retry_after_s}
+end
+redis.call("ZADD", key, now_ms, member)
+redis.call("PEXPIRE", key, math.max(1000, window_ms * 2))
+return {1, count + 1, 0}
+"""
 
 
 def _encode_key_part(value: str) -> str:
@@ -153,6 +182,29 @@ def build_lock_key(lock_name: str) -> str:
     return f"mh:v1:lock:{_encode_key_part(lock_name)}"
 
 
+def build_tenant_quota_cache_key(tenant_id: str) -> str:
+    """Build percent-encoded hot-cache key for a tenant's quota record."""
+    return f"mh:v1:quota:t:{_encode_key_part(tenant_id)}"
+
+
+def build_qps_ratelimit_key(tenant_id: str) -> str:
+    """Build percent-encoded Redis key for a tenant's sliding-window QPS limiter."""
+    return f"mh:v1:rl:qps:{_encode_key_part(tenant_id)}"
+
+
+def _validate_qps_params(limit: int, window_s: float) -> tuple[int, float]:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("limit must be an integer >= 1")
+    if (
+        isinstance(window_s, bool)
+        or not isinstance(window_s, (int, float))
+        or not math.isfinite(float(window_s))
+        or float(window_s) <= 0.0
+    ):
+        raise ValueError("window_s must be a positive finite number")
+    return int(limit), float(window_s)
+
+
 class HotCacheBackend(ABC):
     """Abstract pluggable hot cache storing only ACL-authorized caller-scoped entries."""
 
@@ -247,6 +299,45 @@ class HotCacheBackend(ABC):
         pattern = build_space_invalidation_pattern(tenant_id, space_id)
         return await self.delete_pattern(pattern)
 
+    async def get_tenant_quota(self, tenant_id: str) -> dict[str, Any] | None:
+        """Return a cached tenant quota dict payload, self-healing corrupted non-dict values."""
+        key = build_tenant_quota_cache_key(tenant_id)
+        payload = await self.get_json(key)
+        if payload is None:
+            return None
+        if not isinstance(payload, dict):
+            await self.delete(key)
+            return None
+        return payload
+
+    async def set_tenant_quota(
+        self,
+        tenant_id: str,
+        payload: dict[str, Any],
+        *,
+        ttl_s: int = 5,
+    ) -> None:
+        """Cache a tenant quota dict payload with a short TTL (default 5s)."""
+        if not isinstance(payload, dict):
+            raise ValueError("Tenant quota cache payload must be a dict.")
+        key = build_tenant_quota_cache_key(tenant_id)
+        await self.set_json(key, payload, ttl_s=ttl_s)
+
+    async def invalidate_tenant_quota(self, tenant_id: str) -> None:
+        """Invalidate a tenant's cached quota payload immediately on update."""
+        key = build_tenant_quota_cache_key(tenant_id)
+        await self.delete(key)
+
+    @abstractmethod
+    async def check_and_increment_qps(
+        self,
+        tenant_id: str,
+        *,
+        limit: int,
+        window_s: float = 1.0,
+    ) -> tuple[bool, int, int]:
+        """Atomically check and record a sliding-window QPS hit: (allowed, count, retry_after_s)."""
+
 
 class InProcessHotCache(HotCacheBackend):
     """Zero-dependency bounded LRU + TTL hot cache for Personal and single-node Team deployments."""
@@ -266,6 +357,7 @@ class InProcessHotCache(HotCacheBackend):
         self._max_entries = int(max_entries)
         self._clock = _clock or time.monotonic
         self._entries: OrderedDict[str, tuple[float, str]] = OrderedDict()
+        self._qps_windows: dict[str, deque[float]] = {}
 
     def _prune_expired(self, now: float) -> None:
         expired = [k for k, (exp, _raw) in self._entries.items() if exp <= now]
@@ -336,8 +428,40 @@ class InProcessHotCache(HotCacheBackend):
             if expires_at > now and fnmatch.fnmatchcase(key, pattern)
         )
 
+    async def check_and_increment_qps(
+        self,
+        tenant_id: str,
+        *,
+        limit: int,
+        window_s: float = 1.0,
+    ) -> tuple[bool, int, int]:
+        eff_limit, eff_window = _validate_qps_params(limit, window_s)
+        now = self._clock()
+        cutoff = now - eff_window
+        dq = self._qps_windows.get(tenant_id)
+        if dq is None:
+            if len(self._qps_windows) >= self._max_entries:
+                stale = [
+                    tid
+                    for tid, win in self._qps_windows.items()
+                    if not win or win[-1] <= cutoff
+                ]
+                for tid in stale:
+                    self._qps_windows.pop(tid, None)
+            dq = deque()
+            self._qps_windows[tenant_id] = dq
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        if len(dq) >= eff_limit:
+            wait_s = dq[0] + eff_window - now
+            retry_after = max(1, math.ceil(wait_s))
+            return False, len(dq), retry_after
+        dq.append(now)
+        return True, len(dq), 0
+
     async def aclose(self) -> None:
         self._entries.clear()
+        self._qps_windows.clear()
 
 
 class RedisHotCache(HotCacheBackend):
@@ -350,6 +474,7 @@ class RedisHotCache(HotCacheBackend):
         ttl_s: int = 120,
         scan_count: int = 200,
         close_callback: Callable[[], Awaitable[None]] | None = None,
+        _clock: Callable[[], float] | None = None,
     ) -> None:
         if ttl_s < 1:
             raise ValueError("ttl_s must be >= 1")
@@ -359,6 +484,7 @@ class RedisHotCache(HotCacheBackend):
         self._default_ttl_s = int(ttl_s)
         self._scan_count = int(scan_count)
         self._close_callback = close_callback
+        self._clock = _clock
 
     async def get_json(self, key: str) -> Any | None:
         raw = await self._client.get(key)
@@ -439,6 +565,33 @@ class RedisHotCache(HotCacheBackend):
             if cursor == 0:
                 break
         return len(matched)
+
+    async def check_and_increment_qps(
+        self,
+        tenant_id: str,
+        *,
+        limit: int,
+        window_s: float = 1.0,
+    ) -> tuple[bool, int, int]:
+        eff_limit, eff_window = _validate_qps_params(limit, window_s)
+        key = build_qps_ratelimit_key(tenant_id)
+        now_s = self._clock() if self._clock is not None else time.time()
+        now_ms = int(round(now_s * 1000.0))
+        window_ms = max(1, int(round(eff_window * 1000.0)))
+        member = f"{now_ms}:{uuid.uuid4().hex}"
+        raw_res = await self._client.eval(
+            REDIS_QPS_SLIDING_WINDOW_LUA,
+            1,
+            key,
+            now_ms,
+            window_ms,
+            eff_limit,
+            member,
+        )
+        allowed = bool(int(raw_res[0]))
+        current = int(raw_res[1])
+        retry_after = 0 if allowed else max(1, int(raw_res[2]))
+        return allowed, current, retry_after
 
     async def aclose(self) -> None:
         if self._close_callback is not None:

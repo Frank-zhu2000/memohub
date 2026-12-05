@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import math
 import os
 import subprocess
 import sys
@@ -44,12 +45,13 @@ class _ManualClock:
 
 
 class FakeAsyncRedis:
-    """Async Redis double supporting SET NX PX, TTL, paginated SCAN, DEL, and Lua unlock."""
+    """Async Redis double supporting SET NX PX, TTL, paginated SCAN, DEL, and Lua scripts."""
 
     def __init__(self, clock: _ManualClock | None = None, *, scan_page_size: int = 2) -> None:
         self._clock = clock or _ManualClock()
         self._scan_page_size = max(1, scan_page_size)
         self._store: dict[str, tuple[str, float | None]] = {}
+        self._zsets: dict[str, tuple[dict[str, float], float | None]] = {}
         self._scan_cursors: dict[int, tuple[list[str], int]] = {}
         self._next_scan_cursor = 1
         self.set_calls: list[dict[str, Any]] = []
@@ -136,19 +138,47 @@ class FakeAsyncRedis:
             page = [k for k in page if fnmatch.fnmatchcase(k, match)]
         return next_cursor, page
 
-    async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> int:
+    async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
         self.eval_calls.append(
             {"script": script, "numkeys": numkeys, "keys_and_args": keys_and_args}
         )
         assert numkeys == 1
-        assert 'redis.call("get", KEYS[1]) == ARGV[1]' in script
-        assert 'redis.call("del", KEYS[1])' in script
-        key = str(keys_and_args[0])
-        expected_token = str(keys_and_args[1])
-        current = await self.get(key)
-        if current == expected_token:
-            return await self.delete(key)
-        return 0
+        if 'redis.call("get", KEYS[1]) == ARGV[1]' in script:
+            assert 'redis.call("del", KEYS[1])' in script
+            key = str(keys_and_args[0])
+            expected_token = str(keys_and_args[1])
+            current = await self.get(key)
+            if current == expected_token:
+                return await self.delete(key)
+            return 0
+        if "ZREMRANGEBYSCORE" in script:
+            for token in ("ZCARD", "ZRANGE", "ZADD", "PEXPIRE"):
+                assert token in script, f"Missing {token} in QPS Lua script"
+            key = str(keys_and_args[0])
+            now_ms = float(keys_and_args[1])
+            window_ms = float(keys_and_args[2])
+            limit = int(keys_and_args[3])
+            member = str(keys_and_args[4])
+            now_s = self._clock()
+            zentry = self._zsets.get(key)
+            if zentry is not None and zentry[1] is not None and zentry[1] <= now_s:
+                self._zsets.pop(key, None)
+                zentry = None
+            members: dict[str, float] = {} if zentry is None else dict(zentry[0])
+            cutoff = now_ms - window_ms
+            members = {m: score for m, score in members.items() if score > cutoff}
+            count = len(members)
+            if count >= limit:
+                oldest_ms = min(members.values())
+                wait_ms = (oldest_ms + window_ms) - now_ms
+                retry_after_s = max(1, math.ceil(wait_ms / 1000.0)) if wait_ms > 0 else 1
+                self._zsets[key] = (members, zentry[1] if zentry is not None else None)
+                return [0, count, retry_after_s]
+            members[member] = now_ms
+            ttl_ms = max(1000.0, window_ms * 2.0)
+            self._zsets[key] = (members, now_s + (ttl_ms / 1000.0))
+            return [1, count + 1, 0]
+        raise AssertionError(f"Unexpected Lua script passed to FakeAsyncRedis.eval: {script!r}")
 
     async def aclose(self) -> None:
         self.closed = True
@@ -734,5 +764,122 @@ async def test_redis_count_subject_keys_deduplicates_scan_duplicates() -> None:
     cache = RedisHotCache(dup_client, ttl_s=60)
     assert await cache.count_subject_keys("t1", "team:eng", "alice") == 1
     assert dup_client.calls == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["inprocess", "redis"])
+async def test_hot_cache_tenant_quota_cache_and_invalidation(backend: str) -> None:
+    """Tenant quota cache supports 5s TTL, invalidation, wildcard safety, and isolation."""
+    cache, clock, _fake_redis = _make_cache_pair(backend)
+    try:
+        assert await cache.get_tenant_quota("t1") is None
+        quota_payload = {
+            "tenant_id": "t1",
+            "max_qps": 10,
+            "monthly_token_budget": 100_000,
+            "max_active_memories": 500,
+            "max_storage_bytes": 1_048_576,
+        }
+        await cache.set_tenant_quota("t1", quota_payload)
+        await cache.set_tenant_quota("t2", {"tenant_id": "t2", "max_qps": 50})
+        await cache.set_tenant_quota(
+            "tenant:*:wild?", {"tenant_id": "tenant:*:wild?", "max_qps": 3}
+        )
+
+        got_t1 = await cache.get_tenant_quota("t1")
+        assert got_t1 == quota_payload
+        # Returned copy must not mutate internal cache
+        assert got_t1 is not None
+        got_t1["max_qps"] = 999
+        assert (await cache.get_tenant_quota("t1") or {})["max_qps"] == 10
+
+        # Does not pollute subject key counts or collide with subject invalidation
+        assert await cache.count_subject_keys("t1", None, "alice") == 0
+        await cache.invalidate_subject("t1", None, "alice")
+        assert await cache.get_tenant_quota("t1") is not None
+
+        # Explicit invalidation removes only target tenant
+        await cache.invalidate_tenant_quota("t1")
+        assert await cache.get_tenant_quota("t1") is None
+        assert (await cache.get_tenant_quota("t2") or {})["max_qps"] == 50
+        assert (await cache.get_tenant_quota("tenant:*:wild?") or {})["max_qps"] == 3
+
+        # Default 5s TTL expiration
+        clock.advance(4.0)
+        assert await cache.get_tenant_quota("t2") is not None
+        clock.advance(2.0)
+        assert await cache.get_tenant_quota("t2") is None
+    finally:
+        await cache.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["inprocess", "redis"])
+async def test_hot_cache_qps_sliding_window_and_redis_lua_atomicity(backend: str) -> None:
+    """In-process deque & Redis Lua QPS sliding windows enforce exact limits and Retry-After."""
+    clock = _ManualClock(start=10_000.0)
+    fake_redis: FakeAsyncRedis | None = None
+    if backend == "inprocess":
+        cache: HotCacheBackend = InProcessHotCache(ttl_s=60, _clock=clock)
+    else:
+        fake_redis = FakeAsyncRedis(clock=clock)
+        cache = RedisHotCache(fake_redis, ttl_s=60, _clock=clock)
+
+    try:
+        # Invalid limit / window inputs fail fast
+        with pytest.raises(ValueError):
+            await cache.check_and_increment_qps("t1", limit=0)
+        with pytest.raises(ValueError):
+            await cache.check_and_increment_qps("t1", limit=True)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            await cache.check_and_increment_qps("t1", limit=2, window_s=0.0)
+        with pytest.raises(ValueError):
+            await cache.check_and_increment_qps("t1", limit=2, window_s=float("nan"))
+
+        # Allow 2 calls within 1.0s window
+        assert await cache.check_and_increment_qps("t1", limit=2, window_s=1.0) == (True, 1, 0)
+        clock.advance(0.2)
+        assert await cache.check_and_increment_qps("t1", limit=2, window_s=1.0) == (True, 2, 0)
+
+        # 3rd call within same window rejected WITHOUT inserting (count stays 2, retry_after >= 1)
+        clock.advance(0.1)
+        allowed, count, retry_after = await cache.check_and_increment_qps(
+            "t1", limit=2, window_s=1.0
+        )
+        assert (allowed, count) == (False, 2)
+        assert retry_after == 1
+
+        # Separate tenant is completely isolated
+        assert await cache.check_and_increment_qps("t2", limit=1, window_s=1.0) == (True, 1, 0)
+        assert await cache.check_and_increment_qps("t2", limit=1, window_s=1.0) == (False, 1, 1)
+
+        # Advance past first call (10000.0 + 1.0 = 10001.0; currently 10000.3 -> +0.75 = 10001.05)
+        clock.advance(0.75)
+        assert await cache.check_and_increment_qps("t1", limit=2, window_s=1.0) == (True, 2, 0)
+        # Window now holds [10000.2, 10001.05] -> next call at 10001.05 is rejected
+        assert await cache.check_and_increment_qps("t1", limit=2, window_s=1.0) == (False, 2, 1)
+
+        # Multi-second window computes ceiling retry_after accurately
+        assert await cache.check_and_increment_qps("t_multi", limit=1, window_s=5.0) == (
+            True,
+            1,
+            0,
+        )
+        clock.advance(0.5)
+        assert await cache.check_and_increment_qps("t_multi", limit=1, window_s=5.0) == (
+            False,
+            1,
+            5,
+        )
+
+        if fake_redis is not None:
+            # Verify exact percent-encoded Redis key format and Lua script invocation
+            await cache.check_and_increment_qps("tenant:a/b?*", limit=5, window_s=1.0)
+            qps_evals = [c for c in fake_redis.eval_calls if "ZREMRANGEBYSCORE" in c["script"]]
+            assert len(qps_evals) >= 8
+            assert qps_evals[-1]["keys_and_args"][0] == "mh:v1:rl:qps:tenant%3Aa%2Fb%3F%2A"
+    finally:
+        await cache.aclose()
+
 
 

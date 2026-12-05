@@ -2670,6 +2670,45 @@
         "title": "ProfileUpdateRequest",
         "type": "object"
       },
+      "QuotaExceededErrorResponse": {
+        "properties": {
+          "current": {
+            "description": "Observed or projected tenant resource usage.",
+            "title": "Current",
+            "type": "integer"
+          },
+          "detail": {
+            "description": "Human-readable tenant quota limit explanation.",
+            "title": "Detail",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Configured tenant quota limit.",
+            "title": "Limit",
+            "type": "integer"
+          },
+          "quota_dimension": {
+            "description": "Exceeded quota dimension (`qps`, `monthly_tokens`, `active_memories`, or `storage_bytes`).",
+            "title": "Quota Dimension",
+            "type": "string"
+          },
+          "retry_after_s": {
+            "description": "Recommended wait duration in seconds before retrying (`Retry-After` header).",
+            "minimum": 1.0,
+            "title": "Retry After S",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "detail",
+          "quota_dimension",
+          "limit",
+          "current",
+          "retry_after_s"
+        ],
+        "title": "QuotaExceededErrorResponse",
+        "type": "object"
+      },
       "RecallFilters": {
         "properties": {
           "agent_id": {
@@ -3810,6 +3849,297 @@
         "title": "SpaceRecord",
         "type": "object"
       },
+      "TenantQuotaRecord": {
+        "description": "Per-tenant real-time quota limits; null fields mean unlimited.",
+        "properties": {
+          "max_active_memories": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Active Memories"
+          },
+          "max_qps": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Qps"
+          },
+          "max_storage_bytes": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Storage Bytes"
+          },
+          "monthly_token_budget": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Monthly Token Budget"
+          },
+          "tenant_id": {
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "updated_by": {
+            "default": "",
+            "title": "Updated By",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tenant_id"
+        ],
+        "title": "TenantQuotaRecord",
+        "type": "object"
+      },
+      "TenantQuotaUpdateRequest": {
+        "description": "Request body for PUT /v1/tenants/{tenant_id}/quotas.",
+        "properties": {
+          "max_active_memories": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Active Memories"
+          },
+          "max_qps": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Qps"
+          },
+          "max_storage_bytes": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Storage Bytes"
+          },
+          "monthly_token_budget": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Monthly Token Budget"
+          }
+        },
+        "title": "TenantQuotaUpdateRequest",
+        "type": "object"
+      },
+      "TenantResourceUsage": {
+        "description": "Live tenant resource consumption against active-memory, storage, and monthly budgets.",
+        "properties": {
+          "active_memories": {
+            "default": 0,
+            "title": "Active Memories",
+            "type": "integer"
+          },
+          "current_month_cost_usd": {
+            "default": 0.0,
+            "title": "Current Month Cost Usd",
+            "type": "number"
+          },
+          "current_month_tokens": {
+            "default": 0,
+            "title": "Current Month Tokens",
+            "type": "integer"
+          },
+          "storage_bytes": {
+            "default": 0,
+            "title": "Storage Bytes",
+            "type": "integer"
+          }
+        },
+        "title": "TenantResourceUsage",
+        "type": "object"
+      },
+      "TenantUsageSummaryResponse": {
+        "description": "Response returned by GET /v1/tenants/{tenant_id}/usage.",
+        "properties": {
+          "by_day": {
+            "items": {
+              "$ref": "#/components/schemas/UsageBreakdownItem"
+            },
+            "title": "By Day",
+            "type": "array"
+          },
+          "by_model": {
+            "items": {
+              "$ref": "#/components/schemas/UsageBreakdownItem"
+            },
+            "title": "By Model",
+            "type": "array"
+          },
+          "by_operation": {
+            "items": {
+              "$ref": "#/components/schemas/UsageBreakdownItem"
+            },
+            "title": "By Operation",
+            "type": "array"
+          },
+          "by_space": {
+            "items": {
+              "$ref": "#/components/schemas/UsageBreakdownItem"
+            },
+            "title": "By Space",
+            "type": "array"
+          },
+          "completion_tokens": {
+            "default": 0,
+            "title": "Completion Tokens",
+            "type": "integer"
+          },
+          "current_quota": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TenantQuotaRecord"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "current_resources": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TenantResourceUsage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "estimated_calls": {
+            "default": 0,
+            "title": "Estimated Calls",
+            "type": "integer"
+          },
+          "from_ts": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "From Ts"
+          },
+          "operation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageOperation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "prompt_tokens": {
+            "default": 0,
+            "title": "Prompt Tokens",
+            "type": "integer"
+          },
+          "space_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Space Id"
+          },
+          "tenant_id": {
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "to_ts": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "To Ts"
+          },
+          "total_calls": {
+            "default": 0,
+            "title": "Total Calls",
+            "type": "integer"
+          },
+          "total_cost_usd": {
+            "default": 0.0,
+            "title": "Total Cost Usd",
+            "type": "number"
+          },
+          "total_tokens": {
+            "default": 0,
+            "title": "Total Tokens",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tenant_id"
+        ],
+        "title": "TenantUsageSummaryResponse",
+        "type": "object"
+      },
       "UriListResponse": {
         "properties": {
           "nodes": {
@@ -3914,6 +4244,61 @@
           "L2"
         ],
         "title": "UriTier",
+        "type": "string"
+      },
+      "UsageBreakdownItem": {
+        "description": "Aggregated token and USD cost breakdown bucket (by operation, model, space, or day).",
+        "properties": {
+          "call_count": {
+            "default": 0,
+            "title": "Call Count",
+            "type": "integer"
+          },
+          "completion_tokens": {
+            "default": 0,
+            "title": "Completion Tokens",
+            "type": "integer"
+          },
+          "cost_usd": {
+            "default": 0.0,
+            "title": "Cost Usd",
+            "type": "number"
+          },
+          "estimated_calls": {
+            "default": 0,
+            "title": "Estimated Calls",
+            "type": "integer"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "prompt_tokens": {
+            "default": 0,
+            "title": "Prompt Tokens",
+            "type": "integer"
+          },
+          "total_tokens": {
+            "default": 0,
+            "title": "Total Tokens",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "title": "UsageBreakdownItem",
+        "type": "object"
+      },
+      "UsageOperation": {
+        "enum": [
+          "extract",
+          "consolidate",
+          "reflect",
+          "embed",
+          "rerank"
+        ],
+        "title": "UsageOperation",
         "type": "string"
       },
       "UserProfile": {
@@ -4126,6 +4511,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "responses": {
@@ -4326,6 +4727,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "responses": {
@@ -4413,6 +4830,22 @@
               "default": "default",
               "title": "X-Agent-Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
             }
           }
         ],
@@ -4515,6 +4948,22 @@
               "default": "default",
               "title": "X-Agent-Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
             }
           }
         ],
@@ -4627,6 +5076,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "responses": {
@@ -4725,6 +5190,22 @@
               "default": "default",
               "title": "X-Agent-Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
             }
           }
         ],
@@ -4827,6 +5308,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "responses": {
@@ -4912,6 +5409,22 @@
               "default": "default",
               "title": "X-Agent-Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
             }
           }
         ],
@@ -5030,6 +5543,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "requestBody": {
@@ -5137,6 +5666,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "requestBody": {
@@ -5239,6 +5784,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "requestBody": {
@@ -5329,6 +5890,111 @@
         ]
       }
     },
+    "/metrics": {
+      "get": {
+        "description": "Export process-level Prometheus 0.0.4 metrics covering HTTP traffic, five-operation model calls/tokens/cost, quota rejections, hot-cache events, and erasure executions with strictly zero PII labels. Team mode requires valid Bearer API key (`401`) and `admin` role (`403`); Personal mode allows local `owner` or `admin`.",
+        "operationId": "get_metrics_metrics_get",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Prometheus 0.0.4 text exposition format."
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Zero-PII Prometheus 0.0.4 metrics exposition",
+        "tags": [
+          "health"
+        ]
+      }
+    },
     "/v1/erasure-requests": {
       "get": {
         "description": "List immutable zero-PII `erasure_requests` records visible to the caller (SQL-isolated by tenant plus `admin` role, `requested_by`, or `subject_id_hash`).",
@@ -5390,6 +6056,22 @@
               "default": "default",
               "title": "X-Agent-Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
             }
           }
         ],
@@ -5478,6 +6160,22 @@
               "default": "default",
               "title": "X-Agent-Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
             }
           }
         ],
@@ -5577,6 +6275,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "responses": {
@@ -5675,6 +6389,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "responses": {
@@ -5772,6 +6502,22 @@
               "default": "default",
               "title": "X-Agent-Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
             }
           }
         ],
@@ -5885,6 +6631,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "responses": {
@@ -5976,6 +6738,22 @@
               "default": "default",
               "title": "X-Agent-Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
             }
           }
         ],
@@ -6075,6 +6853,22 @@
               "default": "default",
               "title": "X-Agent-Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
             }
           }
         ],
@@ -6184,6 +6978,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "responses": {
@@ -6283,6 +7093,22 @@
               "default": "default",
               "title": "X-Agent-Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
             }
           }
         ],
@@ -6392,6 +7218,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "requestBody": {
@@ -6443,6 +7285,16 @@
               }
             },
             "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
           },
           "502": {
             "content": {
@@ -6518,6 +7370,22 @@
               "default": "default",
               "title": "X-Agent-Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
             }
           }
         ],
@@ -6627,6 +7495,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "requestBody": {
@@ -6678,6 +7562,16 @@
               }
             },
             "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
           },
           "503": {
             "content": {
@@ -6780,6 +7674,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "requestBody": {
@@ -6832,6 +7742,16 @@
               }
             },
             "description": "Blocked by WriteGuard (prompt injection) or invalid input."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
           }
         },
         "security": [
@@ -6975,6 +7895,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "responses": {
@@ -7012,6 +7948,16 @@
               }
             },
             "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
           }
         },
         "security": [
@@ -7077,6 +8023,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "responses": {
@@ -7109,6 +8071,16 @@
               }
             },
             "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
           }
         },
         "security": [
@@ -7172,6 +8144,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "requestBody": {
@@ -7224,6 +8212,16 @@
               }
             },
             "description": "Blocked by WriteGuard (prompt injection) or invalid input."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
           }
         },
         "security": [
@@ -7280,6 +8278,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "requestBody": {
@@ -7322,6 +8336,16 @@
               }
             },
             "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
           },
           "503": {
             "content": {
@@ -7388,6 +8412,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "requestBody": {
@@ -7450,6 +8490,16 @@
               }
             },
             "description": "Blocked by WriteGuard (prompt injection) or invalid input."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
           },
           "502": {
             "content": {
@@ -7526,6 +8576,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "requestBody": {
@@ -7578,6 +8644,16 @@
               }
             },
             "description": "Blocked by WriteGuard (prompt injection) or invalid input."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
           }
         },
         "security": [
@@ -7694,6 +8770,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "responses": {
@@ -7779,6 +8871,22 @@
               "default": "default",
               "title": "X-Agent-Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
             }
           }
         ],
@@ -7897,6 +9005,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "responses": {
@@ -8003,6 +9127,22 @@
               "default": "default",
               "title": "X-Agent-Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
             }
           }
         ],
@@ -8158,6 +9298,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "requestBody": {
@@ -8302,6 +9458,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "requestBody": {
@@ -8445,6 +9617,22 @@
               "default": "default",
               "title": "X-Agent-Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
             }
           }
         ],
@@ -8630,6 +9818,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "responses": {
@@ -8760,6 +9964,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "responses": {
@@ -8865,6 +10085,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "requestBody": {
@@ -8927,6 +10163,16 @@
               }
             },
             "description": "Blocked by WriteGuard (prompt injection) or invalid input."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
           }
         },
         "security": [
@@ -8991,6 +10237,22 @@
               "default": "default",
               "title": "X-Agent-Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
             }
           }
         ],
@@ -9145,6 +10407,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "responses": {
@@ -9261,6 +10539,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "requestBody": {
@@ -9345,6 +10639,422 @@
         ]
       }
     },
+    "/v1/tenants/{tenant_id}/quotas": {
+      "get": {
+        "description": "Return per-tenant quota limits (`max_qps`, `monthly_token_budget`, `max_active_memories`, `max_storage_bytes`; `null` means unlimited). Restricted to `admin` role within the matching tenant.",
+        "operationId": "get_tenant_quota_v1_tenants__tenant_id__quotas_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "title": "Tenant Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenantQuotaRecord"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Read configured tenant resource quotas",
+        "tags": [
+          "governance"
+        ]
+      },
+      "put": {
+        "description": "Upsert per-tenant real-time quota limits (`max_qps`, `monthly_token_budget`, `max_active_memories`, `max_storage_bytes`; `null` removes the limit) and immediately invalidate cached quota state. Restricted to `admin` role within the matching tenant.",
+        "operationId": "update_tenant_quota_v1_tenants__tenant_id__quotas_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "title": "Tenant Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TenantQuotaUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenantQuotaRecord"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Configure or update tenant resource quotas",
+        "tags": [
+          "governance"
+        ]
+      }
+    },
+    "/v1/tenants/{tenant_id}/usage": {
+      "get": {
+        "description": "Aggregate immutable zero-PII `usage_ledger` totals and breakdowns by operation (`extract`, `consolidate`, `reflect`, `embed`, `rerank`), model, space, and UTC day alongside current configured quotas and live resource usage. Restricted to `admin` role within the matching tenant.",
+        "operationId": "get_tenant_usage_v1_tenants__tenant_id__usage_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "title": "Tenant Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "from_ts",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "From Ts"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to_ts",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "To Ts"
+            }
+          },
+          {
+            "in": "query",
+            "name": "space_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Space Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "operation",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/UsageOperation"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Operation"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenantUsageSummaryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Query multi-dimensional tenant token and USD cost ledger",
+        "tags": [
+          "governance"
+        ]
+      }
+    },
     "/v1/uri/ls": {
       "get": {
         "description": "Enumerate ACL-visible virtual child directories and leaf memory nodes under a `mem://` URI prefix, optionally evaluated at historical timestamp `as_of`.",
@@ -9415,6 +11125,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "responses": {
@@ -9447,6 +11173,16 @@
               }
             },
             "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
           }
         },
         "security": [
@@ -9539,6 +11275,22 @@
               "title": "X-Agent-Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
           }
         ],
         "responses": {
@@ -9582,6 +11334,16 @@
             },
             "description": "Invalid request payload, URI syntax, or query parameter."
           },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
+          },
           "502": {
             "content": {
               "application/json": {
@@ -9607,7 +11369,7 @@
   },
   "tags": [
     {
-      "description": "Service liveness, active runtime profile (`personal` or `team`), and version.",
+      "description": "Service liveness, active runtime profile (`personal` or `team`), version, and auth-gated zero-PII Prometheus `/metrics`.",
       "name": "health"
     },
     {
@@ -9623,7 +11385,7 @@
       "name": "uri"
     },
     {
-      "description": "Four-tier ACL management, L0 provenance, revision audit trails, invalidation, encrypted cold archiving, and GDPR erasure.",
+      "description": "Four-tier ACL management, L0 provenance, revision audit trails, invalidation, encrypted cold archiving, GDPR erasure, tenant quotas, and model usage/cost ledger.",
       "name": "governance"
     },
     {

@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 import httpx
+from pydantic import ValidationError
 
 from memohub.config import Settings
 from memohub.core.buffer_worker import (
@@ -44,6 +45,15 @@ from memohub.core.erasure import (
 from memohub.core.guard import WriteGuard
 from memohub.core.kms import KmsProvider, build_kms_provider
 from memohub.core.llm_router import ModelRouter
+from memohub.core.metrics import MetricsRegistry
+from memohub.core.quota_cost import (
+    CapturedModelUsage,
+    ModelPricingTable,
+    capture_model_usage,
+    seconds_until_next_utc_month,
+    utc_month_start,
+)
+from memohub.core.quota_cost import estimate_tokens as estimate_usage_tokens
 from memohub.core.recall_assembler import assemble_recall_with_slots, estimate_tokens
 from memohub.core.rerank_client import RerankClient
 from memohub.core.slot_service import (
@@ -60,6 +70,7 @@ from memohub.exceptions import (
     ConfigurationError,
     CryptoShreddedError,
     InvalidInputError,
+    QuotaExceededError,
     WriteBlockedError,
 )
 from memohub.models import (
@@ -94,6 +105,7 @@ from memohub.models import (
     MemoryStatus,
     PostScanVerificationResult,
     ProfileUpdateRequest,
+    QuotaDimension,
     RecallFilters,
     RecallRequest,
     RecallResponse,
@@ -116,8 +128,13 @@ from memohub.models import (
     SpaceRecord,
     SubjectKeyRecord,
     SubjectKeyStatus,
+    TenantQuotaRecord,
+    TenantQuotaUpdateRequest,
+    TenantUsageSummaryResponse,
     UriNode,
     UriTier,
+    UsageLedgerEntry,
+    UsageOperation,
     UserProfile,
     Visibility,
     compute_subject_key_hash,
@@ -287,6 +304,7 @@ class MemoHubEngine:
         lock: DistributedLockBackend | None = None,
         kms: KmsProvider | None = None,
         archive: ColdArchiveBackend | None = None,
+        metrics: MetricsRegistry | None = None,
     ) -> None:
         self.cfg = cfg
         self.repo = repo
@@ -294,6 +312,10 @@ class MemoHubEngine:
         self.router = router
         self.projector = projector
         self.rerank_client = rerank_client
+        self.pricing_table: ModelPricingTable = ModelPricingTable.from_json(
+            cfg.model_pricing_json
+        )
+        self.metrics: MetricsRegistry = metrics if metrics is not None else MetricsRegistry()
         if cache is None or lock is None:
             default_cache, default_lock = build_cache_and_lock(cfg)
             self.cache: HotCacheBackend = cache if cache is not None else default_cache
@@ -314,6 +336,8 @@ class MemoHubEngine:
             cache=self.cache,
             lock=self.lock,
             provenance_loader=self.get_provenance,
+            usage_recorder=self.record_model_usage,
+            quota_enforcer=self._enforce_background_quota,
         )
         self.dream_worker = DreamWorker(
             cfg,
@@ -323,7 +347,294 @@ class MemoHubEngine:
             projector,
             self.worker,
             lock=self.lock,
+            usage_recorder=self.record_model_usage,
+            quota_enforcer=self._enforce_background_quota,
         )
+
+    def _default_model_for_operation(self, operation: UsageOperation) -> str:
+        if operation == UsageOperation.EMBED:
+            return self.cfg.embedding_model
+        if operation == UsageOperation.RERANK:
+            rerank_model = (
+                getattr(self.rerank_client, "model_name", "")
+                if self.rerank_client is not None
+                else ""
+            )
+            return rerank_model or self.cfg.rerank_model or "rerank"
+        return getattr(self.router, "model_name", "") or self.cfg.llm_model
+
+    async def record_model_usage(
+        self,
+        *,
+        tenant_id: str,
+        space_id: str,
+        operation: UsageOperation,
+        captured: list[CapturedModelUsage],
+        default_model: str,
+        fallback_prompt: str,
+        fallback_completion: str = "",
+        latency_ms: float = 0.0,
+    ) -> None:
+        """Persist real or estimated model usage into usage_ledger and zero-PII metrics."""
+        safe_latency = round(max(0.0, float(latency_ms)), 2)
+        fallback_model = default_model.strip() or self._default_model_for_operation(operation)
+        if captured:
+            for item in captured:
+                model_name = item.model.strip() or fallback_model
+                prompt_tok = max(0, int(item.prompt_tokens))
+                completion_tok = max(0, int(item.completion_tokens))
+                total_tok = max(0, int(item.total_tokens))
+                cost_usd = self.pricing_table.compute_cost_usd(
+                    model_name, prompt_tok, completion_tok
+                )
+                entry = UsageLedgerEntry(
+                    tenant_id=tenant_id,
+                    space_id=space_id,
+                    operation=operation,
+                    model=model_name,
+                    prompt_tokens=prompt_tok,
+                    completion_tokens=completion_tok,
+                    total_tokens=total_tok,
+                    cost_usd=cost_usd,
+                    estimated=bool(item.estimated),
+                    latency_ms=safe_latency,
+                )
+                await self.repo.record_usage_entry(entry)
+                self.metrics.record_model_usage(
+                    operation.value,
+                    model_name,
+                    prompt_tokens=prompt_tok,
+                    completion_tokens=completion_tok,
+                    total_tokens=total_tok,
+                    cost_usd=cost_usd,
+                    estimated=bool(item.estimated),
+                )
+            return
+
+        prompt_tok = estimate_usage_tokens(fallback_prompt)
+        completion_tok = estimate_usage_tokens(fallback_completion)
+        total_tok = prompt_tok + completion_tok
+        cost_usd = self.pricing_table.compute_cost_usd(
+            fallback_model, prompt_tok, completion_tok
+        )
+        entry = UsageLedgerEntry(
+            tenant_id=tenant_id,
+            space_id=space_id,
+            operation=operation,
+            model=fallback_model,
+            prompt_tokens=prompt_tok,
+            completion_tokens=completion_tok,
+            total_tokens=total_tok,
+            cost_usd=cost_usd,
+            estimated=True,
+            latency_ms=safe_latency,
+        )
+        await self.repo.record_usage_entry(entry)
+        self.metrics.record_model_usage(
+            operation.value,
+            fallback_model,
+            prompt_tokens=prompt_tok,
+            completion_tokens=completion_tok,
+            total_tokens=total_tok,
+            cost_usd=cost_usd,
+            estimated=True,
+        )
+
+    @staticmethod
+    def _assert_tenant_admin(ctx: RequestContext, tenant_id: str) -> None:
+        if ctx.tenant_id != tenant_id or "admin" not in ctx.roles:
+            raise PermissionError(
+                f"Tenant admin role for tenant {tenant_id!r} is required."
+            )
+
+    async def _get_effective_quota(self, tenant_id: str) -> TenantQuotaRecord | None:
+        """Look up tenant quota using a 5s hot cache (caching absent records as {'_none': True})."""
+        cached = await self.cache.get_tenant_quota(tenant_id)
+        if cached is not None:
+            self.metrics.inc_cache_event("tenant_quota", "hit")
+            if cached.get("_none") is True:
+                return None
+            try:
+                record = TenantQuotaRecord.model_validate(cached)
+            except (ValidationError, ValueError, TypeError):
+                await self.cache.invalidate_tenant_quota(tenant_id)
+            else:
+                if record.tenant_id == tenant_id:
+                    return record
+                await self.cache.invalidate_tenant_quota(tenant_id)
+        else:
+            self.metrics.inc_cache_event("tenant_quota", "miss")
+
+        quota = await self.repo.get_tenant_quota(tenant_id)
+        if quota is None:
+            await self.cache.set_tenant_quota(tenant_id, {"_none": True}, ttl_s=5)
+            return None
+        await self.cache.set_tenant_quota(
+            tenant_id, quota.model_dump(mode="json"), ttl_s=5
+        )
+        return quota
+
+    async def enforce_quota(
+        self,
+        tenant_id: str,
+        *,
+        check_qps: bool = True,
+        check_monthly_tokens: bool = False,
+        check_write_capacity: bool = False,
+        incoming_bytes: int = 0,
+    ) -> None:
+        """Enforce 4-dimension real-time tenant quotas, raising QuotaExceededError (HTTP 429)."""
+        quota = await self._get_effective_quota(tenant_id)
+        if quota is None:
+            return
+
+        if check_qps and quota.max_qps is not None:
+            allowed, current, retry_after = await self.cache.check_and_increment_qps(
+                tenant_id, limit=quota.max_qps, window_s=1.0
+            )
+            if not allowed:
+                self.metrics.inc_quota_rejection(QuotaDimension.QPS.value)
+                raise QuotaExceededError(
+                    f"Tenant QPS limit exceeded ({current}/{quota.max_qps} req/s).",
+                    dimension=QuotaDimension.QPS.value,
+                    limit=quota.max_qps,
+                    current=current,
+                    retry_after_s=max(1, retry_after),
+                )
+
+        added_bytes = max(0, int(incoming_bytes))
+        need_monthly = check_monthly_tokens and quota.monthly_token_budget is not None
+        need_active = check_write_capacity and quota.max_active_memories is not None
+        need_storage = (
+            check_write_capacity or added_bytes > 0
+        ) and quota.max_storage_bytes is not None
+        if not (need_monthly or need_active or need_storage):
+            return
+
+        resources = await self.repo.get_tenant_resource_usage(
+            tenant_id, month_start=utc_month_start()
+        )
+        if (
+            need_monthly
+            and quota.monthly_token_budget is not None
+            and resources.current_month_tokens >= quota.monthly_token_budget
+        ):
+            self.metrics.inc_quota_rejection(QuotaDimension.MONTHLY_TOKENS.value)
+            raise QuotaExceededError(
+                "Tenant monthly token budget exceeded "
+                f"({resources.current_month_tokens}/{quota.monthly_token_budget} tokens).",
+                dimension=QuotaDimension.MONTHLY_TOKENS.value,
+                limit=quota.monthly_token_budget,
+                current=resources.current_month_tokens,
+                retry_after_s=seconds_until_next_utc_month(),
+            )
+        if (
+            need_active
+            and quota.max_active_memories is not None
+            and resources.active_memories >= quota.max_active_memories
+        ):
+            self.metrics.inc_quota_rejection(QuotaDimension.ACTIVE_MEMORIES.value)
+            raise QuotaExceededError(
+                "Tenant active memory quota exceeded "
+                f"({resources.active_memories}/{quota.max_active_memories} memories).",
+                dimension=QuotaDimension.ACTIVE_MEMORIES.value,
+                limit=quota.max_active_memories,
+                current=resources.active_memories,
+                retry_after_s=60,
+            )
+        if need_storage and quota.max_storage_bytes is not None:
+            projected_bytes = resources.storage_bytes + added_bytes
+            if (
+                resources.storage_bytes >= quota.max_storage_bytes
+                or projected_bytes > quota.max_storage_bytes
+            ):
+                self.metrics.inc_quota_rejection(QuotaDimension.STORAGE_BYTES.value)
+                raise QuotaExceededError(
+                    "Tenant storage byte quota exceeded "
+                    f"({projected_bytes}/{quota.max_storage_bytes} bytes).",
+                    dimension=QuotaDimension.STORAGE_BYTES.value,
+                    limit=quota.max_storage_bytes,
+                    current=projected_bytes,
+                    retry_after_s=60,
+                )
+
+    async def _enforce_background_quota(self, tenant_id: str) -> None:
+        await self.enforce_quota(
+            tenant_id,
+            check_qps=False,
+            check_monthly_tokens=True,
+            check_write_capacity=True,
+        )
+
+    async def get_tenant_quota(
+        self, ctx: RequestContext, tenant_id: str
+    ) -> TenantQuotaRecord:
+        """Return configured quotas for tenant_id (tenant admin only; default unlimited)."""
+        self._assert_tenant_admin(ctx, tenant_id)
+        stored = await self.repo.get_tenant_quota(tenant_id)
+        if stored is not None:
+            return stored
+        return TenantQuotaRecord(tenant_id=tenant_id)
+
+    async def update_tenant_quota(
+        self,
+        ctx: RequestContext,
+        tenant_id: str,
+        req: TenantQuotaUpdateRequest,
+    ) -> TenantQuotaRecord:
+        """Upsert tenant quotas and immediately invalidate hot cache (tenant admin only)."""
+        self._assert_tenant_admin(ctx, tenant_id)
+        record = TenantQuotaRecord(
+            tenant_id=tenant_id,
+            max_qps=req.max_qps,
+            monthly_token_budget=req.monthly_token_budget,
+            max_active_memories=req.max_active_memories,
+            max_storage_bytes=req.max_storage_bytes,
+            updated_by=ctx.user_id,
+            updated_at=utc_now(),
+        )
+        saved = await self.repo.upsert_tenant_quota(record)
+        await self.cache.invalidate_tenant_quota(tenant_id)
+        self.metrics.inc_cache_event("tenant_quota", "invalidate")
+        return saved
+
+    async def get_tenant_usage(
+        self,
+        ctx: RequestContext,
+        tenant_id: str,
+        *,
+        from_ts: datetime | None = None,
+        to_ts: datetime | None = None,
+        space_id: str | None = None,
+        operation: UsageOperation | None = None,
+    ) -> TenantUsageSummaryResponse:
+        """Query multi-dimensional usage ledger plus live quota/resources (tenant admin only)."""
+        self._assert_tenant_admin(ctx, tenant_id)
+        summary = await self.repo.query_usage_summary(
+            tenant_id,
+            from_ts=from_ts,
+            to_ts=to_ts,
+            space_id=space_id,
+            operation=operation,
+        )
+        summary.current_quota = await self.repo.get_tenant_quota(tenant_id)
+        summary.current_resources = await self.repo.get_tenant_resource_usage(
+            tenant_id, month_start=utc_month_start()
+        )
+        return summary
+
+    def render_metrics(self, ctx: RequestContext) -> str:
+        """Render zero-PII Prometheus metrics after enforcing mode-appropriate caller roles."""
+        if self.cfg.mode == "team":
+            if "admin" not in ctx.roles:
+                raise PermissionError(
+                    "Admin role is required to access /metrics in team mode."
+                )
+        elif "owner" not in ctx.roles and "admin" not in ctx.roles:
+            raise PermissionError(
+                "Owner or admin role is required to access /metrics in personal mode."
+            )
+        return self.metrics.render_prometheus()
 
     async def start(self) -> None:
         """Start background extraction worker and optional Dream consolidation scheduler."""
@@ -355,6 +666,12 @@ class MemoHubEngine:
         req: DreamRequest | None = None,
     ) -> DreamResponse:
         """Trigger visibility-bucketed Dream consolidation on space_id."""
+        await self.enforce_quota(
+            ctx.tenant_id,
+            check_qps=True,
+            check_monthly_tokens=True,
+            check_write_capacity=True,
+        )
         return await self.dream_worker.run_space(ctx, space_id, req)
 
     async def retain(
@@ -370,6 +687,14 @@ class MemoHubEngine:
             raise PermissionError("Personal space retain requires subject_id == caller user_id")
         if req.visibility == Visibility.PRIVATE and subject != ctx.user_id:
             raise PermissionError("PRIVATE visibility requires subject_id == caller user_id")
+
+        await self.enforce_quota(
+            ctx.tenant_id,
+            check_qps=True,
+            check_monthly_tokens=True,
+            check_write_capacity=True,
+            incoming_bytes=len(req.content.encode()),
+        )
 
         guarded = self.guard.inspect_and_redact(req.content)
         await self.repo.ensure_space(
@@ -452,6 +777,12 @@ class MemoHubEngine:
         self, ctx: RequestContext, space_id: str, subject_id: str | None = None
     ) -> int:
         """Synchronously flush all pending L0 sources for the subject."""
+        await self.enforce_quota(
+            ctx.tenant_id,
+            check_qps=False,
+            check_monthly_tokens=True,
+            check_write_capacity=True,
+        )
         target_subject = subject_id or ctx.user_id
         return await self.worker.flush_subject(ctx, space_id, target_subject)
 
@@ -557,6 +888,7 @@ class MemoHubEngine:
         """Validate, WriteGuard, CAS-lock, persist, and project a structured slot."""
         if not await self.repo.can_write_space(ctx, space_id):
             raise PermissionError(f"Slot write access denied for space {space_id!r}")
+        await self.enforce_quota(ctx.tenant_id, check_qps=True)
         validated_key = validate_slot_key(slot_key)
         subject = self._resolve_target_subject(req.subject_id, ctx.user_id)
 
@@ -742,6 +1074,13 @@ class MemoHubEngine:
         """Guard, atomically persist L0 event + slots, and optionally enqueue narrative."""
         if not await self.repo.can_write_space(ctx, space_id):
             raise PermissionError(f"Write access denied for space {space_id!r}")
+        payload_bytes = len(json.dumps(req.payload, ensure_ascii=False).encode())
+        await self.enforce_quota(
+            ctx.tenant_id,
+            check_qps=True,
+            check_write_capacity=bool(req.enqueue_narrative),
+            incoming_bytes=payload_bytes,
+        )
 
         normalized = adapt_business_event(req, default_subject_id=ctx.user_id)
         existing_space = await self.repo.get_space(ctx, space_id)
@@ -1054,6 +1393,7 @@ class MemoHubEngine:
         )
         if not eval_acl_manage_access(ctx, space_id, space_row):
             raise PermissionError(f"Archive access denied for space {space_id!r}")
+        await self.enforce_quota(ctx.tenant_id, check_qps=True)
         if not self.cfg.enable_archive or not self.archive.enabled:
             return ArchiveResponse(space_id=space_id, archive_enabled=False)
 
@@ -1211,13 +1551,15 @@ class MemoHubEngine:
         """Read caller-scoped profile from hot cache, filling ONLY after SQL ACL lookup."""
         cached = await self.cache.get_profile(ctx, space_id, subject_id)
         if cached is not None:
+            self.metrics.inc_cache_event("profile", "hit")
             return cached
+        self.metrics.inc_cache_event("profile", "miss")
         profile = await self.repo.get_profile(ctx, space_id, subject_id)
         if profile is not None:
             await self.cache.set_profile(ctx, space_id, subject_id, profile)
         return profile
 
-    async def get_profile(
+    async def _get_profile_unchecked(
         self, ctx: RequestContext, space_id: str, subject_id: str
     ) -> UserProfile:
         profile = await self._get_cached_profile(ctx, space_id, subject_id)
@@ -1228,6 +1570,12 @@ class MemoHubEngine:
                 subject_id=subject_id,
             )
         return profile
+
+    async def get_profile(
+        self, ctx: RequestContext, space_id: str, subject_id: str
+    ) -> UserProfile:
+        await self.enforce_quota(ctx.tenant_id, check_qps=True)
+        return await self._get_profile_unchecked(ctx, space_id, subject_id)
 
     def _guard_bullets_with_audit(
         self, raw_entries: list[str]
@@ -1266,6 +1614,7 @@ class MemoHubEngine:
         req: ProfileUpdateRequest,
     ) -> UserProfile:
         """Guard, merge/replace, persist dual-layer UserProfile, and sync Personal .md."""
+        await self.enforce_quota(ctx.tenant_id, check_qps=True)
         cleaned_static = self._guard_profile_entries(req.static_facts)
         cleaned_dynamic = self._guard_profile_entries(req.dynamic_context)
 
@@ -1312,6 +1661,16 @@ class MemoHubEngine:
     async def recall(
         self, ctx: RequestContext, space_id: str, req: RecallRequest
     ) -> RecallResponse:
+        await self.enforce_quota(
+            ctx.tenant_id,
+            check_qps=True,
+            check_monthly_tokens=True,
+        )
+        return await self._recall_unchecked(ctx, space_id, req)
+
+    async def _recall_unchecked(
+        self, ctx: RequestContext, space_id: str, req: RecallRequest
+    ) -> RecallResponse:
         t0 = time.perf_counter()
         use_rerank = (
             req.enable_rerank if req.enable_rerank is not None else self.cfg.enable_rerank
@@ -1329,7 +1688,9 @@ class MemoHubEngine:
             profile_subject = ctx.user_id
             slot_subject_filter = None
         profile = (
-            await self.get_profile(ctx, space_id, profile_subject) if req.include_profile else None
+            await self._get_profile_unchecked(ctx, space_id, profile_subject)
+            if req.include_profile
+            else None
         )
         budget = (
             req.budget_tokens if req.budget_tokens > 0 else self.cfg.default_recall_budget_tokens
@@ -1368,8 +1729,18 @@ class MemoHubEngine:
         candidate_cap = max(req.top_k * 2, 20)
         seed_top_k = candidate_cap if use_rerank else req.top_k
 
+        embed_captured: list[CapturedModelUsage] = []
+        embed_latency_ms = 0.0
+        embed_completed = False
+
         async def _search() -> tuple[list[MemoryItem], list[tuple[MemoryItem, int, float]]]:
-            query_vec = (await self.router.embed([req.query]))[0]
+            nonlocal embed_captured, embed_latency_ms, embed_completed
+            t_emb = time.perf_counter()
+            with capture_model_usage() as cap:
+                query_vec = (await self.router.embed([req.query]))[0]
+            embed_latency_ms = (time.perf_counter() - t_emb) * 1000.0
+            embed_captured = list(cap)
+            embed_completed = True
             seeds = await self.repo.hybrid_search(
                 ctx=ctx,
                 space_id=space_id,
@@ -1421,6 +1792,17 @@ class MemoHubEngine:
                 graph_expanded_count=0,
                 reranked=False,
             )
+        finally:
+            if embed_completed:
+                await self.record_model_usage(
+                    tenant_id=ctx.tenant_id,
+                    space_id=space_id,
+                    operation=UsageOperation.EMBED,
+                    captured=embed_captured,
+                    default_model=self.cfg.embedding_model,
+                    fallback_prompt=req.query,
+                    latency_ms=embed_latency_ms,
+                )
 
         if neighbors:
             scored: dict[str, tuple[float, MemoryItem]] = {}
@@ -1451,17 +1833,30 @@ class MemoHubEngine:
         candidates: list[MemoryItem]
         if use_rerank and active_reranker is not None and fused_items:
             rerank_pool = fused_items[:candidate_cap]
+            rerank_docs = [m.text for m in rerank_pool]
             rerank_cfg = getattr(active_reranker, "cfg", self.cfg)
             rerank_timeout_s = float(
                 getattr(rerank_cfg, "rerank_timeout_s", self.cfg.rerank_timeout_s)
             )
+            rerank_captured: list[CapturedModelUsage] = []
+            rerank_latency_ms = 0.0
+
+            async def _run_rerank() -> list[tuple[int, float]]:
+                nonlocal rerank_captured, rerank_latency_ms
+                t_rr = time.perf_counter()
+                with capture_model_usage() as rr_cap:
+                    res = await active_reranker.rerank(
+                        req.query,
+                        rerank_docs,
+                        top_n=req.top_k,
+                    )
+                rerank_latency_ms = (time.perf_counter() - t_rr) * 1000.0
+                rerank_captured = list(rr_cap)
+                return res
+
             try:
                 ranked = await asyncio.wait_for(
-                    active_reranker.rerank(
-                        req.query,
-                        [m.text for m in rerank_pool],
-                        top_n=req.top_k,
-                    ),
+                    _run_rerank(),
                     timeout=rerank_timeout_s,
                 )
             except ConfigurationError:
@@ -1485,6 +1880,17 @@ class MemoHubEngine:
                 reranked = False
                 candidates = fused_items[:non_rerank_limit]
             else:
+                await self.record_model_usage(
+                    tenant_id=ctx.tenant_id,
+                    space_id=space_id,
+                    operation=UsageOperation.RERANK,
+                    captured=rerank_captured,
+                    default_model=(
+                        getattr(active_reranker, "model_name", "") or self.cfg.rerank_model
+                    ),
+                    fallback_prompt=f"{req.query}\n" + "\n".join(rerank_docs),
+                    latency_ms=rerank_latency_ms,
+                )
                 reordered: list[MemoryItem] = []
                 seen_idx: set[int] = set()
                 for idx, _score in ranked:
@@ -1563,6 +1969,12 @@ class MemoHubEngine:
         req: ReflectRequest,
     ) -> ReflectResponse:
         """Bounded <=3-hop read-only-by-default drill-down Q&A over authorized memory."""
+        await self.enforce_quota(
+            ctx.tenant_id,
+            check_qps=True,
+            check_monthly_tokens=True,
+            check_write_capacity=req.save_as_observation,
+        )
         t0 = time.perf_counter()
         query = req.query.strip()
         if not query:
@@ -1582,7 +1994,7 @@ class MemoHubEngine:
 
         # Step 1: Bounded <=3-hop authorized evidence collection
         recall_hops = min(req.max_hops, 2)
-        recall_resp = await self.recall(
+        recall_resp = await self._recall_unchecked(
             ctx,
             space_id,
             RecallRequest(
@@ -1623,8 +2035,18 @@ class MemoHubEngine:
             )
             timeout_s = max(self.cfg.recall_timeout_ms, 1) / 1000.0
 
+            obs_embed_captured: list[CapturedModelUsage] = []
+            obs_embed_latency_ms = 0.0
+            obs_embed_completed = False
+
             async def _search_observations() -> list[MemoryItem]:
-                query_vec = (await self.router.embed([query]))[0]
+                nonlocal obs_embed_captured, obs_embed_latency_ms, obs_embed_completed
+                t_oemb = time.perf_counter()
+                with capture_model_usage() as ocap:
+                    query_vec = (await self.router.embed([query]))[0]
+                obs_embed_latency_ms = (time.perf_counter() - t_oemb) * 1000.0
+                obs_embed_captured = list(ocap)
+                obs_embed_completed = True
                 return await self.repo.hybrid_search(
                     ctx=ctx,
                     space_id=space_id,
@@ -1641,6 +2063,17 @@ class MemoHubEngine:
             except (TimeoutError, httpx.TimeoutException):
                 degraded = True
                 extra_obs = []
+            finally:
+                if obs_embed_completed:
+                    await self.record_model_usage(
+                        tenant_id=ctx.tenant_id,
+                        space_id=space_id,
+                        operation=UsageOperation.EMBED,
+                        captured=obs_embed_captured,
+                        default_model=self.cfg.embedding_model,
+                        fallback_prompt=query,
+                        latency_ms=obs_embed_latency_ms,
+                    )
             for obs in extra_obs:
                 if obs.id not in seen_item_ids and obs.layer == MemoryLayer.L2_OBSERVATION:
                     seen_item_ids.add(obs.id)
@@ -1907,7 +2340,20 @@ class MemoHubEngine:
         # Step 2: Integer-index anti-hallucination synthesis
         evidence_lines = [(ev.index, ev.prompt_text) for ev in evidence_entries]
         evidence_map = {ev.index: ev for ev in evidence_entries}
-        synthesis = await self.router.reflect(query, evidence_lines)
+        t_ref = time.perf_counter()
+        with capture_model_usage() as ref_captured:
+            synthesis = await self.router.reflect(query, evidence_lines)
+        ref_latency_ms = (time.perf_counter() - t_ref) * 1000.0
+        await self.record_model_usage(
+            tenant_id=ctx.tenant_id,
+            space_id=space_id,
+            operation=UsageOperation.REFLECT,
+            captured=list(ref_captured),
+            default_model=getattr(self.router, "model_name", "") or self.cfg.llm_model,
+            fallback_prompt=f"{query}\n" + "\n".join(txt for _, txt in evidence_lines),
+            fallback_completion=synthesis.model_dump_json(warnings="none", fallback=str),
+            latency_ms=ref_latency_ms,
+        )
 
         citations: list[ReflectCitation] = []
         seen_cited: set[int] = set()
@@ -2169,7 +2615,19 @@ class MemoHubEngine:
             )
 
         # 3.5 Direct persistence (embedding outside tx, never superseding existing Dream obs)
-        vec = (await self.router.embed([sanitized_answer]))[0]
+        t_obs_emb = time.perf_counter()
+        with capture_model_usage() as obs_emb_captured:
+            vec = (await self.router.embed([sanitized_answer]))[0]
+        obs_emb_latency_ms = (time.perf_counter() - t_obs_emb) * 1000.0
+        await self.record_model_usage(
+            tenant_id=ctx.tenant_id,
+            space_id=space_id,
+            operation=UsageOperation.EMBED,
+            captured=list(obs_emb_captured),
+            default_model=self.cfg.embedding_model,
+            fallback_prompt=sanitized_answer,
+            latency_ms=obs_emb_latency_ms,
+        )
         if self.worker.has_subject_epoch_changed(ctx.tenant_id, space_id, captured_epochs):
             return ReflectResponse(
                 space_id=space_id,
@@ -2325,6 +2783,7 @@ class MemoHubEngine:
         limit: int = 50,
     ) -> GraphQueryResponse:
         """Query authorized relational light-graph subgraph with SQL ACL & bi-temporal as_of."""
+        await self.enforce_quota(ctx.tenant_id, check_qps=True)
         graph, _ = await self._query_graph_with_entity_map(
             ctx,
             space_id,
@@ -2348,6 +2807,7 @@ class MemoHubEngine:
         limit: int = 50,
     ) -> str:
         """Query authorized light-graph subgraph and render escaped Mermaid flowchart LR."""
+        await self.enforce_quota(ctx.tenant_id, check_qps=True)
         graph, node_entity_ids = await self._query_graph_with_entity_map(
             ctx,
             space_id,
@@ -2382,6 +2842,7 @@ class MemoHubEngine:
         uri: str = "mem://",
         as_of: datetime | None = None,
     ) -> list[UriNode]:
+        await self.enforce_quota(ctx.tenant_id, check_qps=True)
         normalized = self.projector.normalize_uri(uri)
         query_prefix = (
             normalized
@@ -2411,6 +2872,7 @@ class MemoHubEngine:
         tier: UriTier = UriTier.L1,
         as_of: datetime | None = None,
     ) -> str:
+        await self.enforce_quota(ctx.tenant_id, check_qps=True)
         normalized = self.projector.normalize_uri(uri)
         normalized_as_of = _normalize_utc(as_of) if as_of is not None else None
 
@@ -3025,6 +3487,7 @@ class MemoHubEngine:
                     completed_at=issued_at,
                 )
                 saved_record = await self.repo.save_erasure_request(ctx, record)
+                self.metrics.inc_erasure("completed" if post_scan.verified_zero else "failed")
                 return ErasureExecuteResponse(
                     dry_run=False,
                     subject_id_hash=subject_id_hash,
@@ -3035,12 +3498,16 @@ class MemoHubEngine:
                     certificate=cert,
                 )
 
-        return await self.worker.erase_subject_guarded(
-            ctx.tenant_id,
-            target_space_id,
-            validated_subject,
-            _execute_all,
-        )
+        try:
+            return await self.worker.erase_subject_guarded(
+                ctx.tenant_id,
+                target_space_id,
+                validated_subject,
+                _execute_all,
+            )
+        except Exception:
+            self.metrics.inc_erasure("failed")
+            raise
 
     async def get_erasure_request(
         self, ctx: RequestContext, request_id: str
@@ -3097,12 +3564,18 @@ class MemoHubEngine:
                 )
                 return counts
 
-        return await self.worker.erase_subject_guarded(
-            ctx.tenant_id,
-            space_id,
-            subject_id,
-            _erase_all,
-        )
+        try:
+            counts = await self.worker.erase_subject_guarded(
+                ctx.tenant_id,
+                space_id,
+                subject_id,
+                _erase_all,
+            )
+        except Exception:
+            self.metrics.inc_erasure("failed")
+            raise
+        self.metrics.inc_erasure("completed")
+        return counts
 
     async def _refresh_personal_projection_if_needed(
         self, ctx: RequestContext, space_id: str, subject: str
@@ -3385,7 +3858,19 @@ class MemoHubEngine:
             if not isinstance(guarded_text, str) or not guarded_text.strip():
                 raise InvalidInputError("Review item text empty after guard")
             # Compute embedding outside DB write transaction to prevent lock contention
-            embeddings = await self.router.embed([guarded_text])
+            t_rev_emb = time.perf_counter()
+            with capture_model_usage() as rev_emb_captured:
+                embeddings = await self.router.embed([guarded_text])
+            rev_emb_latency_ms = (time.perf_counter() - t_rev_emb) * 1000.0
+            await self.record_model_usage(
+                tenant_id=ctx.tenant_id,
+                space_id=space_id,
+                operation=UsageOperation.EMBED,
+                captured=list(rev_emb_captured),
+                default_model=self.cfg.embedding_model,
+                fallback_prompt=guarded_text,
+                latency_ms=rev_emb_latency_ms,
+            )
             materialized_embedding = embeddings[0]
             raw_vf = rev.payload.get("valid_from")
             valid_from = (

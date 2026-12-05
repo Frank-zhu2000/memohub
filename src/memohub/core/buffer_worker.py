@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import re
+import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -19,9 +20,10 @@ from memohub.config import Settings
 from memohub.core.cache_lock import DistributedLockBackend, HotCacheBackend
 from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
+from memohub.core.quota_cost import capture_model_usage
 from memohub.core.slot_service import validate_slot_value
 from memohub.core.uri_projector import UriProjector, _is_canonical_personal_space
-from memohub.exceptions import InvalidInputError, WriteBlockedError
+from memohub.exceptions import InvalidInputError, QuotaExceededError, WriteBlockedError
 from memohub.models import (
     EntityRecord,
     ExtractedFact,
@@ -40,6 +42,7 @@ from memohub.models import (
     ReviewStatus,
     SlotProposal,
     SpaceKind,
+    UsageOperation,
     UserProfile,
     Visibility,
     utc_now,
@@ -300,6 +303,9 @@ class ExtractionBufferWorker:
         lock: DistributedLockBackend | None = None,
         provenance_loader: Callable[[RequestContext, str], Awaitable[list[MemorySource]]]
         | None = None,
+        *,
+        usage_recorder: Callable[..., Awaitable[None]] | None = None,
+        quota_enforcer: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self.cfg = cfg
         self.repo = repo
@@ -309,6 +315,8 @@ class ExtractionBufferWorker:
         self.cache = cache
         self.lock = lock
         self._provenance_loader = provenance_loader or repo.get_provenance
+        self._usage_recorder = usage_recorder
+        self._quota_enforcer = quota_enforcer
         self._locks: dict[_BufferKey, tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
         self._erase_op_locks: dict[
             tuple[str, str], tuple[asyncio.AbstractEventLoop, asyncio.Lock]
@@ -459,7 +467,20 @@ class ExtractionBufferWorker:
         self, ctx: RequestContext, space_id: str, subject_id: str
     ) -> None:
         try:
+            if self._quota_enforcer is not None:
+                await self._quota_enforcer(ctx.tenant_id)
             await self.flush_subject(ctx, space_id, subject_id)
+        except QuotaExceededError as exc:
+            key = (ctx.tenant_id, space_id, subject_id)
+            self._queued_keys.discard(key)
+            logger.warning(
+                "Background buffer flush deferred by tenant quota (%s) for "
+                "tenant=%s space=%s subject=%s",
+                exc.dimension,
+                ctx.tenant_id,
+                space_id,
+                subject_id,
+            )
         except Exception:
             logger.exception(
                 "Background buffer flush failed for tenant=%s space=%s subject=%s",
@@ -483,7 +504,18 @@ class ExtractionBufferWorker:
             if self._pending_counts.get(key, 0) > 0:
                 _, space_id, subject_id = key
                 try:
+                    if self._quota_enforcer is not None:
+                        await self._quota_enforcer(ctx.tenant_id)
                     await self.flush_subject(ctx, space_id, subject_id)
+                except QuotaExceededError as exc:
+                    logger.warning(
+                        "Shutdown flush skipped due to tenant quota (%s) for "
+                        "tenant=%s space=%s subject=%s",
+                        exc.dimension,
+                        ctx.tenant_id,
+                        space_id,
+                        subject_id,
+                    )
                 except Exception:
                     logger.exception(
                         "Shutdown flush failed for tenant=%s space=%s subject=%s",
@@ -756,18 +788,40 @@ class ExtractionBufferWorker:
 
                 combined_text = "\n".join(s.content for s in normal_sources)
                 batch_valid_from = max(_ensure_utc(s.occurred_at) for s in normal_sources)
-                if existing_slot_tuples and _router_accepts_existing_slots(self.router):
-                    result = await self.router.extract_facts_and_profile(
-                        combined_text,
-                        existing_indexed,
-                        reference_time=batch_valid_from,
-                        existing_slots=existing_slot_tuples,
+                t_ext = time.perf_counter()
+                with capture_model_usage() as extract_captured:
+                    if existing_slot_tuples and _router_accepts_existing_slots(self.router):
+                        result = await self.router.extract_facts_and_profile(
+                            combined_text,
+                            existing_indexed,
+                            reference_time=batch_valid_from,
+                            existing_slots=existing_slot_tuples,
+                        )
+                    else:
+                        result = await self.router.extract_facts_and_profile(
+                            combined_text,
+                            existing_indexed,
+                            reference_time=batch_valid_from,
+                        )
+                extract_latency_ms = (time.perf_counter() - t_ext) * 1000.0
+                if self._usage_recorder is not None:
+                    existing_prompt = "\n".join(text for _, text in existing_indexed)
+                    fallback_prompt = (
+                        f"{combined_text}\n{existing_prompt}"
+                        if existing_prompt
+                        else combined_text
                     )
-                else:
-                    result = await self.router.extract_facts_and_profile(
-                        combined_text,
-                        existing_indexed,
-                        reference_time=batch_valid_from,
+                    await self._usage_recorder(
+                        tenant_id=actor_ctx.tenant_id,
+                        space_id=space_id,
+                        operation=UsageOperation.EXTRACT,
+                        captured=list(extract_captured),
+                        default_model=getattr(self.router, "model_name", "") or self.cfg.llm_model,
+                        fallback_prompt=fallback_prompt,
+                        fallback_completion=result.model_dump_json(
+                            warnings="none", fallback=str
+                        ),
+                        latency_ms=extract_latency_ms,
                     )
 
                 route_facts_to_review = requires_review(
@@ -860,7 +914,21 @@ class ExtractionBufferWorker:
                         facts_to_insert.append((fact_hash, fact))
 
                 if facts_to_insert and not route_facts_to_review:
-                    vectors = await self.router.embed([f.text.strip() for _, f in facts_to_insert])
+                    embed_texts = [f.text.strip() for _, f in facts_to_insert]
+                    t_emb = time.perf_counter()
+                    with capture_model_usage() as embed_captured:
+                        vectors = await self.router.embed(embed_texts)
+                    embed_latency_ms = (time.perf_counter() - t_emb) * 1000.0
+                    if self._usage_recorder is not None:
+                        await self._usage_recorder(
+                            tenant_id=actor_ctx.tenant_id,
+                            space_id=space_id,
+                            operation=UsageOperation.EMBED,
+                            captured=list(embed_captured),
+                            default_model=self.cfg.embedding_model,
+                            fallback_prompt="\n".join(embed_texts),
+                            latency_ms=embed_latency_ms,
+                        )
 
                 should_update_profile = (
                     not route_facts_to_review
@@ -934,9 +1002,21 @@ class ExtractionBufferWorker:
                     if not p.route_to_review and p.existing_match is None
                 ]
                 if to_embed_offloads:
-                    raw_offload_vecs = await self.router.embed(
-                        [p.compact_summary for p in to_embed_offloads]
-                    )
+                    offload_texts = [p.compact_summary for p in to_embed_offloads]
+                    t_off = time.perf_counter()
+                    with capture_model_usage() as offload_captured:
+                        raw_offload_vecs = await self.router.embed(offload_texts)
+                    offload_latency_ms = (time.perf_counter() - t_off) * 1000.0
+                    if self._usage_recorder is not None:
+                        await self._usage_recorder(
+                            tenant_id=actor_ctx.tenant_id,
+                            space_id=space_id,
+                            operation=UsageOperation.EMBED,
+                            captured=list(offload_captured),
+                            default_model=self.cfg.embedding_model,
+                            fallback_prompt="\n".join(offload_texts),
+                            latency_ms=offload_latency_ms,
+                        )
                     offload_vectors = {
                         p.source.id: vec
                         for p, vec in zip(to_embed_offloads, raw_offload_vecs, strict=True)

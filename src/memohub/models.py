@@ -825,3 +825,99 @@ class CertificateVerifyResponse(BaseModel):
     signature_algorithm: str
     signing_key_id: str
     reason: str = ""
+
+
+class UsageOperation(StrEnum):
+    EXTRACT = "extract"
+    CONSOLIDATE = "consolidate"
+    REFLECT = "reflect"
+    EMBED = "embed"
+    RERANK = "rerank"
+
+
+class QuotaDimension(StrEnum):
+    QPS = "qps"
+    MONTHLY_TOKENS = "monthly_tokens"
+    ACTIVE_MEMORIES = "active_memories"
+    STORAGE_BYTES = "storage_bytes"
+
+
+class TenantQuotaRecord(BaseModel):
+    """Per-tenant real-time quota limits; null fields mean unlimited."""
+
+    tenant_id: str
+    max_qps: int | None = Field(default=None, ge=1)
+    monthly_token_budget: int | None = Field(default=None, ge=1)
+    max_active_memories: int | None = Field(default=None, ge=1)
+    max_storage_bytes: int | None = Field(default=None, ge=1)
+    updated_by: str = ""
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class TenantQuotaUpdateRequest(BaseModel):
+    """Request body for PUT /v1/tenants/{tenant_id}/quotas."""
+
+    max_qps: int | None = Field(default=None, ge=1)
+    monthly_token_budget: int | None = Field(default=None, ge=1)
+    max_active_memories: int | None = Field(default=None, ge=1)
+    max_storage_bytes: int | None = Field(default=None, ge=1)
+
+
+class UsageLedgerEntry(BaseModel):
+    """Immutable tenant/space/operation/model usage and cost record (zero subject PII)."""
+
+    id: str = Field(default_factory=lambda: f"usage_{uuid.uuid4().hex[:16]}")
+    tenant_id: str
+    space_id: str = ""
+    operation: UsageOperation
+    model: str = ""
+    prompt_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+    cost_usd: float = Field(default=0.0, ge=0.0)
+    estimated: bool = False
+    latency_ms: float = Field(default=0.0, ge=0.0)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class UsageBreakdownItem(BaseModel):
+    """Aggregated token and USD cost breakdown bucket (by operation, model, space, or day)."""
+
+    key: str
+    call_count: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    cost_usd: float = 0.0
+    estimated_calls: int = 0
+
+
+class TenantResourceUsage(BaseModel):
+    """Live tenant resource consumption against active-memory, storage, and monthly budgets."""
+
+    active_memories: int = 0
+    storage_bytes: int = 0
+    current_month_tokens: int = 0
+    current_month_cost_usd: float = 0.0
+
+
+class TenantUsageSummaryResponse(BaseModel):
+    """Response returned by GET /v1/tenants/{tenant_id}/usage."""
+
+    tenant_id: str
+    from_ts: datetime | None = None
+    to_ts: datetime | None = None
+    space_id: str | None = None
+    operation: UsageOperation | None = None
+    total_calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    total_cost_usd: float = 0.0
+    estimated_calls: int = 0
+    by_operation: list[UsageBreakdownItem] = Field(default_factory=list)
+    by_model: list[UsageBreakdownItem] = Field(default_factory=list)
+    by_space: list[UsageBreakdownItem] = Field(default_factory=list)
+    by_day: list[UsageBreakdownItem] = Field(default_factory=list)
+    current_quota: TenantQuotaRecord | None = None
+    current_resources: TenantResourceUsage | None = None

@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from memohub.config import Settings
+from memohub.core.quota_cost import emit_captured_usage, extract_rerank_usage
 from memohub.exceptions import ConfigurationError
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -263,4 +264,18 @@ class RerankClient:
             key=lambda pair: (pair[1], -pair[0]),
             reverse=True,
         )
+        parsed_usage = extract_rerank_usage(body)
+        if parsed_usage is not None:
+            prompt_tokens, completion_tokens, total_tokens = parsed_usage
+            raw_model = body.get("model")
+            reported_model = (
+                raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else model
+            )
+            emit_captured_usage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                model=reported_model,
+                estimated=False,
+            )
         return ranked[:effective_top_n]

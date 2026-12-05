@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 from collections import defaultdict
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -16,8 +17,9 @@ from memohub.core.buffer_worker import ExtractionBufferWorker, _fact_md5
 from memohub.core.cache_lock import DistributedLockBackend
 from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
+from memohub.core.quota_cost import capture_model_usage
 from memohub.core.uri_projector import UriProjector, _is_canonical_personal_space
-from memohub.exceptions import WriteBlockedError
+from memohub.exceptions import QuotaExceededError, WriteBlockedError
 from memohub.models import (
     DreamBucketSummary,
     DreamRequest,
@@ -30,6 +32,7 @@ from memohub.models import (
     MemoryStatus,
     RequestContext,
     SpaceKind,
+    UsageOperation,
     Visibility,
     utc_now,
 )
@@ -74,6 +77,8 @@ class DreamWorker:
         *,
         system_ctx: RequestContext | None = None,
         lock: DistributedLockBackend | None = None,
+        usage_recorder: Callable[..., Awaitable[None]] | None = None,
+        quota_enforcer: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self.cfg = cfg
         self.repo = repo
@@ -82,6 +87,8 @@ class DreamWorker:
         self.projector = projector
         self.buffer_worker = buffer_worker
         self.lock = lock
+        self._usage_recorder = usage_recorder
+        self._quota_enforcer = quota_enforcer
         self._system_ctx = system_ctx or RequestContext(
             tenant_id="local",
             user_id="owner",
@@ -143,9 +150,19 @@ class DreamWorker:
             if self._stop_event is not None and self._stop_event.is_set():
                 return
             try:
+                if self._quota_enforcer is not None:
+                    await self._quota_enforcer(self._system_ctx.tenant_id)
                 await self.run_space(self._system_ctx, space.id)
             except asyncio.CancelledError:
                 raise
+            except QuotaExceededError as exc:
+                logger.warning(
+                    "Background Dream consolidation deferred by tenant quota (%s) for "
+                    "tenant=%s space=%s",
+                    exc.dimension,
+                    self._system_ctx.tenant_id,
+                    space.id,
+                )
             except Exception:
                 logger.exception(
                     "Background Dream consolidation failed for tenant=%s space=%s",
@@ -469,10 +486,29 @@ class DreamWorker:
             }
             indexed_facts = [(idx, item.text) for idx, item in idx_map.items()]
             existing_obs_texts = [obs.text for obs in continuity_obs if obs.text.strip()]
-            res = await self.router.consolidate(
-                indexed_facts,
-                existing_observations=existing_obs_texts or None,
-            )
+            t_cons = time.perf_counter()
+            with capture_model_usage() as cons_captured:
+                res = await self.router.consolidate(
+                    indexed_facts,
+                    existing_observations=existing_obs_texts or None,
+                )
+            cons_latency_ms = (time.perf_counter() - t_cons) * 1000.0
+            if self._usage_recorder is not None:
+                facts_prompt = "\n".join(text for _, text in indexed_facts)
+                obs_prompt = "\n".join(existing_obs_texts)
+                fallback_prompt = (
+                    f"{facts_prompt}\n{obs_prompt}" if obs_prompt else facts_prompt
+                )
+                await self._usage_recorder(
+                    tenant_id=ctx.tenant_id,
+                    space_id=space_id,
+                    operation=UsageOperation.CONSOLIDATE,
+                    captured=list(cons_captured),
+                    default_model=getattr(self.router, "model_name", "") or self.cfg.llm_model,
+                    fallback_prompt=fallback_prompt,
+                    fallback_completion=res.model_dump_json(warnings="none", fallback=str),
+                    latency_ms=cons_latency_ms,
+                )
 
             selected: tuple[str, str, list[MemoryItem], float] | None = None
             for cand in res.observations:
@@ -560,7 +596,20 @@ class DreamWorker:
                 continue
 
             sanitized_text, sanitized_summary, parents, confidence = selected
-            vec = (await self.router.embed([sanitized_text]))[0]
+            t_emb = time.perf_counter()
+            with capture_model_usage() as emb_captured:
+                vec = (await self.router.embed([sanitized_text]))[0]
+            emb_latency_ms = (time.perf_counter() - t_emb) * 1000.0
+            if self._usage_recorder is not None:
+                await self._usage_recorder(
+                    tenant_id=ctx.tenant_id,
+                    space_id=space_id,
+                    operation=UsageOperation.EMBED,
+                    captured=list(emb_captured),
+                    default_model=self.cfg.embedding_model,
+                    fallback_prompt=sanitized_text,
+                    latency_ms=emb_latency_ms,
+                )
 
             # Post-LLM, Pre-Commit Erasure-Epoch Barrier
             if self.buffer_worker.has_subject_epoch_changed(ctx.tenant_id, space_id, epochs):

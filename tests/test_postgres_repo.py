@@ -31,11 +31,13 @@ from memohub.models import (
     MemoryItem,
     MemoryLayer,
     MemoryLink,
+    MemoryResource,
     MemorySlot,
     MemorySource,
     PostScanVerificationResult,
     RecallFilters,
     RequestContext,
+    ResourceChunk,
     SlotSchemaSpec,
     SlotValueType,
     SpaceKind,
@@ -73,6 +75,9 @@ _TENANT_TABLES = (
     "erasure_requests",
     "tenant_quotas",
     "usage_ledger",
+    "memory_resources",
+    "resource_chunks",
+    "memory_tags",
 )
 
 
@@ -270,7 +275,7 @@ def test_postgres_migration_sql_has_parity_tables_rls_and_indexes() -> None:
     assert "WHERE external_ref IS NULL AND deleted_at IS NULL" in ddl
     assert "WHERE deleted_at IS NULL" in ddl
 
-    assert len(_TENANT_TABLES) == 16
+    assert len(_TENANT_TABLES) == 19
     assert PostgresRepository._TENANT_TABLES == _TENANT_TABLES
     for table in _TENANT_TABLES:
         assert re.search(rf"CREATE TABLE IF NOT EXISTS {table}\b", ddl), table
@@ -374,6 +379,48 @@ def test_postgres_migration_sql_has_parity_tables_rls_and_indexes() -> None:
     ):
         assert idx_name in sqlite_007_ddl, idx_name
 
+    # 008_v11_resources_and_tags: symmetric tables, v1.2 columns, HNSW/GIN/FTS5 & PG FORCE RLS
+    res_match = re.search(
+        r"CREATE TABLE IF NOT EXISTS memory_resources\s*\((.*?)\);",
+        ddl,
+        flags=re.DOTALL,
+    )
+    assert res_match is not None
+    res_body = res_match.group(1)
+    for col in (
+        "media_type",
+        "attachment_uri",
+        "source_connector",
+        "external_etag",
+        "external_ref",
+    ):
+        assert col in res_body, col
+    assert "idx_rchunks_embedding_hnsw" in ddl
+    assert "idx_rchunks_fts_gin" in ddl
+    assert "idx_tags_tenant_space_tag" in ddl
+
+    sqlite_008 = (
+        _REPO_ROOT
+        / "src"
+        / "memohub"
+        / "storage"
+        / "migrations"
+        / "sqlite"
+        / "008_v11_resources_and_tags.sql"
+    )
+    assert sqlite_008.is_file()
+    sqlite_008_ddl = sqlite_008.read_text(encoding="utf-8")
+    for tbl in ("memory_resources", "resource_chunks", "memory_tags", "resource_chunks_fts"):
+        assert tbl in sqlite_008_ddl, tbl
+    for col in (
+        "media_type",
+        "attachment_uri",
+        "source_connector",
+        "external_etag",
+        "external_ref",
+    ):
+        assert col in sqlite_008_ddl, col
+
     with pytest.raises(ValueError):
         render_postgres_migration_sql(0)
     with pytest.raises(ValueError):
@@ -399,13 +446,13 @@ def test_docker_compose_uses_named_volume_and_no_host_bind_mount() -> None:
 
 
 async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -> None:
-    # All 63 abstract methods of StorageRepository must be concrete on PostgresRepository
+    # All 73 abstract methods of StorageRepository must be concrete on PostgresRepository
     abstract_methods = {
         name
         for name, val in inspect.getmembers(StorageRepository)
         if getattr(val, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 63
+    assert len(abstract_methods) == 73
     for method_name in abstract_methods:
         impl = getattr(PostgresRepository, method_name)
         assert impl is not getattr(StorageRepository, method_name)
@@ -480,12 +527,15 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     pool.next_rowcount = 1
     await repo.cascade_erase_subject(boss_admin, None, "alice")
     delete_sqls = [sql for sql, _ in pool.executed if "DELETE FROM" in sql]
-    assert len(delete_sqls) == 10
+    assert len(delete_sqls) == 13
     assert any("DELETE FROM memory_slots" in sql for sql in delete_sqls)
     assert any("DELETE FROM review_queue" in sql for sql in delete_sqls)
     assert any("DELETE FROM memory_links" in sql for sql in delete_sqls)
     assert any("DELETE FROM entities" in sql for sql in delete_sqls)
     assert any("DELETE FROM cold_archive_blobs" in sql for sql in delete_sqls)
+    assert any("DELETE FROM memory_resources" in sql for sql in delete_sqls)
+    assert any("DELETE FROM resource_chunks" in sql for sql in delete_sqls)
+    assert any("DELETE FROM memory_tags" in sql for sql in delete_sqls)
     assert any("UPDATE subject_keys" in sql for sql, _ in pool.executed)
     assert any(
         "DELETE FROM memory_revisions" in sql and "FROM memory_slots" in sql
@@ -657,6 +707,9 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
         "memory_links": 2,
         "entities": 2,
         "archive_blobs": 2,
+        "memory_resources": 2,
+        "resource_chunks": 2,
+        "memory_tags": 2,
         "destroyed_keys": 2,
     }
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_rls",))
@@ -3577,6 +3630,9 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
             {"cnt": 1},  # profiles
             {"cnt": 2},  # slots
             {"cnt": 1},  # reviews
+            {"cnt": 2},  # memory_resources
+            {"cnt": 3},  # resource_chunks
+            {"cnt": 4},  # memory_tags
             {"cnt": 1},  # total_subject_blobs in tenant -> remaining == 0!
             {"cnt": 1},  # active subject_keys
         ]
@@ -3594,6 +3650,9 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
         "memory_links": 2,
         "entities": 1,
         "archive_blobs": 1,
+        "memory_resources": 2,
+        "resource_chunks": 3,
+        "memory_tags": 4,
         "active_keys": 1,
     }
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_m2",))
@@ -3617,6 +3676,9 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
             {"cnt": 0},  # profiles
             {"cnt": 0},  # slots
             {"cnt": 0},  # reviews
+            {"cnt": 0},  # memory_resources
+            {"cnt": 0},  # resource_chunks
+            {"cnt": 0},  # memory_tags
             {"cnt": 2},  # total_subject_blobs > 1 -> remaining == 1!
         ]
     )
@@ -3626,7 +3688,7 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
     assert not any("FROM subject_keys" in sql for sql, _ in pool.executed)
     _assert_sql_placeholders_balanced(pool)
 
-    # 3. verify_subject_erasure_residue returns all 14 keys with memory_vec=0, memory_fts=0 on PG
+    # 3. verify_subject_erasure_residue returns all 19 keys with SQLite vec/fts indexes = 0 on PG
     pool.executed.clear()
     pool.fetchall_queue.extend([[], []])  # own_mem_rows, source_derived_rows
     pool.fetchone_queue.extend(
@@ -3640,14 +3702,19 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
             {"cnt": 0},  # profiles
             {"cnt": 0},  # slots
             {"cnt": 0},  # reviews
+            {"cnt": 0},  # memory_resources
+            {"cnt": 0},  # resource_chunks
+            {"cnt": 0},  # memory_tags
             {"cnt": 0},  # total_subject_blobs
             {"cnt": 0},  # active_subject_keys
         ]
     )
     residue = await repo.verify_subject_erasure_residue(admin, None, "alice")
-    assert len(residue) == 14
+    assert len(residue) == 19
     assert residue["memory_vec"] == 0
     assert residue["memory_fts"] == 0
+    assert residue["resource_chunks_vec"] == 0
+    assert residue["resource_chunks_fts"] == 0
     assert sum(residue.values()) == 0
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_m2",))
     _assert_sql_placeholders_balanced(pool)
@@ -3946,19 +4013,20 @@ async def test_postgres_v10_m3_quotas_usage_ledger_and_resource_usage() -> None:
     assert "ORDER BY bucket_key ASC" in day_sql
     _assert_sql_placeholders_balanced(pool)
 
-    # 4. get_tenant_resource_usage uses OCTET_LENGTH(text), OCTET_LENGTH(content), archive & ledger
+    # 4. get_tenant_resource_usage sums items, sources, resources & archive bytes
     pool.executed.clear()
     pool.fetchone_queue.extend(
         [
             {"active_memories": 7, "items_bytes": 1200},
             {"sources_bytes": 3400},
+            {"resources_bytes": 2560},
             {"archive_bytes": 8192},
             {"current_month_tokens": 9500, "current_month_cost_usd": 0.0123456789},
         ]
     )
     res = await repo.get_tenant_resource_usage("t_m3", month_start=month_start)
     assert res.active_memories == 7
-    assert res.storage_bytes == 1200 + 3400 + 8192
+    assert res.storage_bytes == 1200 + 3400 + 2560 + 8192
     assert res.current_month_tokens == 9500
     assert res.current_month_cost_usd == 0.01234568
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_m3",))
@@ -3966,9 +4034,160 @@ async def test_postgres_v10_m3_quotas_usage_ledger_and_resource_usage() -> None:
     assert "status != 'deleted'" in pool.executed[1][0]
     assert "OCTET_LENGTH(content)" in pool.executed[2][0]
     assert "deleted_at IS NULL" in pool.executed[2][0]
-    assert "plaintext_bytes" in pool.executed[3][0]
-    assert "FROM usage_ledger" in pool.executed[4][0]
-    assert "created_at >= %s" in pool.executed[4][0]
+    assert "FROM memory_resources" in pool.executed[3][0]
+    assert "OCTET_LENGTH(content)" in pool.executed[3][0]
+    assert "plaintext_bytes" in pool.executed[4][0]
+    assert "FROM usage_ledger" in pool.executed[5][0]
+    assert "created_at >= %s" in pool.executed[5][0]
+    _assert_sql_placeholders_balanced(pool)
+
+
+async def test_postgres_v11_m1_resources_tags_grep_and_prefix_ref_mock() -> None:
+    pool = _FakePool()
+    repo = PostgresRepository(
+        "postgresql://memohub:memohub@127.0.0.1:5432/memohub",
+        embedding_dim=4,
+        pool=pool,
+    )
+    alice = RequestContext(
+        tenant_id="t_v11", user_id="alice", agent_id="claude", roles=["member"]
+    )
+    now = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+
+    res = MemoryResource(
+        id="res_pg_1",
+        tenant_id="t_v11",
+        space_id="team:eng",
+        subject_id="alice",
+        agent_id="claude",
+        visibility=Visibility.TEAM,
+        uri_path="mem://resources/team/guide.md",
+        title="Guide",
+        summary_l0="Guide L0",
+        outline_l1="# Guide",
+        content="# Guide\nPostgres HNSW",
+        content_hash="h_pg_res",
+        char_count=21,
+        line_count=2,
+        chunk_count=1,
+        created_at=now,
+        updated_at=now,
+    )
+    chk = ResourceChunk(
+        id="chk_pg_1",
+        tenant_id="t_v11",
+        space_id="team:eng",
+        resource_id=res.id,
+        subject_id="alice",
+        agent_id="claude",
+        visibility=Visibility.TEAM,
+        uri_path=res.uri_path,
+        chunk_index=0,
+        heading_breadcrumb="# Guide",
+        start_line=1,
+        end_line=2,
+        text=res.content,
+        content_hash="h_pg_chk",
+        created_at=now,
+    )
+
+    # 1. save_resource_with_chunks enforces RLS, write access, inserts resource + chunks + tags
+    pool.executed.clear()
+    pool.fetchone_queue.extend(
+        [
+            {"kind": "team", "owner_id": "alice", "has_write_acl": True},  # space write row
+            None,  # active content_hash dedup check
+            {
+                "id": res.id,
+                "tenant_id": res.tenant_id,
+                "space_id": res.space_id,
+                "subject_id": res.subject_id,
+                "agent_id": res.agent_id,
+                "visibility": res.visibility.value,
+                "uri_path": res.uri_path,
+                "title": res.title,
+                "summary_l0": res.summary_l0,
+                "outline_l1": res.outline_l1,
+                "content": res.content,
+                "content_hash": res.content_hash,
+                "char_count": res.char_count,
+                "line_count": res.line_count,
+                "chunk_count": res.chunk_count,
+                "pii_redacted": False,
+                "matched_guard_rules_json": [],
+                "metadata_json": {},
+                "media_type": "text/markdown",
+                "attachment_uri": None,
+                "source_connector": None,
+                "external_etag": None,
+                "external_ref": None,
+                "status": "active",
+                "created_at": now,
+                "updated_at": now,
+                "deleted_at": None,
+            },
+        ]
+    )
+    saved_res, created = await repo.save_resource_with_chunks(
+        alice, res, [chk], [[1.0, 0.0, 0.0, 0.0]], tags=["postgres"]
+    )
+    assert created is True
+    assert saved_res.id == res.id
+    assert saved_res.tags == ["postgres"]
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_v11",))
+    assert any("INSERT INTO memory_resources" in sql for sql, _ in pool.executed)
+    assert any("INSERT INTO resource_chunks" in sql for sql, _ in pool.executed)
+    assert any("INSERT INTO memory_tags" in sql for sql, _ in pool.executed)
+    _assert_sql_placeholders_balanced(pool)
+
+    # 2. hybrid_search_resources uses Vector <=>, to_tsquery('simple', ...), ACL & tag pushdown
+    pool.executed.clear()
+    pool.fetchall_queue.extend([[], []])
+    hits = await repo.hybrid_search_resources(
+        alice,
+        "team:eng",
+        "Postgres HNSW",
+        [1.0, 0.0, 0.0, 0.0],
+        top_k=5,
+        filters=RecallFilters(tags=["postgres"]),
+    )
+    assert hits == []
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_v11",))
+    assert any("FROM resource_chunks c" in sql and "<=>" in sql for sql, _ in pool.executed)
+    assert any("FROM memory_tags" in sql for sql, _ in pool.executed)
+    _assert_sql_placeholders_balanced(pool)
+
+    # 3. list_space_tags enforces ACL and returns paginated counts
+    pool.executed.clear()
+    pool.fetchone_queue.append({"total": 1})
+    pool.fetchall_queue.append(
+        [{"tag": "postgres", "cnt": 2, "memory_cnt": 1, "resource_cnt": 1}]
+    )
+    tags, total = await repo.list_space_tags(alice, "team:eng", prefix="post", limit=10, offset=0)
+    assert total == 1
+    assert len(tags) == 1 and tags[0].tag == "postgres" and tags[0].count == 2
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_v11",))
+    _assert_sql_placeholders_balanced(pool)
+
+    # 4. scan_grep_candidates enforces 4-tier SQL ACL across memories/resources/slots
+    pool.executed.clear()
+    pool.fetchall_queue.extend([[], [], [], []])
+    cands = await repo.scan_grep_candidates(alice, "team:eng", uri_prefix="mem://")
+    assert cands == []
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_v11",))
+    assert any("FROM memory_items m" in sql for sql, _ in pool.executed)
+    assert any("FROM resource_chunks c" in sql for sql, _ in pool.executed)
+    assert any("FROM memory_slots s" in sql for sql, _ in pool.executed)
+    _assert_sql_placeholders_balanced(pool)
+
+    # 5. get_latest_source_for_external_ref queries base external_ref & metadata prefix_external_ref
+    pool.executed.clear()
+    pool.fetchone_queue.append(None)
+    assert (
+        await repo.get_latest_source_for_external_ref(alice, "team:eng", "alice", "sess-1") is None
+    )
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_v11",))
+    assert "prefix_external_ref" in pool.executed[1][0]
     _assert_sql_placeholders_balanced(pool)
 
 

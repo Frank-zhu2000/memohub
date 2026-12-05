@@ -16,7 +16,7 @@
   <br/>
   <a href="./docs/reports/v1.0-eval-and-release-report.md"><img alt="Eval Q1-Q16" src="https://img.shields.io/badge/Eval_Q1--Q16-128%2F128_PASS-1f7a5c?style=flat-square&labelColor=101f38"></a>
   <a href="./docs/reports/v1.0-eval-and-release-report.md"><img alt="Zero Leak Zero Residue" src="https://img.shields.io/badge/ACL_Leak_%2F_Residue-0_%2F_0-1f7a5c?style=flat-square&labelColor=101f38"></a>
-  <a href="./docs/openapi.json"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI_3.1-51_ops-3b6ea5?style=flat-square&labelColor=101f38"></a>
+  <a href="./docs/openapi.json"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI_3.1-56_ops-3b6ea5?style=flat-square&labelColor=101f38"></a>
   <a href="./openspec/specs/"><img alt="OpenSpec" src="https://img.shields.io/badge/OpenSpec-18%2F18_strict-3b6ea5?style=flat-square&labelColor=101f38"></a>
 </p>
 
@@ -143,9 +143,9 @@ Built-in service endpoints once started:
 | Surface | Default URL | Notes |
 | :--- | :--- | :--- |
 | **Web Governance Console** | `http://127.0.0.1:8765/console` | Zero Node/Vite build, zero external CDNs; supports `?embed=1&theme=dark` iframe embedding |
-| **REST API & Swagger** | `http://127.0.0.1:8765/docs` | OpenAPI 3.1 (42 paths / 51 ops / 13 tags); checked-in snapshot at [`docs/openapi.json`](./docs/openapi.json) |
+| **REST API & Swagger** | `http://127.0.0.1:8765/docs` | OpenAPI 3.1 (46 paths / 56 ops / 13 tags); checked-in snapshot at [`docs/openapi.json`](./docs/openapi.json) |
 | **Mem0 Compatibility Base** | `http://127.0.0.1:8765/compat/mem0` | Supports `/v1/ping`, `/v1/memories`, `/v3/memories/*` for drop-in client migration |
-| **Streamable HTTP MCP** | `http://127.0.0.1:8766/mcp` | Enabled via `--with-mcp`; exposes 11 pure-HTTP thin-shell MCP tools |
+| **Streamable HTTP MCP** | `http://127.0.0.1:8766/mcp` | Enabled via `--with-mcp`; exposes 12 pure-HTTP thin-shell MCP tools |
 | **Zero-Code LLM Proxy** | `http://127.0.0.1:8767` | Launched via `memohub proxy`; transparent OpenAI & Anthropic SSE proxy (Fail-Open) |
 | **Prometheus Metrics** | `http://127.0.0.1:8765/metrics` | Zero-dependency, zero-PII metrics; strictly `admin`-gated in Team mode |
 

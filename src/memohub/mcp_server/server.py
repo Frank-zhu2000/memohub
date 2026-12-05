@@ -177,7 +177,7 @@ def create_mcp_server(
     *,
     client_factory: Callable[[float], httpx.AsyncClient] | None = None,
 ) -> MCPServer:
-    """Create the thin MCPServer registering MemoHub's 11 memory, governance & erasure tools."""
+    """Create the thin MCPServer registering MemoHub's 12 memory, grep & governance tools."""
     cfg = config or McpServerConfig.from_env()
     server = MCPServer("memohub")
 
@@ -208,14 +208,19 @@ def create_mcp_server(
         fact_types: list[str] | None = None,
         visibilities: list[str] | None = None,
         min_confidence: float | None = None,
+        search_mode: str = "memories",
+        tags: list[str] | None = None,
+        session_id: str | None = None,
+        max_per_source: int | None = None,
     ) -> dict[str, Any]:
-        """Hybrid Vector + Chinese BM25 recall with bi-temporal as_of & ACL filtering."""
+        """Hybrid Vector + BM25 recall across memories/resources with ACL & session dedup."""
         target_space = space_id or cfg.default_space
         payload: dict[str, Any] = {
             "query": query,
             "budget_tokens": budget_tokens,
             "top_k": top_k,
             "include_profile": include_profile,
+            "search_mode": search_mode,
         }
         if subject_id is not None:
             payload["subject_id"] = subject_id
@@ -223,6 +228,10 @@ def create_mcp_server(
             payload["as_of"] = as_of
         if uri_prefix is not None:
             payload["uri_prefix"] = uri_prefix
+        if session_id is not None:
+            payload["session_id"] = session_id
+        if max_per_source is not None:
+            payload["max_per_source"] = max_per_source
 
         filters: dict[str, Any] = {}
         if fact_types is not None:
@@ -231,6 +240,8 @@ def create_mcp_server(
             filters["visibilities"] = visibilities
         if min_confidence is not None:
             filters["min_confidence"] = min_confidence
+        if tags is not None:
+            filters["tags"] = tags
         if filters:
             payload["filters"] = filters
 
@@ -246,13 +257,17 @@ def create_mcp_server(
         uri_hint: str | None = None,
         kind: str = "conversation",
         subject_id: str | None = None,
+        task_type: str = "memory",
+        tags: list[str] | None = None,
+        external_ref: str | None = None,
     ) -> dict[str, Any]:
-        """Persist durable preferences, decisions, or lessons (async 202 with WriteGuard)."""
+        """Persist durable memories or rag_only documents (sync WriteGuard + controlled tags)."""
         target_space = space_id or cfg.default_space
         payload: dict[str, Any] = {
             "content": content,
             "visibility": visibility,
             "kind": kind,
+            "task_type": task_type,
         }
         if occurred_at is not None:
             payload["occurred_at"] = occurred_at
@@ -260,6 +275,10 @@ def create_mcp_server(
             payload["uri_hint"] = uri_hint
         if subject_id is not None:
             payload["subject_id"] = subject_id
+        if tags is not None:
+            payload["tags"] = tags
+        if external_ref is not None:
+            payload["external_ref"] = external_ref
 
         path = f"/v1/spaces/{_encode_segment(target_space)}/retain"
         return await _request_json(client_factory, cfg, "POST", path, json_body=payload)
@@ -495,6 +514,35 @@ def create_mcp_server(
         return await _request_json(
             client_factory, cfg, "GET", "/v1/erasure-requests", params=params
         )
+
+    @server.tool()
+    async def memory_grep(
+        pattern: str,
+        space_id: str | None = None,
+        uri_prefix: str = "mem://",
+        regex: bool = False,
+        case_sensitive: bool = False,
+        as_of: str | None = None,
+        include_kinds: list[str] | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Exact or regex grep across ACL/RLS-authorized memories, resources, refs, and slots."""
+        if not pattern or not pattern.strip():
+            raise MemoHubToolError("memory_grep requires a non-empty 'pattern'.")
+        target_space = space_id or cfg.default_space
+        payload: dict[str, Any] = {
+            "space_id": target_space,
+            "pattern": pattern,
+            "uri_prefix": uri_prefix,
+            "regex": regex,
+            "case_sensitive": case_sensitive,
+            "limit": limit,
+        }
+        if as_of is not None:
+            payload["as_of"] = as_of
+        if include_kinds is not None:
+            payload["include_kinds"] = include_kinds
+        return await _request_json(client_factory, cfg, "POST", "/v1/uri/grep", json_body=payload)
 
     return server
 

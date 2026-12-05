@@ -16,13 +16,16 @@ from memohub.models import (
     EntityRecord,
     ErasureRequestRecord,
     ExtractStatus,
+    GrepCandidate,
     MemoryItem,
     MemoryLink,
+    MemoryResource,
     MemoryRevision,
     MemorySlot,
     MemorySource,
     RecallFilters,
     RequestContext,
+    ResourceChunk,
     ReviewItem,
     ReviewKind,
     ReviewPolicy,
@@ -31,6 +34,7 @@ from memohub.models import (
     SpaceKind,
     SpaceRecord,
     SubjectKeyRecord,
+    TagCountItem,
     TenantQuotaRecord,
     TenantResourceUsage,
     TenantUsageSummaryResponse,
@@ -262,6 +266,16 @@ def validate_slot_write_preconditions(ctx: RequestContext, slot: MemorySlot) -> 
         raise PermissionError("Cannot write another agent's slot")
 
 
+def validate_resource_write_preconditions(ctx: RequestContext, resource: MemoryResource) -> None:
+    """Verify tenant, PRIVATE subject, and AGENT caller identity before resource mutation."""
+    if resource.tenant_id != ctx.tenant_id:
+        raise PermissionError("Cross-tenant resource write denied")
+    if resource.visibility == Visibility.PRIVATE and resource.subject_id != ctx.user_id:
+        raise PermissionError("Cannot write another user's private resource")
+    if resource.visibility == Visibility.AGENT and resource.agent_id != ctx.agent_id:
+        raise PermissionError("Cannot write another agent's resource")
+
+
 def eval_space_write_access(
     ctx: RequestContext, space_id: str, space_row: Any | None
 ) -> bool:
@@ -440,20 +454,21 @@ def build_erase_space_filter(
 
 
 def recall_filters_are_empty(filters: RecallFilters | None) -> bool:
-    """Return True if RecallFilters specifies an empty fact_types, visibilities, or layers list."""
+    """Return True if RecallFilters specifies an empty fact_types, visibilities, layers, or tags."""
     if filters is None:
         return False
     return (
         (filters.fact_types is not None and not filters.fact_types)
         or (filters.visibilities is not None and not filters.visibilities)
         or (filters.layers is not None and not filters.layers)
+        or (filters.tags is not None and not filters.tags)
     )
 
 
 def build_recall_filter_sql(
     filters: RecallFilters | None, *, pg: bool
 ) -> tuple[list[str], list[Any]]:
-    """Build SQL-pushed WHERE predicates and parameters for RecallFilters."""
+    """Build SQL-pushed WHERE predicates and parameters for RecallFilters on memory_items (m)."""
     if filters is None:
         return [], []
     clauses: list[str] = []
@@ -486,6 +501,89 @@ def build_recall_filter_sql(
     if filters.agent_id is not None:
         clauses.append(f"m.agent_id = {placeholder}")
         params.append(filters.agent_id)
+    if filters.tags is not None:
+        tag_vals = list(dict.fromkeys(filters.tags))
+        if not tag_vals:
+            clauses.append("1 = 0")
+        elif pg:
+            clauses.append(
+                "EXISTS ("
+                "SELECT 1 FROM memory_tags mt "
+                "WHERE mt.tenant_id = m.tenant_id "
+                "AND mt.target_kind = 'memory' "
+                "AND mt.target_id = m.id "
+                "AND mt.tag = ANY(%s)"
+                ")"
+            )
+            params.append(tag_vals)
+        else:
+            ph = ",".join("?" for _ in tag_vals)
+            clauses.append(
+                "EXISTS ("
+                "SELECT 1 FROM memory_tags mt "
+                "WHERE mt.tenant_id = m.tenant_id "
+                "AND mt.target_kind = 'memory' "
+                "AND mt.target_id = m.id "
+                f"AND mt.tag IN ({ph})"
+                ")"
+            )
+            params.extend(tag_vals)
+    return clauses, params
+
+
+def build_resource_filter_sql(
+    filters: RecallFilters | None, *, pg: bool
+) -> tuple[list[str], list[Any]]:
+    """Build SQL-pushed WHERE predicates and parameters for RecallFilters on resource_chunks (c)."""
+    if filters is None:
+        return [], []
+    clauses: list[str] = []
+    params: list[Any] = []
+    placeholder = "%s" if pg else "?"
+    if filters.visibilities is not None:
+        vals = list(dict.fromkeys(e.value for e in filters.visibilities))
+        if not vals:
+            clauses.append("1 = 0")
+        elif pg:
+            clauses.append("c.visibility = ANY(%s)")
+            params.append(vals)
+        else:
+            ph = ",".join("?" for _ in vals)
+            clauses.append(f"c.visibility IN ({ph})")
+            params.extend(vals)
+    if filters.user_id is not None:
+        clauses.append(f"c.subject_id = {placeholder}")
+        params.append(filters.user_id)
+    if filters.agent_id is not None:
+        clauses.append(f"c.agent_id = {placeholder}")
+        params.append(filters.agent_id)
+    if filters.tags is not None:
+        tag_vals = list(dict.fromkeys(filters.tags))
+        if not tag_vals:
+            clauses.append("1 = 0")
+        elif pg:
+            clauses.append(
+                "EXISTS ("
+                "SELECT 1 FROM memory_tags mt "
+                "WHERE mt.tenant_id = c.tenant_id "
+                "AND mt.target_kind = 'resource' "
+                "AND mt.target_id = c.resource_id "
+                "AND mt.tag = ANY(%s)"
+                ")"
+            )
+            params.append(tag_vals)
+        else:
+            ph = ",".join("?" for _ in tag_vals)
+            clauses.append(
+                "EXISTS ("
+                "SELECT 1 FROM memory_tags mt "
+                "WHERE mt.tenant_id = c.tenant_id "
+                "AND mt.target_kind = 'resource' "
+                "AND mt.target_id = c.resource_id "
+                f"AND mt.tag IN ({ph})"
+                ")"
+            )
+            params.extend(tag_vals)
     return clauses, params
 
 
@@ -970,3 +1068,111 @@ class StorageRepository(ABC):
         month_start: datetime,
     ) -> TenantResourceUsage:
         """Compute live tenant active memories, UTF-8 storage bytes, and monthly token/cost."""
+
+    @abstractmethod
+    async def save_resource_with_chunks(
+        self,
+        ctx: RequestContext,
+        resource: MemoryResource,
+        chunks: list[ResourceChunk],
+        embeddings: list[list[float]],
+        tags: list[str] | None = None,
+    ) -> tuple[MemoryResource, bool]:
+        """Atomically persist a MemoryResource, its ResourceChunks, vectors, FTS, and tags."""
+
+    @abstractmethod
+    async def get_resource(
+        self, ctx: RequestContext, space_id: str, resource_id: str
+    ) -> MemoryResource | None:
+        """Fetch an active MemoryResource enforcing tenant isolation and 4-tier SQL ACL."""
+
+    @abstractmethod
+    async def list_resources(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        uri_prefix: str | None = None,
+        tag: str | None = None,
+        as_of: datetime | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[MemoryResource], int]:
+        """List authorized MemoryResources with optional URI/tag/as_of filters and pagination."""
+
+    @abstractmethod
+    async def list_resource_chunks(
+        self, ctx: RequestContext, space_id: str, resource_id: str
+    ) -> list[ResourceChunk]:
+        """List ordered ResourceChunks for a resource enforcing 4-tier SQL ACL."""
+
+    @abstractmethod
+    async def delete_resource(
+        self, ctx: RequestContext, space_id: str, resource_id: str
+    ) -> dict[str, int] | None:
+        """Enforce write/delete ACL and delete a resource, its chunks, indexes, and tags."""
+
+    @abstractmethod
+    async def hybrid_search_resources(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        query: str,
+        query_embedding: list[float],
+        *,
+        uri_prefix: str | None = None,
+        top_k: int = 10,
+        filters: RecallFilters | None = None,
+    ) -> list[ResourceChunk]:
+        """SQL-pushed ACL, RecallFilters & Vector+BM25 RRF retrieval over resource_chunks."""
+
+    @abstractmethod
+    async def upsert_tags(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        target_kind: Literal["memory", "resource"],
+        target_id: str,
+        subject_id: str,
+        visibility: Visibility,
+        uri_path: str,
+        agent_id: str,
+        tags: list[str],
+    ) -> list[str]:
+        """Idempotently attach normalized tags to a memory item or resource."""
+
+    @abstractmethod
+    async def list_space_tags(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        prefix: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[TagCountItem], int]:
+        """Aggregate distinct tags visible to caller in space_id via SQL-pushed 4-tier ACL."""
+
+    @abstractmethod
+    async def scan_grep_candidates(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        uri_prefix: str = "mem://",
+        as_of: datetime | None = None,
+        include_kinds: list[Literal["memory", "resource", "ref", "slot"]] | None = None,
+        limit: int = 2000,
+    ) -> list[GrepCandidate]:
+        """Fetch SQL-ACL-filtered grep candidates across memories, resources, refs, and slots."""
+
+    @abstractmethod
+    async def get_latest_source_for_external_ref(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        subject_id: str,
+        external_ref: str,
+    ) -> MemorySource | None:
+        """Fetch the latest active L0 source for (tenant, space, subject, external_ref)."""

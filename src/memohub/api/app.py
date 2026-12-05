@@ -48,9 +48,12 @@ from memohub.models import (
     ErasureRequestListResponse,
     ErasureRequestRecord,
     GraphQueryResponse,
+    GrepRequest,
+    GrepResponse,
     MdSyncRequest,
     MdSyncResponse,
     MemoryItem,
+    MemoryResource,
     MemoryRevision,
     MemorySlot,
     MemorySource,
@@ -60,6 +63,8 @@ from memohub.models import (
     ReflectRequest,
     ReflectResponse,
     RequestContext,
+    ResourceDeleteResponse,
+    ResourceListResponse,
     RetainRequest,
     RetainResponse,
     ReviewDecisionRequest,
@@ -73,6 +78,7 @@ from memohub.models import (
     SlotUpsertRequest,
     SpaceConfigUpdateRequest,
     SpaceRecord,
+    TagListResponse,
     TenantQuotaRecord,
     TenantQuotaUpdateRequest,
     TenantUsageSummaryResponse,
@@ -1307,6 +1313,126 @@ async def read_uri(
 ) -> UriReadResponse:
     content = await engine.browse_uri(ctx, space_id, uri, tier, as_of=as_of)
     return UriReadResponse(uri=uri, tier=tier.value, content=content)
+
+
+@app.post(
+    "/v1/uri/grep",
+    tags=["uri"],
+    response_model=GrepResponse,
+    summary="Exact or regex grep across ACL-authorized mem:// items",
+    description=(
+        "Search authorized `memory_items`, `resource_chunks`, `refs/*.md`, and `memory_slots` "
+        "under `uri_prefix` using SQL-pushed 4-tier ACL, PG `FORCE RLS`, static ReDoS guards, "
+        "and time-bounded line scanning with exact 1-based line numbers."
+    ),
+    responses={401: _ERR_401, 422: _ERR_422, 429: _ERR_429},
+)
+async def grep_uri(
+    req: GrepRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> GrepResponse:
+    return await engine.grep_uri(ctx, req)
+
+
+@app.get(
+    "/v1/spaces/{space_id}/resources",
+    tags=["memory-core"],
+    response_model=ResourceListResponse,
+    summary="List authorized RAG document resources in a space",
+    description=(
+        "Enumerate `rag_only` document resources visible to the caller in `space_id` via "
+        "SQL-pushed 4-tier ACL with optional `uri_prefix`, `tag`, `as_of`, and pagination."
+    ),
+    responses={401: _ERR_401, 422: _ERR_422},
+)
+async def list_resources(
+    space_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    uri_prefix: Annotated[str | None, Query()] = None,
+    tag: Annotated[str | None, Query()] = None,
+    as_of: Annotated[datetime | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> ResourceListResponse:
+    return await engine.list_resources(
+        ctx,
+        space_id,
+        uri_prefix=uri_prefix,
+        tag=tag,
+        as_of=as_of,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get(
+    "/v1/spaces/{space_id}/resources/{resource_id}",
+    tags=["memory-core"],
+    response_model=MemoryResource,
+    summary="Get a single authorized RAG document resource",
+    description=(
+        "Fetch a single active `MemoryResource` by `resource_id` enforcing tenant isolation and "
+        "four-tier SQL ACL (unauthorized or missing resources return HTTP 404)."
+    ),
+    responses={401: _ERR_401, 404: _ERR_404},
+)
+async def get_resource(
+    space_id: str,
+    resource_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> MemoryResource:
+    resource = await engine.get_resource(ctx, space_id, resource_id)
+    if resource is None:
+        raise HTTPException(status_code=404, detail="Resource not found")
+    return resource
+
+
+@app.delete(
+    "/v1/spaces/{space_id}/resources/{resource_id}",
+    tags=["memory-core"],
+    response_model=ResourceDeleteResponse,
+    summary="Delete a RAG document resource and its chunks/tags",
+    description=(
+        "Enforce 4-tier write/delete ACL (owner-only for `private`) and atomically remove the "
+        "resource, all `resource_chunks`, vector/FTS indexes, and associated `memory_tags`."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 404: _ERR_404},
+)
+async def delete_resource(
+    space_id: str,
+    resource_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> ResourceDeleteResponse:
+    deleted = await engine.delete_resource(ctx, space_id, resource_id)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail="Resource not found")
+    return deleted
+
+
+@app.get(
+    "/v1/spaces/{space_id}/tags",
+    tags=["memory-core"],
+    response_model=TagListResponse,
+    summary="List ACL-scoped entity and resource tags in a space",
+    description=(
+        "Aggregate distinct normalized lowercase tags visible to the caller across active "
+        "`memory_items` and `memory_resources` in `space_id` with optional prefix & pagination."
+    ),
+    responses={401: _ERR_401, 422: _ERR_422},
+)
+async def list_space_tags(
+    space_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    prefix: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> TagListResponse:
+    return await engine.list_tags(ctx, space_id, prefix=prefix, limit=limit, offset=offset)
 
 
 @app.get(

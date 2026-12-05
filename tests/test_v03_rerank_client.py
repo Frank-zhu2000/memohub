@@ -391,7 +391,7 @@ def test_dual_004_light_graph_migrations_symmetry_rls_and_sqlite_execution() -> 
     sqlite_files = [p.name for p in sorted(SQLITE_MIGRATIONS_DIR.glob("*.sql"))]
     pg_files = [p.name for p in sorted(PG_MIGRATIONS_DIR.glob("*.sql"))]
     assert "004_v03_light_graph.sql" in sqlite_files
-    assert sqlite_files[-1] == "006_v10_erasure_requests.sql"
+    assert sqlite_files[-1] == "007_v10_quotas_and_ledger.sql"
     assert pg_files == sqlite_files
 
     sqlite_ddl = SQLITE_004_PATH.read_text(encoding="utf-8")

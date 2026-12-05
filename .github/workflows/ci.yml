@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   lint-unit-eval:
-    name: Lint, Unit/Integration Tests & Q1-Q12 Eval
+    name: Lint, Unit/Integration Tests, Helm & Q1-Q16 Eval
     runs-on: ubuntu-latest
     env:
       PYTHONUTF8: "1"
@@ -54,8 +54,11 @@ jobs:
             --set networkPolicy.enabled=true \
             --set serviceMonitor.enabled=true > /dev/null
 
-      - name: 96-case Q1-Q12 benchmark eval gate
+      - name: 128-case Q1-Q16 benchmark eval gate
         run: uv run memohub eval --json
+
+      - name: 96-case Q1-Q12 backward-compatibility eval gate
+        run: uv run memohub eval --dataset evals/q1_q12_benchmark.json --json
 
       - name: 64-case Q1-Q8 backward-compatibility eval gate
         run: uv run memohub eval --dataset evals/q1_q8_benchmark.json --json

@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light" data-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MemoHub — 企业级 AI 记忆中台</title>
+  <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAT0lEQVR42mNggAJOTu7/pGAGZECqZhRDyNUMN4TqBvz69QunYmxyWA3AphCXOE4DkBVjEyPoBWRNyGIkhQE2l9AnEAfWAPqnRIozE6XZGQCOPV2c7MWf3gAAAABJRU5ErkJggg==">
+  <meta name="description" content="MemoHub: Governable memory infrastructure for enterprise AI agents. One core from local SQLite to multi-tenant PostgreSQL 16.">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="MemoHub Home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
+            <rect x="2.25" y="2.25" width="19.5" height="19.5" rx="4.5" stroke="currentColor" stroke-width="1.7"/>
+            <path d="M7.2 16V8L12 12.2L16.8 8V16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <span class="brand-name">MemoHub</span>
+      </a>
+
+      <nav class="main-nav" aria-label="Primary Navigation">
+        <a href="#architecture" data-i18n="nav.arch">架构</a>
+        <a href="#enterprise" data-i18n="nav.enterprise">能力</a>
+        <a href="#benchmarks" data-i18n="nav.bench">验证</a>
+        <a href="#quickstart" data-i18n="nav.start">部署</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="lang-toggle" class="ghost-action" type="button" aria-label="Switch Language">EN</button>
+        <button id="theme-toggle" class="ghost-action" type="button" aria-label="Switch Color Theme" data-i18n="btn.themeDark">深色</button>
+        <a class="btn btn-primary btn-sm" href="https://github.com/Frank-zhu2000/memohub" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-grid">
+          <div class="hero-copy">
+            <a class="release-mark" href="https://github.com/Frank-zhu2000/memohub/blob/main/docs/reports/v1.0-eval-and-release-report.md" target="_blank" rel="noopener noreferrer">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span data-i18n="hero.meta">v1.0.0 · Apache-2.0</span>
+            </a>
+
+            <h1 class="hero-title" data-i18n="hero.title">
+              让企业 AI 拥有可治理的记忆
+            </h1>
+
+            <p class="hero-subtitle" data-i18n="hero.subtitle">
+              一套内核，从个人本地到企业集群。权限清晰、全程可溯、随时可彻底遗忘。
+            </p>
+
+            <div class="hero-cta">
+              <a class="btn btn-primary" href="#quickstart" data-i18n="hero.ctaStart">快速开始</a>
+              <a class="btn btn-secondary" href="#architecture" data-i18n="hero.ctaArch">查看架构</a>
+            </div>
+          </div>
+
+          <!-- Serene Interactive Product Surface -->
+          <div class="preview-surface" aria-label="Interactive Governance Preview">
+            <div class="preview-tabs" role="tablist" aria-label="Governance Capabilities">
+              <button class="preview-tab is-active" type="button" role="tab" aria-selected="true" data-preview="acl" data-i18n="preview.tabAcl">权限隔离</button>
+              <button class="preview-tab" type="button" role="tab" aria-selected="false" data-preview="rtbf" data-i18n="preview.tabRtbf">遗忘证明</button>
+              <button class="preview-tab" type="button" role="tab" aria-selected="false" data-preview="quota" data-i18n="preview.tabQuota">实时配额</button>
+              <button class="preview-tab" type="button" role="tab" aria-selected="false" data-preview="reflect" data-i18n="preview.tabReflect">溯源问答</button>
+            </div>
+            <div id="preview-stage" class="preview-stage" role="tabpanel" aria-live="polite"></div>
+          </div>
+        </div>
+
+        <!-- Monumental Metric Strip (Layout Speaks, Zero Boxes) -->
+        <div class="metric-band" aria-label="Key Verified Metrics">
+          <div class="metric-item">
+            <div class="metric-value">128 / 128</div>
+            <div class="metric-label" data-i18n="kpi.eval">企业基准测试</div>
+          </div>
+          <div class="metric-item">
+            <div class="metric-value">0</div>
+            <div class="metric-label" data-i18n="kpi.zero">越权泄露与擦除残留</div>
+          </div>
+          <div class="metric-item">
+            <div class="metric-value">0.49 ms</div>
+            <div class="metric-label" data-i18n="kpi.profile">画像召回 P95</div>
+          </div>
+          <div class="metric-item">
+            <div class="metric-value">537</div>
+            <div class="metric-label" data-i18n="kpi.tests">自动化测试全绿</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Architecture -->
+    <section id="architecture" class="section section-tinted">
+      <div class="container">
+        <div class="section-bar">
+          <h2 class="section-title" data-i18n="arch.title">全景架构</h2>
+
+          <div class="bar-controls">
+            <div class="seg-group" role="tablist" aria-label="Architecture Views">
+              <button class="seg-btn is-active" type="button" role="tab" aria-selected="true" data-diagram="arch" data-i18n="arch.tabOverview">系统分层</button>
+              <button class="seg-btn" type="button" role="tab" aria-selected="false" data-diagram="dataflow" data-i18n="arch.tabFlow">核心链路</button>
+            </div>
+
+            <div class="seg-group" role="group" aria-label="Render Mode">
+              <button class="seg-btn is-active" type="button" data-render="interactive" data-i18n="arch.modeInteractive">交互</button>
+              <button class="seg-btn" type="button" data-render="svg" data-i18n="arch.modeSvg">SVG</button>
+            </div>
+
+            <a id="diagram-open-link" class="ghost-action" href="diagrams/memohub-architecture.html" target="_blank" rel="noopener noreferrer" data-i18n="arch.openFull">全屏 ↗</a>
+          </div>
+        </div>
+
+        <div class="diagram-frame-wrap">
+          <iframe
+            id="diagram-frame"
+            class="diagram-frame"
+            src="diagrams/memohub-architecture.html?present=1&theme=light"
+            title="MemoHub Architecture"
+            loading="lazy"
+          ></iframe>
+          <div id="diagram-svg-wrap" class="diagram-svg-wrap is-hidden">
+            <img
+              id="diagram-svg-img"
+              class="diagram-svg-img"
+              src="assets/memohub-architecture-light.svg"
+              alt="MemoHub Architecture"
+            >
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Single Core, Dual Profile -->
+    <section id="dual-profile" class="section">
+      <div class="container">
+        <div class="section-bar">
+          <h2 class="section-title" data-i18n="dual.title">同核双模</h2>
+        </div>
+
+        <div class="compare-wrap">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th scope="col"></th>
+                <th scope="col" data-i18n="dual.personal">Personal · 个人单机</th>
+                <th scope="col" class="col-featured" data-i18n="dual.enterprise">Enterprise · 企业集群</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row" data-i18n="dual.r1">存储与检索</th>
+                <td data-i18n="dual.r1p">SQLite · sqlite-vec · 本地全文索引</td>
+                <td class="col-featured" data-i18n="dual.r1e">PostgreSQL 16 · pgvector · 行级隔离</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="dual.r2">加速与限流</th>
+                <td data-i18n="dual.r2p">进程内零依赖缓存与窗口限流</td>
+                <td class="col-featured" data-i18n="dual.r2e">Redis 7 热缓存 · 原子限流与分布式锁</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="dual.r3">归档与合规</th>
+                <td data-i18n="dual.r3p">本地透明 Markdown · 全量级联擦除</td>
+                <td class="col-featured" data-i18n="dual.r3e">KMS 信封加密归档 · 毁钥擦除签名证书</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="dual.r4">接入方式</th>
+                <td data-i18n="dual.r4p">Claude Code · Cursor · Codex · MCP</td>
+                <td class="col-featured" data-i18n="dual.r4e">REST · Web 控制台 · 透明代理 · Helm</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Enterprise Governance -->
+    <section id="enterprise" class="section section-tinted">
+      <div class="container">
+        <div class="section-bar">
+          <h2 class="section-title" data-i18n="ent.title">企业级治理</h2>
+        </div>
+
+        <div class="editorial-grid">
+          <article class="editorial-cell">
+            <span class="editorial-num">01</span>
+            <h3 data-i18n="ent.m1Title">冷热分层与加密归档</h3>
+            <p data-i18n="ent.m1Desc">热数据毫秒响应，历史原稿自动信封加密沉降对象存储，按需透明解密回读。</p>
+          </article>
+
+          <article class="editorial-cell">
+            <span class="editorial-num">02</span>
+            <h3 data-i18n="ent.m2Title">可验证被遗忘权</h3>
+            <p data-i18n="ent.m2Desc">擦除前零副作用预演影响，销毁主体密钥并回扫零残留，签发防篡改合规证书。</p>
+          </article>
+
+          <article class="editorial-cell">
+            <span class="editorial-num">03</span>
+            <h3 data-i18n="ent.m3Title">四维配额与成本透明</h3>
+            <p data-i18n="ent.m3Desc">按租户实时管控并发、用量与存储上限，自动归集各类模型开销并暴露监控指标。</p>
+          </article>
+
+          <article class="editorial-cell">
+            <span class="editorial-num">04</span>
+            <h3 data-i18n="ent.m4Title">零构建治理控制台</h3>
+            <p data-i18n="ent.m4Desc">内置独立 Web 后台并支持宿主嵌入，统一管理空间检索、团队审批、权限与审计。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Benchmarks -->
+    <section id="benchmarks" class="section">
+      <div class="container">
+        <div class="section-bar">
+          <h2 class="section-title" data-i18n="bench.title">全链路验证</h2>
+
+          <div class="seg-group" role="tablist" aria-label="Benchmark Filter">
+            <button class="seg-btn is-active" type="button" data-group="all" data-i18n="bench.filterAll">全部</button>
+            <button class="seg-btn" type="button" data-group="v01" data-i18n="bench.filterV01">核心</button>
+            <button class="seg-btn" type="button" data-group="v02" data-i18n="bench.filterV02">治理</button>
+            <button class="seg-btn" type="button" data-group="v03" data-i18n="bench.filterV03">认知</button>
+            <button class="seg-btn" type="button" data-group="v10" data-i18n="bench.filterV10">企业</button>
+          </div>
+        </div>
+
+        <div id="bench-grid" class="bench-index" aria-live="polite"></div>
+
+        <div class="proof-strip">
+          <span class="proof-item"><span class="status-dot" aria-hidden="true"></span>PostgreSQL 16 FORCE RLS</span>
+          <span class="proof-item"><span class="status-dot" aria-hidden="true"></span>Redis 7 + MinIO E2E</span>
+          <span class="proof-item"><span class="status-dot" aria-hidden="true"></span>Kubernetes Helm &amp; CI</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quick Start -->
+    <section id="quickstart" class="section section-tinted">
+      <div class="container">
+        <div class="section-bar">
+          <h2 class="section-title" data-i18n="start.title">三分钟启动</h2>
+        </div>
+
+        <div class="code-window">
+          <div class="code-header">
+            <div class="code-tabs" role="tablist" aria-label="Deployment Modes">
+              <button class="code-tab is-active" type="button" data-snippet="personal" data-i18n="start.tabPersonal">单机</button>
+              <button class="code-tab" type="button" data-snippet="compose" data-i18n="start.tabCompose">Compose</button>
+              <button class="code-tab" type="button" data-snippet="helm" data-i18n="start.tabHelm">Helm</button>
+              <button class="code-tab" type="button" data-snippet="mcp" data-i18n="start.tabMcp">评测与代理</button>
+            </div>
+            <button id="copy-code-btn" class="copy-btn" type="button" data-i18n="start.copy">复制</button>
+          </div>
+          <div class="code-body">
+            <pre><code id="quickstart-code"></code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <strong>MemoHub</strong>
+        <span>v1.0.0 · Apache-2.0</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/Frank-zhu2000/memohub" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="diagrams/memohub-architecture.html" target="_blank" rel="noopener noreferrer" data-i18n="footer.arch">架构图</a>
+        <a href="diagrams/memohub-dataflow.html" target="_blank" rel="noopener noreferrer" data-i18n="footer.flow">数据流</a>
+        <a href="https://github.com/Frank-zhu2000/memohub/blob/main/docs/openapi.json" target="_blank" rel="noopener noreferrer">OpenAPI</a>
+        <a href="https://github.com/Frank-zhu2000/memohub/blob/main/docs/reports/v1.0-eval-and-release-report.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.report">验收报告</a>
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

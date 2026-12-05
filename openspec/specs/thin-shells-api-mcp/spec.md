@@ -18,7 +18,7 @@
 - **THEN** 所有新增 Python 薄壳文件 MUST 零命中 `memohub.core`/`memohub.storage`/DB/Redis 驱动导入且零 `.repo` 访问
 
 ### Requirement: REST API、Mem0 兼容层与 OpenAPI 快照同步
-系统 SHALL 提供完整类型化的 `/v1/*` REST API（含健康检查、读写、画像、URI、治理/ACL/擦除/冷归档 `POST /v1/spaces/{space_id}/archive`、Personal `.md` 同步、槽位、事件、审批、轻图 `GET /graph`、Dream `POST /dream` 与 `POST /reflect`）及 `/compat/mem0/*` 端点。`/v1/*` 路由 MUST 声明 `BearerAuth` 与 `401` 响应，所有 2xx 响应具备类型化 Schema，且 `docs/openapi.json` MUST 与实时 `app.openapi()` 字节级一致。
+系统 SHALL 提供完整类型化的 `/v1/*` REST API（含健康检查、读写、画像、URI、治理/ACL/冷归档/被遗忘权 `POST /v1/subjects/{subject_id}/erasure` 与删除证书 `/v1/erasure-requests*`、Personal `.md` 同步、槽位、事件、审批、轻图、Dream 与 Reflect）及 `/compat/mem0/*` 端点。`/v1/*` 路由 MUST 声明 `BearerAuth` 与 `401` 响应，所有 2xx 响应具备类型化 Schema，且 `docs/openapi.json` MUST 与实时 `app.openapi()` 字节级一致。
 
 #### Scenario: OpenAPI 快照与实时应用严格同步
 - **WHEN** 运行 `test_openapi_schema_completeness_and_checked_in_snapshot_sync`
@@ -44,20 +44,28 @@
 - **WHEN** 校验 OpenAPI Schema 中的 `governance` 标签与 `POST /v1/spaces/{space_id}/archive` 路径
 - **THEN** `docs/openapi.json` MUST 包含 `POST /v1/spaces/{space_id}/archive` 及 `ArchiveRequest`/`ArchiveResponse` 类型化响应 Schema，并与实时 `app.openapi()` 字节级一致
 
+#### Scenario: 新增被遗忘权与删除证书核验端点满足 OpenAPI 完整性与快照同步门禁
+- **WHEN** 校验 OpenAPI Schema 中的 `governance` 标签与被遗忘权证书路径
+- **THEN** `docs/openapi.json` MUST 包含 `POST /v1/subjects/{subject_id}/erasure`、`GET /v1/erasure-requests`、`GET /v1/erasure-requests/{request_id}` 与 `POST /v1/erasure-requests/{request_id}:verify` 及类型化响应 Schema，并与实时 `app.openapi()` 字节级一致
+
 ### Requirement: MCP 工具薄壳与 SKILL.md 参数零漂移
-`src/memohub/mcp_server/server.py` SHALL 通过纯 HTTP 转发注册 10 个 MCP 工具：`memory_profile`、`memory_recall`、`memory_retain`、`memory_browse`、`memory_forget`、`memory_slot_get`、`memory_slot_set`、`memory_review_list`、`memory_review_decide`、`memory_reflect`，继续严格遵守零 `memohub.core`/`memohub.storage`/驱动导入与零 `.repo` 访问的 AST 边界；`packages/agent-plugin/skills/memohub-memory/SKILL.md` MUST 为全部 10 个工具提供对应小节并以反引号记录所有输入参数名。
+`src/memohub/mcp_server/server.py` SHALL 通过纯 HTTP 转发注册 11 个 MCP 工具：`memory_profile`、`memory_recall`、`memory_retain`、`memory_browse`、`memory_forget`（支持 `dry_run` 与 `issue_certificate`）、`memory_slot_get`、`memory_slot_set`、`memory_review_list`、`memory_review_decide`、`memory_reflect`、`memory_erasure_certificate`，严格遵守薄壳 AST 边界；`packages/agent-plugin/skills/memohub-memory/SKILL.md` MUST 记录全部 11 个工具及全部输入参数名。
 
 #### Scenario: MCP 工具注册表与 SKILL.md 参数完全一致
 - **WHEN** 运行 `test_skill_md_matches_registered_mcp_tools_without_drift`
-- **THEN** 实时注册工具集合 MUST 精确等于 10 个工具，且每个工具的全部 JSON Schema 参数均在 `SKILL.md` 对应小节出现
+- **THEN** 实时注册工具集合 MUST 精确等于 11 个工具，且每个工具的全部 JSON Schema 参数均在 `SKILL.md` 对应小节出现
 
 #### Scenario: 新增审批 MCP 工具遵守纯 HTTP 薄壳 AST 边界
-- **WHEN** 运行薄壳 AST 架构门禁并调用 `memory_review_list` 与 `memory_review_decide`
-- **THEN** `src/memohub/mcp_server/server.py` MUST 保持零内核/存储导入与零 `.repo` 访问，且 `packages/agent-plugin/README.md` 同步更新为 10 个 MCP 工具
+- **WHEN** 运行薄壳 AST 架构边界门禁并调用 `memory_review_list` 与 `memory_review_decide`
+- **THEN** `src/memohub/mcp_server/server.py` MUST 保持零内核/存储导入与零 `.repo` 访问，且 `packages/agent-plugin/README.md` 同步更新为 11 个 MCP 工具
 
 #### Scenario: 第 10 个 MCP 工具 memory_reflect 纯 HTTP 转发并默认只读
-- **WHEN** 通过 MCP 客户端调用 `memory_reflect` 并运行薄壳 AST 架构门禁
+- **WHEN** 通过 MCP 客户端调用 `memory_reflect` 并运行薄壳 AST 架构边界门禁
 - **THEN** `memory_reflect` MUST 纯 HTTP 转发至 `POST /v1/spaces/{space_id}/reflect`（默认 `save_as_observation=False`），且 `server.py` 零违反薄壳 AST 边界
+
+#### Scenario: 第 11 个 MCP 工具 memory_erasure_certificate 与 memory_forget dry_run 纯 HTTP 转发
+- **WHEN** 通过 MCP 客户端调用 `memory_forget(subject_id=..., dry_run=True)`、`memory_forget(subject_id=..., issue_certificate=True)` 及 `memory_erasure_certificate(request_id=..., verify=True)`
+- **THEN** 工具 MUST 纯 HTTP 转发至 `/v1/subjects/{subject_id}/erasure` 与 `/v1/erasure-requests*` 端点并返回预览/签名证书/验签结果，且 `server.py` 保持薄壳 AST 边界零违规
 
 ### Requirement: Claude Code 原生 Hook 严格 Fail-Open 与 Windows UTF-8 兼容
 `plugins/claude-code/` SHALL 通过 `SessionStart`、`UserPromptSubmit` 与 `Stop` 钩子实现零额外 Tool Call 的自动画像注入、前置召回与回合后捕获。当 MemoHub 服务不可达或超时时，Hook MUST 严格 Fail-Open（以退出码 `0` 静默放行、不阻塞主对话），且所有启动参数与文件读写 MUST 显式启用 `PYTHONUTF8=1`、UTF-8 编码与路径双引号。

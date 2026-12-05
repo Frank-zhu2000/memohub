@@ -32,6 +32,7 @@ from memohub.models import (
     ReviewKind,
     ReviewPolicy,
     ReviewStatus,
+    ScopedApiKeyRecord,
     SlotSchemaSpec,
     SpaceKind,
     SpaceRecord,
@@ -1301,5 +1302,30 @@ class StorageRepository(ABC):
         reason: str = "",
         actor_id: str = "system",
         remove_parent_memory_id: str | None = None,
+        action: str = "updated",
     ) -> MemoryItem | None:
         """Atomically update active memory text/attrs/embedding with memory_revisions audit."""
+
+    @abstractmethod
+    async def create_scoped_api_key(
+        self, ctx: RequestContext, record: ScopedApiKeyRecord
+    ) -> ScopedApiKeyRecord:
+        """Persist a new space-scoped API key (SHA-256 hash only) enforcing space ACL."""
+
+    @abstractmethod
+    async def get_scoped_api_key_by_hash(
+        self, tenant_id: str, key_hash: str
+    ) -> ScopedApiKeyRecord | None:
+        """Fetch a space-scoped API key by (tenant_id, key_hash) enforcing tenant RLS."""
+
+    @abstractmethod
+    async def list_scoped_api_keys(
+        self, ctx: RequestContext, space_id: str
+    ) -> list[ScopedApiKeyRecord]:
+        """List space-scoped API keys in a space enforcing space management ACL."""
+
+    @abstractmethod
+    async def revoke_scoped_api_key(
+        self, ctx: RequestContext, space_id: str, key_id: str
+    ) -> bool:
+        """Revoke a space-scoped API key (setting revoked_at) enforcing space management ACL."""

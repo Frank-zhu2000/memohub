@@ -168,6 +168,8 @@ class RequestContext(BaseModel):
     user_id: str = "owner"
     agent_id: str = "default"
     roles: list[str] = Field(default_factory=lambda: ["owner"])
+    scoped_space_id: str | None = None
+    scoped_permissions: list[str] = Field(default_factory=list)
 
 
 class SpaceRecord(BaseModel):
@@ -1049,6 +1051,7 @@ class DeletionCertificate(BaseModel):
     signature_algorithm: str = "hmac-sha256"
     signing_key_id: str = "erasure-hmac-v1"
     signature: str = ""
+    certificate_archive_uri: str | None = None
 
 
 class ErasureRequestRecord(BaseModel):
@@ -1110,6 +1113,7 @@ class CertificateVerifyResponse(BaseModel):
     signature_algorithm: str
     signing_key_id: str
     reason: str = ""
+    archive_verified: bool | None = None
 
 
 class UsageOperation(StrEnum):
@@ -1377,3 +1381,188 @@ class InsightsListResponse(BaseModel):
     total: int = 0
     limit: int = 50
     offset: int = 0
+
+
+# ---------------------------------------------------------------------------
+# v1.1-M3: Space-Scoped API Keys, Goal-Aware Compaction, Governance Ops
+# ---------------------------------------------------------------------------
+
+ScopedKeyPermission = Literal["read", "write", "admin"]
+
+
+class ScopedApiKeyRecord(BaseModel):
+    """Persisted space-scoped API key record (SHA-256 hash only; zero plaintext)."""
+
+    id: str = Field(default_factory=lambda: f"skey_api_{uuid.uuid4().hex[:16]}")
+    tenant_id: str
+    space_id: str
+    name: str
+    key_prefix: str
+    key_hash: str
+    permissions: list[ScopedKeyPermission] = Field(default_factory=lambda: ["read", "write"])
+    created_by: str
+    expires_at: datetime | None = None
+    revoked_at: datetime | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class ScopedApiKeySummary(BaseModel):
+    """Safe public metadata for a space-scoped API key (never exposes plaintext or key_hash)."""
+
+    id: str
+    tenant_id: str
+    space_id: str
+    name: str
+    key_prefix: str
+    permissions: list[ScopedKeyPermission] = Field(default_factory=list)
+    created_by: str
+    expires_at: datetime | None = None
+    revoked_at: datetime | None = None
+    created_at: datetime
+
+    @classmethod
+    def from_record(cls, rec: ScopedApiKeyRecord) -> "ScopedApiKeySummary":
+        return cls(
+            id=rec.id,
+            tenant_id=rec.tenant_id,
+            space_id=rec.space_id,
+            name=rec.name,
+            key_prefix=rec.key_prefix,
+            permissions=list(rec.permissions),
+            created_by=rec.created_by,
+            expires_at=rec.expires_at,
+            revoked_at=rec.revoked_at,
+            created_at=rec.created_at,
+        )
+
+
+class ScopedApiKeyCreateRequest(BaseModel):
+    """Request payload for POST /v1/spaces/{space_id}/keys."""
+
+    name: str = Field(..., min_length=1, max_length=120)
+    permissions: list[ScopedKeyPermission] = Field(default_factory=lambda: ["read", "write"])
+    expires_at: datetime | None = None
+
+
+class ScopedApiKeyCreateResponse(BaseModel):
+    """Response payload for POST /v1/spaces/{space_id}/keys (returns plaintext key ONCE)."""
+
+    key: ScopedApiKeySummary
+    api_key: str
+
+
+class ScopedApiKeyListResponse(BaseModel):
+    """Response payload for GET /v1/spaces/{space_id}/keys."""
+
+    space_id: str
+    keys: list[ScopedApiKeySummary] = Field(default_factory=list)
+
+
+class ScopedApiKeyRevokeResponse(BaseModel):
+    """Response payload for DELETE /v1/spaces/{space_id}/keys/{key_id}."""
+
+    space_id: str
+    key_id: str
+    revoked: bool = False
+
+
+class CompactionMessage(BaseModel):
+    """Input message turn for goal-aware context compaction."""
+
+    role: Literal["system", "user", "assistant", "tool"]
+    content: str
+    pinned: bool = False
+    tool_name: str | None = None
+    message_id: str | None = None
+
+
+class CompactContextRequest(BaseModel):
+    """Request payload for POST /v1/spaces/{space_id}/compact-context."""
+
+    messages: list[CompactionMessage] = Field(..., min_length=1, max_length=500)
+    goal: str = Field(default="", max_length=2000)
+    next_action: str = Field(default="", max_length=1000)
+    budget_tokens: int = Field(default=2048, ge=128, le=65536)
+    keep_recent_turns: int = Field(default=4, ge=0, le=50)
+    subject_id: str | None = None
+    visibility: Visibility | None = None
+    offload_min_chars: int = Field(default=240, ge=32, le=100000)
+    use_decision_model: bool = False
+
+
+class CompactedMessage(BaseModel):
+    """Output turn after goal-aware compaction."""
+
+    role: Literal["system", "user", "assistant", "tool"]
+    content: str
+    pinned: bool = False
+    tool_name: str | None = None
+    message_id: str | None = None
+    status: Literal["kept", "offloaded", "dropped"] = "kept"
+    ref_uri: str | None = None
+    source_id: str | None = None
+    score: float = 1.0
+
+
+class OffloadedRefSummary(BaseModel):
+    """Audit summary of a compacted message offloaded to a recoverable mem://.../refs/*.md."""
+
+    source_id: str
+    uri_path: str
+    original_chars: int
+    pii_redacted: bool = False
+    matched_rules: list[str] = Field(default_factory=list)
+
+
+class CompactContextResponse(BaseModel):
+    """Response payload for POST /v1/spaces/{space_id}/compact-context."""
+
+    space_id: str
+    messages: list[CompactedMessage] = Field(default_factory=list)
+    offloaded_refs: list[OffloadedRefSummary] = Field(default_factory=list)
+    original_tokens_estimate: int = 0
+    compacted_tokens_estimate: int = 0
+    protected_count: int = 0
+    offloaded_count: int = 0
+    dropped_count: int = 0
+    decision_model_used: bool = False
+
+
+class MemoryUpdateRequest(BaseModel):
+    """Request payload for PATCH /v1/memories/{memory_id}."""
+
+    text: str | None = Field(default=None, min_length=1, max_length=8000)
+    summary_l0: str | None = Field(default=None, max_length=500)
+    reason: str = Field(default="", max_length=500)
+    attrs_patch: dict[str, Any] | None = None
+
+
+class MemoryRollbackRequest(BaseModel):
+    """Request payload for POST /v1/memories/{memory_id}:rollback."""
+
+    revision_id: str | None = None
+    reason: str = Field(default="", max_length=500)
+
+
+class ReExtractRequest(BaseModel):
+    """Request payload for POST /v1/spaces/{space_id}/re-extract (dry_run=True default)."""
+
+    from_prompt_version: str = Field(..., min_length=1, max_length=64)
+    subject_id: str | None = None
+    dry_run: bool = True
+    limit: int = Field(default=50, ge=1, le=200)
+
+
+class ReExtractResponse(BaseModel):
+    """Response payload for POST /v1/spaces/{space_id}/re-extract."""
+
+    space_id: str
+    from_prompt_version: str
+    target_prompt_version: str
+    dry_run: bool
+    matched_memory_count: int = 0
+    matched_source_count: int = 0
+    re_extracted_sources: int = 0
+    superseded_memory_ids: list[str] = Field(default_factory=list)
+    created_memory_ids: list[str] = Field(default_factory=list)
+    skipped_count: int = 0

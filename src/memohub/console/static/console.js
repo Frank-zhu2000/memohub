@@ -39,6 +39,13 @@ const API_ROUTES = Object.freeze({
   erasureVerify: "/v1/erasure-requests/{request_id}:verify",
   tenantQuotas: "/v1/tenants/{tenant_id}/quotas",
   tenantUsage: "/v1/tenants/{tenant_id}/usage",
+  memoryGet: "/v1/memories/{memory_id}",
+  memoryPatch: "/v1/memories/{memory_id}",
+  memoryRevisions: "/v1/memories/{memory_id}/revisions",
+  memoryRollback: "/v1/memories/{memory_id}:rollback",
+  reExtract: "/v1/spaces/{space_id}/re-extract",
+  scopedKeys: "/v1/spaces/{space_id}/keys",
+  scopedKeyRevoke: "/v1/spaces/{space_id}/keys/{key_id}",
 });
 
 function byId(id) {
@@ -1363,6 +1370,168 @@ async function handleLoadMetrics() {
   byId("metrics-pre").textContent = text || "(empty /metrics)";
 }
 
+async function handleLoadMemory() {
+  const memoryId = byId("edit-memory-id").value.trim();
+  if (!memoryId) {
+    setStatus("请填写记忆 ID", "warn");
+    return;
+  }
+  const [item, revisions] = await Promise.all([
+    apiRequest("GET", "memoryGet", { pathParams: { memory_id: memoryId } }),
+    apiRequest("GET", "memoryRevisions", { pathParams: { memory_id: memoryId } }),
+  ]);
+  byId("edit-memory-text").value = item.text || "";
+  byId("edit-memory-meta").replaceChildren(
+    badge(`v${item.version ?? 1}`, "info"),
+    badge(item.visibility || "private", statusTone(item.visibility)),
+    badge(`prompt=${item.prompt_version || "v1"}`, "muted")
+  );
+  const tbody = byId("revisions-table-body");
+  tbody.replaceChildren();
+  const rows = Array.isArray(revisions) ? revisions : [];
+  if (!rows.length) {
+    tbody.appendChild(emptyRow(4, "暂无修订史"));
+    return;
+  }
+  for (const rev of rows) {
+    const tr = document.createElement("tr");
+    tr.append(
+      el("td", "mono small", rev.id || ""),
+      el("td", "", rev.action || ""),
+      el("td", "mono small", rev.actor_id || ""),
+      el("td", "small", rev.reason || "")
+    );
+    tbody.appendChild(tr);
+  }
+}
+
+async function handleSaveMemory() {
+  const memoryId = byId("edit-memory-id").value.trim();
+  const text = byId("edit-memory-text").value.trim();
+  if (!memoryId || !text) {
+    setStatus("请填写记忆 ID 与编辑正文", "warn");
+    return;
+  }
+  await apiRequest("PATCH", "memoryPatch", {
+    pathParams: { memory_id: memoryId },
+    body: {
+      text,
+      reason: byId("edit-memory-reason").value.trim(),
+    },
+  });
+  await handleLoadMemory();
+}
+
+async function handleRollbackMemory() {
+  const memoryId = byId("edit-memory-id").value.trim();
+  if (!memoryId) {
+    setStatus("请填写记忆 ID", "warn");
+    return;
+  }
+  const revId = byId("rollback-revision-id").value.trim();
+  const body = { reason: byId("edit-memory-reason").value.trim() };
+  if (revId) {
+    body.revision_id = revId;
+  }
+  await apiRequest("POST", "memoryRollback", {
+    pathParams: { memory_id: memoryId },
+    body,
+  });
+  await handleLoadMemory();
+}
+
+async function handleReExtract(dryRun) {
+  const ctx = getContext();
+  const fromVer = byId("reextract-from-version").value.trim();
+  if (!fromVer) {
+    setStatus("请填写旧 Prompt 版本", "warn");
+    return;
+  }
+  const limitVal = Number.parseInt(byId("reextract-limit").value, 10) || 50;
+  const data = await apiRequest("POST", "reExtract", {
+    pathParams: { space_id: ctx.spaceId },
+    body: {
+      from_prompt_version: fromVer,
+      dry_run: dryRun,
+      limit: limitVal,
+    },
+  });
+  byId("reextract-summary").replaceChildren(
+    makeKpiCard("mode", data.dry_run ? "dry_run" : "executed"),
+    makeKpiCard("matched", String(data.matched_memory_count ?? 0)),
+    makeKpiCard("sources", String(data.matched_source_count ?? 0)),
+    makeKpiCard("created", String((data.created_memory_ids || []).length))
+  );
+}
+
+async function handleLoadScopedKeys() {
+  const ctx = getContext();
+  const data = await apiRequest("GET", "scopedKeys", {
+    pathParams: { space_id: ctx.spaceId },
+  });
+  const tbody = byId("scoped-keys-table-body");
+  tbody.replaceChildren();
+  const keys = data.keys || [];
+  if (!keys.length) {
+    tbody.appendChild(emptyRow(5, "暂无空间密钥"));
+    return;
+  }
+  for (const key of keys) {
+    const tr = document.createElement("tr");
+    const statusText = key.revoked_at ? "revoked" : "active";
+    const actionTd = document.createElement("td");
+    if (!key.revoked_at) {
+      const btn = el("button", "btn btn-sm btn-danger", "吊销");
+      btn.type = "button";
+      btn.addEventListener("click", () =>
+        runAction(async () => {
+          await apiRequest("DELETE", "scopedKeyRevoke", {
+            pathParams: { space_id: ctx.spaceId, key_id: key.id },
+          });
+          await handleLoadScopedKeys();
+        })
+      );
+      actionTd.appendChild(btn);
+    } else {
+      actionTd.appendChild(badge("已吊销", "muted"));
+    }
+    tr.append(
+      el("td", "", key.name || ""),
+      el("td", "mono small", key.key_prefix || ""),
+      el("td", "mono small", (key.permissions || []).join(",")),
+      (() => {
+        const td = document.createElement("td");
+        td.appendChild(badge(statusText, statusTone(statusText)));
+        return td;
+      })(),
+      actionTd
+    );
+    tbody.appendChild(tr);
+  }
+}
+
+async function handleCreateScopedKey() {
+  const ctx = getContext();
+  const name = byId("scoped-key-name").value.trim();
+  if (!name) {
+    setStatus("请填写密钥名称", "warn");
+    return;
+  }
+  const perms = byId("scoped-key-perms")
+    .value.split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const res = await apiRequest("POST", "scopedKeys", {
+    pathParams: { space_id: ctx.spaceId },
+    body: { name, permissions: perms },
+  });
+  byId("scoped-key-created").replaceChildren(
+    badge("仅显示一次", "warn"),
+    el("span", "mono small", res.api_key || "")
+  );
+  await handleLoadScopedKeys();
+}
+
 /* ============================================================================
  * Bootstrap Wiring
  * ========================================================================== */
@@ -1376,6 +1545,11 @@ function bindEvents() {
   byId("btn-recall").addEventListener("click", () => runAction(handleRecall));
   byId("btn-reflect").addEventListener("click", () => runAction(handleReflect));
   byId("btn-archive").addEventListener("click", () => runAction(handleArchive));
+  byId("btn-load-memory").addEventListener("click", () => runAction(handleLoadMemory));
+  byId("btn-save-memory").addEventListener("click", () => runAction(handleSaveMemory));
+  byId("btn-rollback-memory").addEventListener("click", () => runAction(handleRollbackMemory));
+  byId("btn-reextract-dry").addEventListener("click", () => runAction(() => handleReExtract(true)));
+  byId("btn-reextract-run").addEventListener("click", () => runAction(() => handleReExtract(false)));
 
   // Panel 2: Reviews & Space Policy
   byId("btn-save-policy").addEventListener("click", () => runAction(handleSavePolicy));
@@ -1386,6 +1560,8 @@ function bindEvents() {
   byId("btn-upsert-slot").addEventListener("click", () => runAction(handleUpsertSlot));
   byId("btn-load-acl").addEventListener("click", () => runAction(handleLoadAcl));
   byId("btn-grant-acl").addEventListener("click", () => runAction(handleGrantAcl));
+  byId("btn-create-scoped-key").addEventListener("click", () => runAction(handleCreateScopedKey));
+  byId("btn-load-scoped-keys").addEventListener("click", () => runAction(handleLoadScopedKeys));
 
   // Panel 4: Entity Light Graph & Mermaid
   byId("btn-load-graph").addEventListener("click", () => runAction(handleLoadGraph));

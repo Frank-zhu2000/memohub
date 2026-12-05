@@ -134,6 +134,7 @@ def build_and_sign_deletion_certificate(
     post_scan: PostScanVerificationResult,
     cfg: Settings,
     issued_at: datetime | None = None,
+    certificate_archive_uri: str | None = None,
 ) -> tuple[DeletionCertificate, dict[str, Any]]:
     """Build and HMAC-SHA256 sign a zero-PII DeletionCertificate and its canonical payload."""
     signing_key, signing_key_id = resolve_erasure_signing_key(cfg)
@@ -162,6 +163,8 @@ def build_and_sign_deletion_certificate(
         "signature_algorithm": SIGNATURE_ALGORITHM,
         "signing_key_id": signing_key_id,
     }
+    if certificate_archive_uri:
+        canonical_payload["certificate_archive_uri"] = certificate_archive_uri
 
     raw_bytes = canonical_certificate_bytes(canonical_payload)
     certificate_sha256 = hashlib.sha256(raw_bytes).hexdigest()
@@ -184,6 +187,7 @@ def build_and_sign_deletion_certificate(
         signature_algorithm=SIGNATURE_ALGORITHM,
         signing_key_id=signing_key_id,
         signature=signature,
+        certificate_archive_uri=certificate_archive_uri or None,
     )
     return certificate, canonical_payload
 

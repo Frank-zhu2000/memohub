@@ -34,6 +34,7 @@ from memohub.models import (
     ReviewItem,
     ReviewKind,
     ReviewStatus,
+    ScopedApiKeyRecord,
     SlotSchemaSpec,
     SlotValueType,
     SpaceKind,
@@ -6306,6 +6307,7 @@ async def assert_v10_m2_erasure_preview_verify_and_audit_contract(
         "memory_tags",
         "mental_models",
         "entity_aliases",
+        "scoped_api_keys",
         "active_keys",
     }
     assert admin_preview["items"] == 3  # mem_alice_team + obs_hop1 + obs_hop2
@@ -6358,6 +6360,7 @@ async def assert_v10_m2_erasure_preview_verify_and_audit_contract(
         "memory_tags",
         "mental_models",
         "entity_aliases",
+        "scoped_api_keys",
     ):
         assert admin_preview[key] == admin_erased[key], f"Mismatch on {key}"
     assert admin_preview["active_keys"] == admin_erased["destroyed_keys"] == 0
@@ -6381,6 +6384,7 @@ async def assert_v10_m2_erasure_preview_verify_and_audit_contract(
         "memory_tags",
         "mental_models",
         "entity_aliases",
+        "scoped_api_keys",
         "active_subject_keys",
         "memory_vec",
         "memory_fts",
@@ -7842,6 +7846,72 @@ async def assert_v11_m2_evolution_mental_models_and_aliases_contract(
     await repo.cascade_erase_subject(bob, "team:evo", "bob")
 
 
+async def assert_v11_m3_scoped_api_keys_contract(
+    repo: StorageRepository, dim: int
+) -> None:
+    """Dual-DB contract for 010_v11_scoped_keys.sql (RLS, ACL, revoke & 22-table 0-residue)."""
+    del dim
+    tenant_a = "tenant_v11_m3_a"
+    tenant_b = "tenant_v11_m3_b"
+    owner_a = RequestContext(tenant_id=tenant_a, user_id="alice", agent_id="dev", roles=["owner"])
+    member_a = RequestContext(tenant_id=tenant_a, user_id="bob", agent_id="dev", roles=["member"])
+    owner_b = RequestContext(tenant_id=tenant_b, user_id="alice", agent_id="dev", roles=["owner"])
+    space = "team:m3_keys"
+
+    await repo.ensure_space(
+        owner_a,
+        SpaceRecord(
+            id=space,
+            tenant_id=tenant_a,
+            kind=SpaceKind.TEAM,
+            owner_id="alice",
+            default_visibility=Visibility.TEAM,
+        ),
+    )
+
+    rec = ScopedApiKeyRecord(
+        id="skey_api_m3_001",
+        tenant_id=tenant_a,
+        space_id=space,
+        name="ci-runner",
+        key_prefix="mh_sk_test1234",
+        key_hash="a" * 64,
+        permissions=["read", "write"],
+        created_by="alice",
+    )
+    created = await repo.create_scoped_api_key(owner_a, rec)
+    assert created.id == rec.id
+    assert created.key_hash == "a" * 64
+
+    # Non-owner member cannot list, create, or revoke
+    with pytest.raises(PermissionError):
+        await repo.list_scoped_api_keys(member_a, space)
+    with pytest.raises(PermissionError):
+        await repo.revoke_scoped_api_key(member_a, space, rec.id)
+
+    # Cross-tenant hash lookup MUST return None (PG16 FORCE RLS & SQLite tenant predicate)
+    assert await repo.get_scoped_api_key_by_hash(tenant_b, "a" * 64) is None
+    assert await repo.get_scoped_api_key_by_hash(tenant_a, "a" * 64) is not None
+    assert await repo.list_scoped_api_keys(owner_a, space) == [created]
+    with pytest.raises(PermissionError):
+        await repo.list_scoped_api_keys(owner_b, space)
+
+    # Revoke marks revoked_at idempotently
+    assert await repo.revoke_scoped_api_key(owner_a, space, rec.id) is True
+    assert await repo.revoke_scoped_api_key(owner_a, space, rec.id) is False
+    fetched = await repo.get_scoped_api_key_by_hash(tenant_a, "a" * 64)
+    assert fetched is not None and fetched.revoked_at is not None
+
+    # Preview + cascade_erase_subject + verify_subject_erasure_residue leave 0 residue
+    prev = await repo.preview_subject_erasure(owner_a, space, "alice")
+    assert prev["scoped_api_keys"] == 1
+    erased = await repo.cascade_erase_subject(owner_a, space, "alice")
+    assert erased["scoped_api_keys"] == 1
+    res = await repo.verify_subject_erasure_residue(owner_a, space, "alice")
+    assert res["scoped_api_keys"] == 0
+    assert sum(res.values()) == 0, res
+
+
 async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_bitemporal_and_hybrid_search(repo, dim)
     await assert_zero_acl_and_cross_tenant_leakage(repo, dim)
@@ -7860,3 +7930,4 @@ async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_v10_m3_quotas_and_usage_ledger_contract(repo, dim)
     await assert_v11_m1_resources_tags_grep_and_erasure_contract(repo, dim)
     await assert_v11_m2_evolution_mental_models_and_aliases_contract(repo, dim)
+    await assert_v11_m3_scoped_api_keys_contract(repo, dim)

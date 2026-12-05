@@ -60,6 +60,24 @@ def build_archive_object_key(
     return f"{clean_prefix}/{leaf}" if clean_prefix else leaf
 
 
+def build_certificate_object_key(
+    prefix: str,
+    *,
+    tenant_id: str,
+    request_id: str,
+) -> str:
+    """Build a safe, zero-plaintext-PII S3 object key for a signed DeletionCertificate JSON."""
+    clean_prefix = "/".join(
+        quote(seg, safe="-._~")
+        for seg in prefix.replace("\\", "/").split("/")
+        if seg and seg not in {".", ".."}
+    )
+    q_tenant = quote(tenant_id, safe="-._~")
+    q_req = quote(request_id, safe="-._~")
+    leaf = f"certificates/{q_tenant}/{q_req}.json"
+    return f"{clean_prefix}/{leaf}" if clean_prefix else leaf
+
+
 def encrypt_archive_payload(
     dek: bytes,
     plaintext: str,
@@ -325,6 +343,22 @@ class ColdArchiveBackend(ABC):
             subject_id_hash=subject_id_hash,
             source_id=source_id,
         )
+
+    def build_certificate_object_key(
+        self,
+        *,
+        tenant_id: str,
+        request_id: str,
+    ) -> str:
+        return build_certificate_object_key(
+            self.prefix,
+            tenant_id=tenant_id,
+            request_id=request_id,
+        )
+
+    def build_archive_uri(self, object_key: str) -> str:
+        bucket = getattr(self, "bucket", "") or "memohub"
+        return f"s3://{bucket}/{object_key.lstrip('/')}"
 
     @abstractmethod
     async def put_bytes(

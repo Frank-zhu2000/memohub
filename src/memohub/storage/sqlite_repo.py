@@ -46,6 +46,7 @@ from memohub.models import (
     ReviewItem,
     ReviewKind,
     ReviewStatus,
+    ScopedApiKeyRecord,
     SlotSchemaSpec,
     SlotValueType,
     SpaceKind,
@@ -2707,6 +2708,16 @@ class SqliteRepository(StorageRepository):
                     """,
                     [*space_scope_params, subject_id],
                 )
+                scoped_keys_filter = build_erase_space_filter(
+                    "scoped_api_keys", space_id, exclude_personal=exclude_personal, pg=False
+                )
+                scoped_keys_cur = conn.execute(
+                    f"""
+                    DELETE FROM scoped_api_keys
+                    WHERE tenant_id = ? AND created_by = ?{scoped_keys_filter}
+                    """,
+                    subject_params,
+                )
                 rem_blobs_row = conn.execute(
                     """
                     SELECT COUNT(*) AS cnt
@@ -2748,6 +2759,7 @@ class SqliteRepository(StorageRepository):
                     "memory_tags": tags_cur.rowcount,
                     "mental_models": mm_cur.rowcount,
                     "entity_aliases": aliases_cur.rowcount,
+                    "scoped_api_keys": scoped_keys_cur.rowcount,
                     "destroyed_keys": destroyed_keys,
                 }
 
@@ -6226,6 +6238,17 @@ class SqliteRepository(StorageRepository):
             [*space_scope_params, subject_id],
         ).fetchone()
 
+        scoped_keys_filter = build_erase_space_filter(
+            "scoped_api_keys", space_id, exclude_personal=exclude_personal, pg=False
+        )
+        scoped_keys_row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM scoped_api_keys
+            WHERE tenant_id = ? AND created_by = ?{scoped_keys_filter}
+            """,
+            subject_params,
+        ).fetchone()
+
         archive_blobs_count = int(blobs_row["cnt"]) if blobs_row is not None else 0
         total_blobs_row = conn.execute(
             """
@@ -6266,6 +6289,7 @@ class SqliteRepository(StorageRepository):
             "memory_tags": int(tags_row["cnt"]) if tags_row is not None else 0,
             "mental_models": int(mm_row["cnt"]) if mm_row is not None else 0,
             "entity_aliases": int(aliases_row["cnt"]) if aliases_row is not None else 0,
+            "scoped_api_keys": int(scoped_keys_row["cnt"]) if scoped_keys_row is not None else 0,
         }
         if include_orphans:
             vec_filter = build_erase_space_filter(
@@ -8001,6 +8025,7 @@ class SqliteRepository(StorageRepository):
         reason: str = "",
         actor_id: str = "system",
         remove_parent_memory_id: str | None = None,
+        action: str = "updated",
     ) -> MemoryItem | None:
         if embedding is not None and len(embedding) != self.embedding_dim:
             raise EmbeddingDimensionError(
@@ -8127,7 +8152,7 @@ class SqliteRepository(StorageRepository):
                         f"rev_{uuid.uuid4().hex[:12]}",
                         ctx.tenant_id,
                         memory_id,
-                        "updated",
+                        action or "updated",
                         reason,
                         actor_id or ctx.user_id,
                         json.dumps(
@@ -8159,3 +8184,121 @@ class SqliteRepository(StorageRepository):
                 ).fetchone()
                 assert updated_row is not None
                 return self._hydrate_items(conn, ctx.tenant_id, [updated_row])[0]
+
+    @staticmethod
+    def _row_to_scoped_api_key(row: sqlite3.Row) -> ScopedApiKeyRecord:
+        perms_raw = json.loads(row["permissions_json"]) if row["permissions_json"] else []
+        perms = [p for p in perms_raw if p in {"read", "write", "admin"}] or ["read"]
+        return ScopedApiKeyRecord(
+            id=str(row["id"]),
+            tenant_id=str(row["tenant_id"]),
+            space_id=str(row["space_id"]),
+            name=str(row["name"]),
+            key_prefix=str(row["key_prefix"]),
+            key_hash=str(row["key_hash"]),
+            permissions=perms,
+            created_by=str(row["created_by"]),
+            expires_at=_parse_dt(row["expires_at"]),
+            revoked_at=_parse_dt(row["revoked_at"]),
+            created_at=_parse_dt(row["created_at"]) or utc_now(),
+        )
+
+    async def create_scoped_api_key(
+        self, ctx: RequestContext, record: ScopedApiKeyRecord
+    ) -> ScopedApiKeyRecord:
+        if record.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant scoped API key creation denied")
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                space_row = conn.execute(
+                    "SELECT kind, owner_id FROM spaces WHERE tenant_id = ? AND id = ? LIMIT 1",
+                    (ctx.tenant_id, record.space_id),
+                ).fetchone()
+                if not eval_acl_manage_access(ctx, record.space_id, space_row):
+                    raise PermissionError(
+                        f"Scoped API key creation denied for space {record.space_id!r}"
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO scoped_api_keys (
+                        id, tenant_id, space_id, name, key_prefix, key_hash,
+                        permissions_json, created_by, expires_at, revoked_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record.id,
+                        ctx.tenant_id,
+                        record.space_id,
+                        record.name,
+                        record.key_prefix,
+                        record.key_hash,
+                        json.dumps(list(record.permissions), ensure_ascii=False),
+                        record.created_by,
+                        _iso(record.expires_at),
+                        _iso(record.revoked_at),
+                        _iso(record.created_at),
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM scoped_api_keys WHERE tenant_id = ? AND id = ? LIMIT 1",
+                    (ctx.tenant_id, record.id),
+                ).fetchone()
+                assert row is not None
+                return self._row_to_scoped_api_key(row)
+
+    async def get_scoped_api_key_by_hash(
+        self, tenant_id: str, key_hash: str
+    ) -> ScopedApiKeyRecord | None:
+        with self._read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM scoped_api_keys
+                WHERE tenant_id = ? AND key_hash = ?
+                LIMIT 1
+                """,
+                (tenant_id, key_hash),
+            ).fetchone()
+            return self._row_to_scoped_api_key(row) if row is not None else None
+
+    async def list_scoped_api_keys(
+        self, ctx: RequestContext, space_id: str
+    ) -> list[ScopedApiKeyRecord]:
+        with self._read_conn() as conn:
+            space_row = conn.execute(
+                "SELECT kind, owner_id FROM spaces WHERE tenant_id = ? AND id = ? LIMIT 1",
+                (ctx.tenant_id, space_id),
+            ).fetchone()
+            if not eval_acl_manage_access(ctx, space_id, space_row):
+                raise PermissionError(f"Scoped API key list denied for space {space_id!r}")
+            rows = conn.execute(
+                """
+                SELECT * FROM scoped_api_keys
+                WHERE tenant_id = ? AND space_id = ?
+                ORDER BY created_at DESC, id DESC
+                """,
+                (ctx.tenant_id, space_id),
+            ).fetchall()
+            return [self._row_to_scoped_api_key(r) for r in rows]
+
+    async def revoke_scoped_api_key(
+        self, ctx: RequestContext, space_id: str, key_id: str
+    ) -> bool:
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                space_row = conn.execute(
+                    "SELECT kind, owner_id FROM spaces WHERE tenant_id = ? AND id = ? LIMIT 1",
+                    (ctx.tenant_id, space_id),
+                ).fetchone()
+                if not eval_acl_manage_access(ctx, space_id, space_row):
+                    raise PermissionError(
+                        f"Scoped API key revocation denied for space {space_id!r}"
+                    )
+                cur = conn.execute(
+                    """
+                    UPDATE scoped_api_keys
+                    SET revoked_at = COALESCE(revoked_at, ?)
+                    WHERE tenant_id = ? AND space_id = ? AND id = ? AND revoked_at IS NULL
+                    """,
+                    (_iso(utc_now()), ctx.tenant_id, space_id, key_id),
+                )
+                return cur.rowcount > 0

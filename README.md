@@ -9,15 +9,15 @@
 
 <p align="center">
   <a href="https://frank-zhu2000.github.io/memohub/"><img alt="在线展示页" src="https://img.shields.io/badge/展示页-Interactive_Showcase-b8863b?style=flat-square&labelColor=101f38"></a>
-  <a href="https://github.com/Frank-zhu2000/memohub/releases/tag/v1.0.0"><img alt="版本" src="https://img.shields.io/badge/release-v1.0.0-b8863b?style=flat-square&labelColor=101f38"></a>
+  <a href="https://github.com/Frank-zhu2000/memohub/releases/tag/v1.1.0"><img alt="版本" src="https://img.shields.io/badge/release-v1.1.0-b8863b?style=flat-square&labelColor=101f38"></a>
   <a href="./LICENSE"><img alt="许可证" src="https://img.shields.io/badge/license-Apache_2.0-b8863b?style=flat-square&labelColor=101f38"></a>
   <a href="./pyproject.toml"><img alt="Python" src="https://img.shields.io/badge/python-3.11%2B-b8863b?style=flat-square&labelColor=101f38&logo=python&logoColor=white"></a>
   <a href="https://github.com/Frank-zhu2000/memohub/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/Frank-zhu2000/memohub?style=flat-square&labelColor=101f38&color=b8863b"></a>
   <br/>
-  <a href="./docs/reports/v1.0-eval-and-release-report.md"><img alt="Q1-Q16 评测" src="https://img.shields.io/badge/Eval_Q1--Q16-128%2F128_PASS-1f7a5c?style=flat-square&labelColor=101f38"></a>
-  <a href="./docs/reports/v1.0-eval-and-release-report.md"><img alt="零越权零残留" src="https://img.shields.io/badge/ACL_Leak_%2F_Residue-0_%2F_0-1f7a5c?style=flat-square&labelColor=101f38"></a>
-  <a href="./docs/openapi.json"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI_3.1-67_ops-3b6ea5?style=flat-square&labelColor=101f38"></a>
-  <a href="./openspec/specs/"><img alt="OpenSpec" src="https://img.shields.io/badge/OpenSpec-18%2F18_strict-3b6ea5?style=flat-square&labelColor=101f38"></a>
+  <a href="./docs/reports/v1.1-eval-and-release-report.md"><img alt="Q1-Q20 评测" src="https://img.shields.io/badge/Eval_Q1--Q20-160%2F160_PASS-1f7a5c?style=flat-square&labelColor=101f38"></a>
+  <a href="./docs/reports/v1.1-eval-and-release-report.md"><img alt="零越权零残留" src="https://img.shields.io/badge/ACL_Leak_%2F_Residue-0_%2F_0-1f7a5c?style=flat-square&labelColor=101f38"></a>
+  <a href="./docs/openapi.json"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI_3.1-74_ops-3b6ea5?style=flat-square&labelColor=101f38"></a>
+  <a href="./openspec/specs/"><img alt="OpenSpec" src="https://img.shields.io/badge/OpenSpec-22%2F22_strict-3b6ea5?style=flat-square&labelColor=101f38"></a>
 </p>
 
 <p align="center">
@@ -48,12 +48,12 @@
   <img src="./docs/images/readme/capabilities-cn-light.svg" alt="MemoHub 三大核心支柱：01 同核双模与认知召回；02 零越权隔离与合规证明；03 1 厚内核 + 4 薄壳多端接入。" width="100%">
 </picture>
 
-| 实测门禁指标（`v1.0.0`） | 实测结果 | 工程保障机制 |
+| 实测门禁指标（`v1.1.0`） | 实测结果 | 工程保障机制 |
 | :--- | :--- | :--- |
-| **企业基准回归（Q1–Q16）** | **`128 / 128 (100.0%)`** | 同步兼容 96 / 64 / 40 题三套历史基准与独立第二供应商 Fixed Judge |
-| **跨租户 / 四档 ACL 泄露** | **严格 `0`** | SQL `WHERE` 强制下推四档可见性 + PostgreSQL 16 全部 16 张表 `FORCE RLS` |
-| **被遗忘权擦除残留** | **严格 `0`** | DB 全表 + Redis 热键 + S3 密文 + 本地 `.md` + DEK 毁钥 + 回扫签名证书 |
-| **召回延迟与测试门禁** | **画像 P95 `0.49 ms` · 召回 P95 `3.49 ms`** | 全仓自动化单测/契约/薄壳 AST 门禁 0 warnings + 云端 PG16/Redis7/MinIO 全栈实测 |
+| **企业基准回归（Q1–Q20）** | **`160 / 160 (100.0%)`** | 同步兼容 128 / 96 / 64 / 40 题四套历史基准 + `--diagnose` 四桶归因 + MIT MemoryBench |
+| **跨租户 / 四档 ACL 泄露** | **严格 `0`** | SQL `WHERE` 强制下推四档可见性 + PostgreSQL 16 全部 22 张表 `FORCE RLS` |
+| **被遗忘权擦除残留** | **严格 `0`** | 22 张 DB 表 + Redis 热键 + S3 密文与签名证书归档 + 本地 `.md` + DEK 毁钥回扫 |
+| **召回延迟与测试门禁** | **画像 P95 `0.59 ms` · 召回 P95 `3.51 ms`** | 全仓自动化单测/契约/薄壳 AST 门禁 0 warnings + 云端 PG16/Redis7/MinIO 全栈实测 |
 
 ---
 
@@ -67,7 +67,7 @@
 | 先看原生零构建 `/console` Web 治理台长什么样 | [实景导览](#实景导览) |
 | 接入 Claude Code / Cursor / Codex / OpenCode / MCP / LLM Proxy | [多端生态接入](#多端生态接入) |
 | 部署 Team / Enterprise 集群（PG16 + Redis 7 + MinIO / Helm） | [Docker Compose 与 Helm 部署](#其他部署方式) |
-| 评估 MemoHub 与 Mem0 / 纯 RAG / 图库方案的差异与评测报告 | [方案选型对比](#方案选型对比) · [v1.0 验收报告](./docs/reports/v1.0-eval-and-release-report.md) |
+| 评估 MemoHub 与 Mem0 / 纯 RAG / 图库方案的差异与评测报告 | [方案选型对比](#方案选型对比) · [v1.1 验收报告](./docs/reports/v1.1-eval-and-release-report.md) · [v1.0 验收报告](./docs/reports/v1.0-eval-and-release-report.md) |
 
 ---
 
@@ -336,10 +336,15 @@ MemoHub 内置原生零构建「第 4 薄壳」Web 治理控制台 **`/console`*
 | **多端无侵入接入** | 原生 Hook（Claude/Cursor/Codex/OpenCode）+ MCP + 零代码 Proxy + `/compat/mem0` | Python/REST SDK 为主 | 需各应用自行写胶水代码 | 偏框架内绑定 |
 
 <details>
-<summary><b>展开查看：v1.0.0 里程碑能力明细（v0.1 – v1.0）与仓库目录结构</b></summary>
+<summary><b>展开查看：v1.1.0 与历史里程碑能力明细（v0.1 – v1.1）与仓库目录结构</b></summary>
 
 <br/>
 
+- **v1.1.0 认知检索、演化与企业运维闭环（M1 – M4）**：
+  - **M1 Memory + RAG + Grep 融合**：`task_type=rag_only` 长文档切片与多标签过滤（`/v1/spaces/{space_id}/resources`、`/tags`）、`POST /v1/uri/grep`（ReDoS 防护 + ACL 下推）、零 LLM 意图与相对时间窗路由、`session_id` 会话去重与前缀差分、`memohub-bash` 跨平台虚拟文件 CLI 与第 12 个 MCP 工具 `memory_grep`。
+  - **M2 记忆演化与心智模型**：混合双时间轴临时记忆过期、Dream 四动作演化 + `procedure` 轨道 + `:feedback` 反馈调权、溯源级联撤回（`:invalidate` / `:forget`）、零 LLM 缓存心智模型（`/mental-models`）、实体别名归一化与独立决策模型槽位 `MEMOHUB_DECISION_MODEL_*`。
+  - **M3 上下文压缩、空间级 Key、运维闭环与 OTLP**：目标导向 `POST /v1/spaces/{space_id}/compact-context` 与第 13 个 MCP 工具 `memory_compact_context`、`/mcp/{space_id}` 路径级 Streamable HTTP 挂载、空间级 API Key（`mh_sk_`、`/v1/spaces/{space_id}/keys`）、人工编辑/一键回滚/批量重抽（`PATCH /v1/memories/{id}`、`:rollback`、`/re-extract` + `/console` UI）、S3 删除证明防篡改归档核验与零开销零 PII OTLP/Langfuse 追踪（22 张 PG16 `FORCE RLS` 表与 86 个对称仓储方法）。
+  - **M4 国际基准与自动化发布**：Clean-room MIT MemoryBench 适配器（`memohub eval-memorybench` 支持 `LongMemEval-S` & `LoCoMo`）、四桶确定性失败归因诊断器（`memohub eval --diagnose`）、160 题双语 `Q1–Q20` 默认基准（`evals/q1_q20_benchmark.json`）与 PyPI OIDC Trusted Publisher 发布流（`.github/workflows/publish-pypi.yml`）。
 - **v1.0.0 企业级治理（M1 – M4）**：
   - **M1 冷热分层**：`MEMOHUB_ENABLE_REDIS` 同核可插拔 Redis 7 热缓存与主体级分布式锁；`KmsProvider`（内置 `LocalMasterKeyProvider` + HTTP Cloud KMS）信封加密 + `MEMOHUB_ENABLE_ARCHIVE` 驱动的 S3/MinIO/COS `AES-256-GCM` 密文冷归档与透明解密回填（`POST /v1/spaces/{space_id}/archive`、`memohub archive`、`enterprise` Compose profile）。
   - **M2 被遗忘权与签名证书**：`POST /v1/subjects/{subject_id}/erasure` 支持 `dry_run` 预演与全链路擦除 + 主体 DEK 毁钥（Crypto-Shredding）+ 零残留回扫 + `HMAC-SHA256` 防篡改 `DeletionCertificate`（`GET /v1/erasure-requests`、`:verify` 及第 11 个 MCP 工具 `memory_erasure_certificate`）。
@@ -387,7 +392,7 @@ MemoHub 全部外围接入层均通过 **AST 静态薄壳门禁**（零抽取、
 | **Codex CLI** | 原生 `notify` 回合捕获 + `[mcp_servers.memohub]` 配置模板 | [`plugins/codex/README.md`](./plugins/codex/README.md) |
 | **OpenCode** | 零依赖原生 ESM 插件（native `fetch` + `AbortSignal.timeout`） | [`plugins/opencode/README.md`](./plugins/opencode/README.md) |
 | **Agent Plugins 1.0** | 跨端便携包（Cursor / Antigravity / Codex / OpenCode / Claude Code），含 `SKILL.md` | [`packages/agent-plugin/README.md`](./packages/agent-plugin/README.md) |
-| **MCP Server（11 工具）** | 支持 `stdio` 与带 Bearer 鉴权的 `streamable-http`，覆盖 Recall / Reflect / 槽位 / 审批 / RTBF 证书 | [`SKILL.md`](./packages/agent-plugin/skills/memohub-memory/SKILL.md) |
+| **MCP Server（13 工具）** | 支持 `stdio` 与带 Bearer/`mh_sk_` 鉴权的 `streamable-http`（含 `/mcp/{space_id}`），覆盖 Recall / Reflect / Grep / Compact / 槽位 / 审批 / RTBF 证书 | [`SKILL.md`](./packages/agent-plugin/skills/memohub-memory/SKILL.md) |
 | **零代码 LLM Proxy** | 透明代理 OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages`，SSE 无损透传 | `uv run memohub proxy` |
 | **Mem0 协议兼容** | `/compat/mem0/v1/memories` 与 `/v3/memories/*` 兼容路由，老项目改 Base URL 即迁 | `http://127.0.0.1:8765/compat/mem0` |
 | **AgentScope Python 适配器** | 无需预装 `agentscope` 的轻量薄壳（异步/同步双接口，默认 `fail_open=True`） | [`src/memohub/adapters/agentscope.py`](./src/memohub/adapters/agentscope.py) |
@@ -397,20 +402,21 @@ MemoHub 全部外围接入层均通过 **AST 静态薄壳门禁**（零抽取、
 | 使用方式 | 常用命令 |
 | :--- | :--- |
 | **开发者日常运维** | `memohub up --mode personal --with-mcp` · `memohub up --mode team --docker-up` · `memohub proxy` |
-| **Agent / CI 机器可读 JSON** | `memohub doctor --json`（脱敏诊断） · `memohub eval --json`（128 题结构化门禁） · `memohub dream --json` · `memohub archive --json` · `memohub openapi` |
+| **Agent / CI 机器可读 JSON** | `memohub doctor --json`（脱敏诊断） · `memohub eval --diagnose --json`（160 题门禁+四桶归因） · `memohub eval-memorybench --benchmark longmemeval --json` · `memohub dream --json` · `memohub archive --json` · `memohub openapi` |
 
 ---
 
 ## 基准评测与验收
 
-MemoHub 默认内置 **128 题中英双语 `Q1–Q16` 企业基准**（覆盖偏好去重、冲突失效、双时间轴、写守卫、四档 ACL、槽位事件、审批撤回、Proxy、1–2 跳轻图、Dream、Reflect、日志卸载、冷归档回填、RTBF 签名证书、四维配额成本与分布式缓存锁），并 100% 保留 96 / 64 / 40 题三套历史基准向后兼容：
+MemoHub 默认内置 **160 题中英双语 `Q1–Q20` 企业基准**（覆盖偏好去重、冲突失效、双时间轴、写守卫、四档 ACL、槽位事件、审批撤回、Proxy、1–2 跳轻图、Dream、Reflect、日志卸载、冷归档回填、RTBF 签名证书、四维配额成本、分布式缓存锁、RAG 资源与 Grep、记忆演化与心智模型、上下文压缩与空间级 Key、运维闭环与 OTLP/归因诊断），并 100% 保留 128 / 96 / 64 / 40 题四套历史基准向后兼容 + MIT MemoryBench 适配器：
 
 | 基准集 | 通过率 | 越权泄露 | 擦除残留 | 画像 P95 | 召回 P95 | 验收报告 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`Q1–Q16`（128 题，v1.0 默认）** | **128 / 128 (100%)** | **0** | **0** | **0.49 ms** | **3.49 ms** | [v1.0.0 评测与云端全栈验收报告](./docs/reports/v1.0-eval-and-release-report.md) |
-| `Q1–Q12`（96 题，v0.3 兼容） | 96 / 96 (100%) | 0 | 0 | 0.36 ms | 4.04 ms | [v0.3.0 评测与发版报告](./docs/reports/v0.3-eval-and-release-report.md) |
-| `Q1–Q8`（64 题，v0.2 兼容） | 64 / 64 (100%) | 0 | 0 | 0.35 ms | 3.21 ms | [v0.2.0 评测与发版报告](./docs/reports/v0.2-eval-and-release-report.md) |
-| `Q1–Q5`（40 题，v0.1 兼容） | 40 / 40 (100%) | 0 | 0 | 0.36 ms | 4.37 ms | [MVP v0.1 Pilot 与评测报告](./docs/reports/mvp-v0.1-pilot-and-eval-report.md) |
+| **`Q1–Q20`（160 题，v1.1 默认）** | **160 / 160 (100%)** | **0** | **0** | **0.59 ms** | **3.51 ms** | [v1.1.0 评测与云端全栈验收报告](./docs/reports/v1.1-eval-and-release-report.md) |
+| `Q1–Q16`（128 题，v1.0 兼容） | 128 / 128 (100%) | 0 | 0 | 0.58 ms | 3.87 ms | [v1.0.0 评测与云端全栈验收报告](./docs/reports/v1.0-eval-and-release-report.md) |
+| `Q1–Q12`（96 题，v0.3 兼容） | 96 / 96 (100%) | 0 | 0 | 0.30 ms | 3.78 ms | [v0.3.0 评测与发版报告](./docs/reports/v0.3-eval-and-release-report.md) |
+| `Q1–Q8`（64 题，v0.2 兼容） | 64 / 64 (100%) | 0 | 0 | 0.42 ms | 3.28 ms | [v0.2.0 评测与发版报告](./docs/reports/v0.2-eval-and-release-report.md) |
+| `Q1–Q5`（40 题，v0.1 兼容） | 40 / 40 (100%) | 0 | 0 | 0.36 ms | 4.26 ms | [MVP v0.1 Pilot 与评测报告](./docs/reports/mvp-v0.1-pilot-and-eval-report.md) |
 
 <details>
 <summary><b>展开查看：评测、代码检查与 PostgreSQL 16 FORCE RLS 契约测试命令</b></summary>

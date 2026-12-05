@@ -1,0 +1,78 @@
+[
+  {
+    "question_id": "lme_s_001",
+    "question_type": "single-session-user",
+    "question": "Which container registry did the platform team adopt for production releases?",
+    "answer": "ghcr.io",
+    "haystack_dates": [
+      "2026-01-10T09:00:00Z",
+      "2026-01-14T15:30:00Z"
+    ],
+    "haystack_sessions": [
+      [
+        {
+          "role": "user",
+          "content": "We standardized our production container registry on ghcr.io for all MemoHub images."
+        },
+        {
+          "role": "assistant",
+          "content": "Got it, ghcr.io will be used for production releases."
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": "Also keep local development notebooks under F-drive workspace folders."
+        }
+      ]
+    ]
+  },
+  {
+    "question_id": "lme_s_002",
+    "question_type": "knowledge-update",
+    "question": "What PostgreSQL major version is currently required in Team mode?",
+    "answer": "PostgreSQL 16",
+    "haystack_dates": [
+      "2026-02-01T10:00:00Z",
+      "2026-03-05T11:00:00Z"
+    ],
+    "haystack_sessions": [
+      [
+        {
+          "role": "user",
+          "content": "Earlier prototype ran on SQLite locally."
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": "Team mode now requires PostgreSQL 16 with pgvector and FORCE RLS enabled."
+        }
+      ]
+    ]
+  },
+  {
+    "question_id": "lme_s_003",
+    "question_type": "multi-session",
+    "question": "Which cipher does MemoHub use for cold-archived S3 objects?",
+    "answer": "AES-256-GCM",
+    "haystack_dates": [
+      "2026-04-02T08:00:00Z",
+      "2026-04-09T14:00:00Z"
+    ],
+    "haystack_sessions": [
+      [
+        {
+          "role": "user",
+          "content": "Cold archive blobs are encrypted per subject with AES-256-GCM before upload to S3."
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": "Deletion certificates are signed using HMAC-SHA256."
+        }
+      ]
+    ]
+  }
+]

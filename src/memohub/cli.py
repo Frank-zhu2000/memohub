@@ -1078,17 +1078,13 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         dataset_path = resolve_dataset_path(
             Path(args.dataset) if args.dataset is not None else None
         )
+        run_kwargs: dict[str, Any] = {"live": bool(args.live)}
         if args.judge:
-            summary = asyncio.run(
-                run_benchmark(
-                    dataset_path,
-                    live=bool(args.live),
-                    judge=True,
-                    judge_client=judge_client,
-                )
-            )
-        else:
-            summary = asyncio.run(run_benchmark(dataset_path, live=bool(args.live)))
+            run_kwargs["judge"] = True
+            run_kwargs["judge_client"] = judge_client
+        if args.diagnose:
+            run_kwargs["diagnose"] = True
+        summary = asyncio.run(run_benchmark(dataset_path, **run_kwargs))
     except (ConfigurationError, FileNotFoundError, ValueError, RuntimeError) as exc:
         if cfg is not None:
             detail = _sanitize_error_text(str(exc), cfg)
@@ -1113,6 +1109,43 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         print(markdown)
 
     return 0 if summary.gates_passed else 1
+
+
+def _cmd_eval_memorybench(args: argparse.Namespace) -> int:
+    from memohub.eval_memorybench import render_memorybench_markdown, run_memorybench
+
+    cfg: Settings | None = None
+    try:
+        cfg = Settings()
+        summary = asyncio.run(
+            run_memorybench(
+                args.benchmark,
+                dataset_path=Path(args.dataset) if args.dataset is not None else None,
+                live=bool(args.live),
+                top_k=int(args.top_k),
+                budget_tokens=int(args.budget_tokens),
+            )
+        )
+    except (ConfigurationError, FileNotFoundError, ValueError, RuntimeError) as exc:
+        if cfg is not None:
+            detail = _sanitize_error_text(str(exc), cfg)
+        else:
+            detail = redact_secrets(str(exc), _env_fallback_secrets())
+        print(f"Error: {detail}", file=sys.stderr)
+        return 2
+
+    markdown = render_memorybench_markdown(summary)
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(markdown, encoding="utf-8")
+
+    if args.as_json:
+        print(json.dumps(summary.model_dump(mode="json"), ensure_ascii=False, indent=2))
+    else:
+        print(markdown)
+
+    return 0 if summary.accuracy >= 0.0 and summary.total_questions > 0 else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1232,12 +1265,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     eval_parser = subparsers.add_parser(
         "eval",
-        help="Run the 128-question Q1-Q16 MemoHub enterprise benchmark evaluation suite",
+        help="Run the 160-question Q1-Q20 MemoHub enterprise benchmark evaluation suite",
     )
     eval_parser.add_argument(
         "--dataset",
         default=None,
-        help="Path to Q1-Q16 benchmark JSON dataset (default: evals/q1_q16_benchmark.json)",
+        help="Path to Q1-Q20 benchmark JSON dataset (default: evals/q1_q20_benchmark.json)",
     )
     eval_parser.add_argument("--live", action="store_true", default=False)
     eval_parser.add_argument(
@@ -1249,8 +1282,35 @@ def build_parser() -> argparse.ArgumentParser:
             "MEMOHUB_JUDGE_API_KEY / MEMOHUB_JUDGE_BASE_URL / MEMOHUB_JUDGE_MODEL)"
         ),
     )
+    eval_parser.add_argument(
+        "--diagnose",
+        action="store_true",
+        default=False,
+        help="Attach deterministic 4-bucket failure attribution diagnosis to JSON/Markdown output",
+    )
     eval_parser.add_argument("--json", action="store_true", default=False, dest="as_json")
     eval_parser.add_argument("--output", default=None)
+
+    mb_parser = subparsers.add_parser(
+        "eval-memorybench",
+        help="Run MIT MemoryBench provider adapter (LongMemEval-S / LoCoMo)",
+    )
+    mb_parser.add_argument(
+        "--benchmark",
+        choices=("longmemeval", "locomo"),
+        required=True,
+        help="Benchmark suite name",
+    )
+    mb_parser.add_argument(
+        "--dataset",
+        default=None,
+        help="Path to benchmark JSON dataset (defaults to bundled deterministic offline sample)",
+    )
+    mb_parser.add_argument("--live", action="store_true", default=False)
+    mb_parser.add_argument("--top-k", type=int, default=8)
+    mb_parser.add_argument("--budget-tokens", type=int, default=2048)
+    mb_parser.add_argument("--json", action="store_true", default=False, dest="as_json")
+    mb_parser.add_argument("--output", default=None)
 
     fs_parser = subparsers.add_parser(
         "fs",
@@ -1295,6 +1355,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_openapi(args)
     if args.command == "eval":
         return _cmd_eval(args)
+    if args.command == "eval-memorybench":
+        return _cmd_eval_memorybench(args)
     parser.error(f"Unknown command: {args.command}")
     return 2
 

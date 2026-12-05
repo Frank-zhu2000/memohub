@@ -16,7 +16,16 @@ from memohub.api.app import app
 from memohub.cli import build_parser, export_openapi_schema
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_VERSION = "1.0.0"
+MIN_V10_VERSION = (1, 0, 0)
+HISTORICAL_V10_VERSION = "1.0.0"
+
+
+def _parse_semver(version_str: str) -> tuple[int, int, int]:
+    parts = version_str.split(".")
+    assert len(parts) == 3 and all(p.isdigit() for p in parts), (
+        f"Expected X.Y.Z semver, got {version_str!r}"
+    )
+    return (int(parts[0]), int(parts[1]), int(parts[2]))
 
 _ALLOWED_LOCK_HOSTS = frozenset({"pypi.org", "files.pythonhosted.org"})
 
@@ -141,16 +150,17 @@ def _count_openapi_metrics(schema: dict) -> tuple[int, int, int]:
 
 def test_v10_version_synchronized_across_pyproject_init_lock_chart_cli_and_openapi() -> None:
     """pyproject.toml, __init__.py, uv.lock (canonical PyPI), Chart.yaml, CLI & openapi.json
-    are all synchronized at 1.0.0.
+    are all synchronized at >= 1.0.0.
     """
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == EXPECTED_VERSION
-    assert __version__ == EXPECTED_VERSION
+    current_version = str(pyproject["project"]["version"])
+    assert _parse_semver(current_version) >= MIN_V10_VERSION
+    assert __version__ == current_version
 
     lock_doc = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
     memohub_pkgs = [pkg for pkg in lock_doc.get("package", []) if pkg.get("name") == "memohub"]
     assert len(memohub_pkgs) == 1
-    assert memohub_pkgs[0]["version"] == EXPECTED_VERSION
+    assert memohub_pkgs[0]["version"] == current_version
 
     lock_urls = _collect_lock_urls(lock_doc)
     assert lock_urls, "uv.lock must contain package distribution URLs"
@@ -167,21 +177,21 @@ def test_v10_version_synchronized_across_pyproject_init_lock_chart_cli_and_opena
         (REPO_ROOT / "charts" / "memohub" / "Chart.yaml").read_text(encoding="utf-8")
     )
     assert chart_doc["apiVersion"] == "v2"
-    assert str(chart_doc["version"]) == EXPECTED_VERSION
-    assert str(chart_doc["appVersion"]) == EXPECTED_VERSION
+    assert str(chart_doc["version"]) == current_version
+    assert str(chart_doc["appVersion"]) == current_version
     assert not chart_doc.get("dependencies")
 
     parser = build_parser()
     version_actions = [a for a in parser._actions if "--version" in a.option_strings]
     assert len(version_actions) == 1
-    assert getattr(version_actions[0], "version", None) == f"memohub {EXPECTED_VERSION}"
+    assert getattr(version_actions[0], "version", None) == f"memohub {current_version}"
 
     openapi_path = REPO_ROOT / "docs" / "openapi.json"
     snapshot_text = openapi_path.read_text(encoding="utf-8")
     assert snapshot_text == f"{export_openapi_schema()}\n"
     schema = json.loads(snapshot_text)
     assert schema["openapi"].startswith("3.1")
-    assert schema["info"]["version"] == EXPECTED_VERSION
+    assert schema["info"]["version"] == current_version
     assert schema == app.openapi()
 
     paths = schema["paths"]
@@ -211,7 +221,7 @@ def test_v10_ci_workflow_enforces_128_96_64_40_eval_helm_and_3_jobs() -> None:
     ]
 
     lint_job = jobs["lint-unit-eval"]
-    assert "Q1-Q16" in lint_job["name"]
+    assert "Q1-Q16" in lint_job["name"] or "Q1-Q20" in lint_job["name"]
     assert "Helm" in lint_job["name"]
 
     run_commands = [str(step.get("run", "")) for step in lint_job.get("steps", [])]
@@ -249,7 +259,7 @@ def test_v10_readme_documents_m1_through_m4_and_exact_live_openapi_counts() -> N
     expected_openapi_counts = f"{path_count} 路径 / {op_count} 操作 / {tag_count} 标签"
 
     for required in (
-        EXPECTED_VERSION,
+        HISTORICAL_V10_VERSION,
         expected_openapi_counts,
         # M1: Redis + KMS + S3/MinIO cold archive + enterprise Compose profile
         "MEMOHUB_ENABLE_REDIS",

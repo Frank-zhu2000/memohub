@@ -159,10 +159,10 @@ def test_benchmark_dataset_schema_and_q1_q8_coverage() -> None:
 
 
 def test_benchmark_dataset_schema_and_q1_q12_coverage() -> None:
-    """Verify evals/q1_q12_benchmark.json stays untouched with 96 cases and default is Q1-Q16."""
+    """Verify evals/q1_q12_benchmark.json stays untouched with 96 cases and default is Q1-Q20."""
     from memohub.eval_runner import DEFAULT_DATASET_PATH, load_benchmark_dataset
 
-    assert DEFAULT_DATASET_PATH == Path("evals/q1_q16_benchmark.json")
+    assert DEFAULT_DATASET_PATH == Path("evals/q1_q20_benchmark.json")
     assert Q1_Q12_DATASET.is_file(), f"Missing benchmark dataset at {Q1_Q12_DATASET}"
     raw = json.loads(Q1_Q12_DATASET.read_text(encoding="utf-8"))
     assert raw.get("version") == "3.0.0"
@@ -316,8 +316,8 @@ def test_cli_memohub_eval_json_and_markdown_output(
     stdout = capsys.readouterr().out
     payload = json.loads(stdout)
     assert payload["mode"] == "offline"
-    assert payload["total_cases"] == 128
-    assert payload["passed_cases"] == 128
+    assert payload["total_cases"] == 160
+    assert payload["passed_cases"] == 160
     assert payload["pass_rate"] == 1.0
     assert payload["acl_leakage_count"] == 0
     assert payload["erasure_residue_count"] == 0
@@ -329,7 +329,7 @@ def test_cli_memohub_eval_json_and_markdown_output(
     report_md = report_path.read_text(encoding="utf-8")
     for cat in Q1_Q12_CATEGORIES:
         assert cat in report_md
-    assert "128 / 128" in report_md or "128/128" in report_md
+    assert "160 / 160" in report_md or "160/160" in report_md
 
     # Verify explicit 96-case Q1-Q12 backward compatibility via CLI
     rc_q1_q12 = cli.main(["eval", "--dataset", str(Q1_Q12_DATASET), "--json"])
@@ -400,12 +400,12 @@ def test_cli_memohub_eval_json_and_markdown_output(
     assert fail_payload["gates_passed"] is False
     assert fail_payload["passed_cases"] == 0
 
-    # Verify default Markdown stdout (Q1-Q16) and Q1-Q12 / Q1-Q8 / Q1-Q5 title compatibility
-    rc_md_q16 = cli.main(["eval"])
-    assert rc_md_q16 == 0
-    md_stdout_q16 = capsys.readouterr().out
-    assert "# MemoHub Q1–Q16 Benchmark Evaluation Report" in md_stdout_q16
-    assert "**PASS**" in md_stdout_q16
+    # Verify default Markdown stdout (Q1-Q20) and Q1-Q12 / Q1-Q8 / Q1-Q5 title compatibility
+    rc_md_q20 = cli.main(["eval"])
+    assert rc_md_q20 == 0
+    md_stdout_q20 = capsys.readouterr().out
+    assert "# MemoHub Q1–Q20 Benchmark Evaluation Report" in md_stdout_q20
+    assert "**PASS**" in md_stdout_q20
 
     rc_md_q12 = cli.main(["eval", "--dataset", str(Q1_Q12_DATASET)])
     assert rc_md_q12 == 0
@@ -464,11 +464,11 @@ async def test_eval_runner_default_dataset_resolves_outside_repo_root(
 
     resolved = resolve_dataset_path(DEFAULT_DATASET_PATH)
     assert resolved.is_file()
-    assert len(load_benchmark_dataset(DEFAULT_DATASET_PATH)) == 128
+    assert len(load_benchmark_dataset(DEFAULT_DATASET_PATH)) == 160
 
     summary = await run_benchmark(work_dir=outside_dir / "work")
-    assert summary.total_cases == 128
-    assert summary.passed_cases == 128
+    assert summary.total_cases == 160
+    assert summary.passed_cases == 160
     assert summary.gates_passed is True
 
 

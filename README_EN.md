@@ -9,15 +9,15 @@
 
 <p align="center">
   <a href="https://frank-zhu2000.github.io/memohub/"><img alt="Interactive Showcase" src="https://img.shields.io/badge/showcase-Interactive_Site-b8863b?style=flat-square&labelColor=101f38"></a>
-  <a href="https://github.com/Frank-zhu2000/memohub/releases/tag/v1.0.0"><img alt="Release" src="https://img.shields.io/badge/release-v1.0.0-b8863b?style=flat-square&labelColor=101f38"></a>
+  <a href="https://github.com/Frank-zhu2000/memohub/releases/tag/v1.1.0"><img alt="Release" src="https://img.shields.io/badge/release-v1.1.0-b8863b?style=flat-square&labelColor=101f38"></a>
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache_2.0-b8863b?style=flat-square&labelColor=101f38"></a>
   <a href="./pyproject.toml"><img alt="Python" src="https://img.shields.io/badge/python-3.11%2B-b8863b?style=flat-square&labelColor=101f38&logo=python&logoColor=white"></a>
   <a href="https://github.com/Frank-zhu2000/memohub/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/Frank-zhu2000/memohub?style=flat-square&labelColor=101f38&color=b8863b"></a>
   <br/>
-  <a href="./docs/reports/v1.0-eval-and-release-report.md"><img alt="Eval Q1-Q16" src="https://img.shields.io/badge/Eval_Q1--Q16-128%2F128_PASS-1f7a5c?style=flat-square&labelColor=101f38"></a>
-  <a href="./docs/reports/v1.0-eval-and-release-report.md"><img alt="Zero Leak Zero Residue" src="https://img.shields.io/badge/ACL_Leak_%2F_Residue-0_%2F_0-1f7a5c?style=flat-square&labelColor=101f38"></a>
-  <a href="./docs/openapi.json"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI_3.1-67_ops-3b6ea5?style=flat-square&labelColor=101f38"></a>
-  <a href="./openspec/specs/"><img alt="OpenSpec" src="https://img.shields.io/badge/OpenSpec-18%2F18_strict-3b6ea5?style=flat-square&labelColor=101f38"></a>
+  <a href="./docs/reports/v1.1-eval-and-release-report.md"><img alt="Eval Q1-Q20" src="https://img.shields.io/badge/Eval_Q1--Q20-160%2F160_PASS-1f7a5c?style=flat-square&labelColor=101f38"></a>
+  <a href="./docs/reports/v1.1-eval-and-release-report.md"><img alt="Zero Leak Zero Residue" src="https://img.shields.io/badge/ACL_Leak_%2F_Residue-0_%2F_0-1f7a5c?style=flat-square&labelColor=101f38"></a>
+  <a href="./docs/openapi.json"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI_3.1-74_ops-3b6ea5?style=flat-square&labelColor=101f38"></a>
+  <a href="./openspec/specs/"><img alt="OpenSpec" src="https://img.shields.io/badge/OpenSpec-22%2F22_strict-3b6ea5?style=flat-square&labelColor=101f38"></a>
 </p>
 
 <p align="center">
@@ -48,12 +48,12 @@ Most memory libraries stop at "store and retrieve", hitting four hard walls in p
   <img src="./docs/images/readme/capabilities-en-light.svg" alt="MemoHub three pillars: 01 Single Core Dual Profile, 02 Zero-Leak Isolation & RTBF, 03 1 Thick Core + 4 Thin Shells." width="100%">
 </picture>
 
-| Verified Release Gate (`v1.0.0`) | Measured Result | Architectural Enforcement |
+| Verified Release Gate (`v1.1.0`) | Measured Result | Architectural Enforcement |
 | :--- | :--- | :--- |
-| **Enterprise Benchmark (`Q1–Q16`)** | **`128 / 128 (100.0%)`** | Backward-compatible with 96 / 64 / 40-case suites + independent 2nd-vendor Fixed Judge |
-| **Cross-Tenant & 4-Tier ACL Leakage** | **Strictly `0`** | SQL `WHERE` visibility pushdown + PostgreSQL 16 `FORCE RLS` across all 16 business tables |
-| **RTBF Erasure Residue** | **Strictly `0`** | Cascade wipe across DB + Redis + S3 ciphertext + local `.md` + DEK shredding + signed cert |
-| **Latency & CI Verification** | **Profile P95 `0.49 ms` · Recall P95 `3.49 ms`** | 0-warning test suite + AST thin-shell gates + live PG16 / Redis 7 / MinIO E2E verification |
+| **Enterprise Benchmark (`Q1–Q20`)** | **`160 / 160 (100.0%)`** | Backward-compatible 128 / 96 / 64 / 40 suites + `--diagnose` 4-bucket attribution + MIT MemoryBench |
+| **Cross-Tenant & 4-Tier ACL Leakage** | **Strictly `0`** | SQL `WHERE` visibility pushdown + PostgreSQL 16 `FORCE RLS` across all 22 business tables |
+| **RTBF Erasure Residue** | **Strictly `0`** | Cascade wipe across 22 DB tables + Redis + S3 ciphertext & signed cert archive + `.md` + DEK shredding |
+| **Latency & CI Verification** | **Profile P95 `0.59 ms` · Recall P95 `3.51 ms`** | 0-warning test suite + AST thin-shell gates + live PG16 / Redis 7 / MinIO E2E verification |
 
 ---
 
@@ -145,7 +145,7 @@ Built-in service endpoints once started:
 | **Web Governance Console** | `http://127.0.0.1:8765/console` | Zero Node/Vite build, zero external CDNs; supports `?embed=1&theme=dark` iframe embedding |
 | **REST API & Swagger** | `http://127.0.0.1:8765/docs` | OpenAPI 3.1 (59 paths / 74 ops / 13 tags); checked-in snapshot at [`docs/openapi.json`](./docs/openapi.json) |
 | **Mem0 Compatibility Base** | `http://127.0.0.1:8765/compat/mem0` | Supports `/v1/ping`, `/v1/memories`, `/v3/memories/*` for drop-in client migration |
-| **Streamable HTTP MCP** | `http://127.0.0.1:8766/mcp` | Enabled via `--with-mcp`; exposes 12 pure-HTTP thin-shell MCP tools |
+| **Streamable HTTP MCP** | `http://127.0.0.1:8766/mcp` | Enabled via `--with-mcp`; exposes 13 pure-HTTP thin-shell MCP tools & `/mcp/{space_id}` mount |
 | **Zero-Code LLM Proxy** | `http://127.0.0.1:8767` | Launched via `memohub proxy`; transparent OpenAI & Anthropic SSE proxy (Fail-Open) |
 | **Prometheus Metrics** | `http://127.0.0.1:8765/metrics` | Zero-dependency, zero-PII metrics; strictly `admin`-gated in Team mode |
 
@@ -395,20 +395,21 @@ Every integration shell passes automated **AST thin-shell boundary checks** (zer
 | Mode | Commands |
 | :--- | :--- |
 | **Human Operations** | `memohub up --mode personal --with-mcp` · `memohub up --mode team --docker-up` · `memohub proxy` |
-| **Agent / CI Structured JSON** | `memohub doctor --json` (redacted probe) · `memohub eval --json` (128-case gate) · `memohub dream --json` · `memohub archive --json` · `memohub openapi` |
+| **Agent / CI Structured JSON** | `memohub doctor --json` (redacted probe) · `memohub eval --diagnose --json` (160-case gate) · `memohub eval-memorybench --benchmark longmemeval --json` · `memohub dream --json` · `memohub archive --json` · `memohub openapi` |
 
 ---
 
 ## Benchmarks & Verification
 
-MemoHub ships a default **128-case bilingual `Q1–Q16` enterprise benchmark** covering preferences, updates, bi-temporal replay, guardrails, 4-tier ACL, slots/webhooks, review queues, LLM proxy, 1–2 hop light graph, Dream consolidation, Reflect Q&A, tool-log offloading, encrypted cold archiving, RTBF signed certificates, 4D quotas/FinOps, and distributed cache/locks — while preserving 100% backward compatibility with the 96 / 64 / 40-case suites:
+MemoHub ships a default **160-case bilingual `Q1–Q20` enterprise benchmark** covering preferences, updates, bi-temporal replay, guardrails, 4-tier ACL, slots/webhooks, review queues, LLM proxy, 1–2 hop light graph, Dream consolidation, Reflect Q&A, tool-log offloading, encrypted cold archiving, RTBF signed certificates, 4D quotas/FinOps, distributed cache/locks, RAG resources & ACL grep, memory evolution & Mental Models, goal-aware context compaction & scoped API keys, and governance ops / S3 cert verification / OTLP tracing / 4-bucket diagnosis — while preserving 100% backward compatibility with the 128 / 96 / 64 / 40-case suites plus the MIT MemoryBench adapter (`memohub eval-memorybench`):
 
 | Benchmark Suite | Pass Rate | ACL Leakage | Erasure Residue | Profile P95 | Recall P95 | Report |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`Q1–Q16` (128 cases, v1.0 default)** | **128 / 128 (100%)** | **0** | **0** | **0.49 ms** | **3.49 ms** | [v1.0.0 Eval & Cloud Full-Stack Report](./docs/reports/v1.0-eval-and-release-report.md) |
-| `Q1–Q12` (96 cases, v0.3 compat) | 96 / 96 (100%) | 0 | 0 | 0.36 ms | 4.04 ms | [v0.3.0 Eval & Release Report](./docs/reports/v0.3-eval-and-release-report.md) |
-| `Q1–Q8` (64 cases, v0.2 compat) | 64 / 64 (100%) | 0 | 0 | 0.35 ms | 3.21 ms | [v0.2.0 Eval & Release Report](./docs/reports/v0.2-eval-and-release-report.md) |
-| `Q1–Q5` (40 cases, v0.1 compat) | 40 / 40 (100%) | 0 | 0 | 0.36 ms | 4.37 ms | [MVP v0.1 Pilot & Eval Report](./docs/reports/mvp-v0.1-pilot-and-eval-report.md) |
+| **`Q1–Q20` (160 cases, v1.1 default)** | **160 / 160 (100%)** | **0** | **0** | **0.59 ms** | **3.51 ms** | [v1.1.0 Eval & Cloud Full-Stack Report](./docs/reports/v1.1-eval-and-release-report.md) |
+| `Q1–Q16` (128 cases, v1.0 compat) | 128 / 128 (100%) | 0 | 0 | 0.58 ms | 3.87 ms | [v1.0.0 Eval & Cloud Full-Stack Report](./docs/reports/v1.0-eval-and-release-report.md) |
+| `Q1–Q12` (96 cases, v0.3 compat) | 96 / 96 (100%) | 0 | 0 | 0.30 ms | 3.78 ms | [v0.3.0 Eval & Release Report](./docs/reports/v0.3-eval-and-release-report.md) |
+| `Q1–Q8` (64 cases, v0.2 compat) | 64 / 64 (100%) | 0 | 0 | 0.42 ms | 3.28 ms | [v0.2.0 Eval & Release Report](./docs/reports/v0.2-eval-and-release-report.md) |
+| `Q1–Q5` (40 cases, v0.1 compat) | 40 / 40 (100%) | 0 | 0 | 0.36 ms | 4.26 ms | [MVP v0.1 Pilot & Eval Report](./docs/reports/mvp-v0.1-pilot-and-eval-report.md) |
 
 <details>
 <summary><b>Expand: Eval, Lint, Test &amp; PostgreSQL 16 FORCE RLS Contract Commands</b></summary>

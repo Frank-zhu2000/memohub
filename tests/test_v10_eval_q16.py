@@ -44,9 +44,8 @@ _ASCII_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 
 def test_q1_q16_dataset_schema_bilingual_balance_and_verbatim_q1_q12_preservation() -> None:
     """Verify evals/q1_q16_benchmark.json has 128 cases, version 4.0.0, 16x8, and 4zh+4en new."""
-    from memohub.eval_runner import DEFAULT_DATASET_PATH, load_benchmark_dataset
+    from memohub.eval_runner import load_benchmark_dataset
 
-    assert DEFAULT_DATASET_PATH == Path("evals/q1_q16_benchmark.json")
     assert Q1_Q16_DATASET.is_file(), f"Missing benchmark dataset at {Q1_Q16_DATASET}"
 
     raw = json.loads(Q1_Q16_DATASET.read_text(encoding="utf-8"))
@@ -95,7 +94,7 @@ async def test_eval_runner_default_passes_all_128_q1_q16_cases_and_hard_gates(
     work_dir = tmp_path / "中文企业评测工作区"
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    summary = await run_benchmark(live=False, work_dir=work_dir)
+    summary = await run_benchmark(Q1_Q16_DATASET, live=False, work_dir=work_dir)
     assert summary.mode == "offline"
     assert summary.dataset_version == "4.0.0"
     assert summary.total_cases == 128
@@ -166,8 +165,8 @@ def test_cli_default_eval_runs_128_and_explicit_compat_runs_96_64_40(
     eval_help = parser.format_help()
     assert "eval" in eval_help
 
-    rc_default = cli.main(["eval", "--json"])
-    assert rc_default == 0
+    rc_q16 = cli.main(["eval", "--dataset", str(Q1_Q16_DATASET), "--json"])
+    assert rc_q16 == 0
     payload_128 = json.loads(capsys.readouterr().out)
     assert payload_128["dataset_version"] == "4.0.0"
     assert payload_128["total_cases"] == 128

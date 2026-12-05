@@ -1,0 +1,39 @@
+[
+  {
+    "sample_id": "locomo_sample_01",
+    "conversation": {
+      "session_1_date_time": "2026-05-01T10:00:00Z",
+      "session_1": [
+        {
+          "speaker": "Alice",
+          "text": "I moved our weekly release sync to Thursdays at 14:00 UTC."
+        },
+        {
+          "speaker": "Bob",
+          "text": "Sounds good, I will update the Helm chart values before Thursday."
+        }
+      ],
+      "session_2_date_time": "2026-05-08T10:00:00Z",
+      "session_2": [
+        {
+          "speaker": "Alice",
+          "text": "Our Redis cache TTL is tuned to 120 seconds for profile fast-path reads."
+        }
+      ]
+    },
+    "qa": [
+      {
+        "question_id": "locomo_01_q1",
+        "category": "single_hop",
+        "question": "When is the weekly release sync scheduled?",
+        "answer": "Thursdays at 14:00 UTC"
+      },
+      {
+        "question_id": "locomo_01_q2",
+        "category": "multi_hop",
+        "question": "What is the Redis cache TTL configured for profile fast-path reads?",
+        "answer": "120 seconds"
+      }
+    ]
+  }
+]

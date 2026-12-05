@@ -32,13 +32,13 @@ MemoHub 是面向 **多 Harness × 个人日常 × 团队协作 × 企业 Agent 
 6. **协议合规红线**
    - 仅净室借鉴 `OpenViking` 虚拟目录分层理念，**严禁复制任何 AGPL 代码**。
    - 严禁引入 `memt-1.0`（PolyForm NC）任何代码。
-7. **版本范围红线（v0.1 / v0.2 / v0.3 已完成，v1.0 已激活）**
-   - **实线已完成（v0.1.0 & v0.2.0 & v0.3.0）**：双模存储、写入守卫、DB-backed `Per-User Buffer` 批抽 + MD5 去重 + UUID→整数映射、双时间轴 `as_of`、双层 User Profile 快路径、向量+中文 BM25 RRF 混合召回、`mem://` L0-L2 & MD 投影、四档 ACL/溯源/级联删除、MCP+Skill、Claude Code Hook、`/compat/mem0`、结构化槽位 `memory_slot` + 业务事件适配器、团队审批流 `review_queue` + 一键撤回、轻量零代码 `LLM Proxy`、多 Harness 原生薄壳、关系型 1–2 跳轻图 `entities` & `memory_links` + 可选云端 Rerank、同可见性桶 `L2_observation` + Dream 整理 + PG `FOR SHARE`、`Reflect` 逐层下钻问答 + `memory_reflect`、超长工具日志符号化卸载 `refs/*.md` + Mermaid 轻图视图、96 题 Q1–Q12 评测与独立固定 Judge。
-   - **v1.0 企业级范围（已激活，M1–M4）**：
-     - **M1（`v10-m1-redis-s3-tiering`）**：同核可插拔 Redis 热缓存与分布式锁（`MEMOHUB_ENABLE_REDIS`，Personal 默认进程内零外置依赖）+ `KmsProvider` 信封加密主体密钥底座（`subject_keys`，内置 `LocalMasterKeyProvider` + 可插拔 HTTP Cloud KMS）+ S3/MinIO/COS 兼容对象存储 `AES-256-GCM` 密文冷归档与 L2 / `refs/*.md` 透明解密回填（`MEMOHUB_ENABLE_ARCHIVE`，DB 保持唯一真相源，缺配置抛 `ConfigurationError`）+ `docker-compose.yml` `enterprise` profile。
-     - **M2（`v10-m2-crypto-erasure-cert`）**：被遗忘权 `dry_run` 零副作用影响预演 + 全链路擦除（DB 全表 + Redis 热键 + S3 密文对象 + Personal `.md` + 主体 `DEK` 密文覆写归零销毁 Crypto-Shredding）+ 独立零残留回扫校验器 + `HMAC-SHA256` 防篡改签名 `DeletionCertificate`（`erasure_requests` 仅落 `subject_id_hash`，零明文主体 PII 残留）+ MCP 薄壳工具扩展。
-     - **M3（`v10-m3-quotas-cost-and-helm`）**：租户配额治理（`tenant_quotas`：QPS、月度 Token 预算、活跃记忆数与存储字节实时硬拦截返 HTTP `429` + `Retry-After`）+ 五类模型操作细粒度 Token/成本台账（`usage_ledger`：`extract`/`consolidate`/`reflect`/`embed`/`rerank`，仅租户 `admin` 可读写）+ 受鉴权保护的零依赖 `/metrics` Prometheus 端点 + 零外部 subchart 依赖的生产级 `charts/memohub/` Helm Chart。
-     - **M4（`v10-m4-web-console-and-release`）**：FastAPI `/console` 原生托管零构建依赖「第 4 薄壳」轻量 Web 治理控制台（覆盖空间/检索与 Reflect、审批队列、槽位与四档 ACL、实体轻图、被遗忘权 `dry_run` 与证书核验、租户配额与成本看板 6 大模块 + `?embed=1` 宿主嵌入模式，100% 纯 `/v1/*` REST 调用并纳入薄壳 AST 门禁）+ 128 题 `Q1–Q16` 企业评测基准 + `memohub-cloud` 全栈（PG16 `FORCE RLS` + Redis 7 + MinIO + Helm + Docker）真机验收与 `v1.0.0` 发版。
+7. **版本范围红线（v0.1 / v0.2 / v0.3 / v1.0 / v1.1 已完成）**
+   - **实线已完成（v0.1.0 – v1.0.0）**：双模存储、写入守卫、DB-backed `Per-User Buffer` 批抽 + MD5 去重 + UUID→整数映射、双时间轴 `as_of`、双层 User Profile 快路径、向量+中文 BM25 RRF 混合召回、`mem://` L0-L2 & MD 投影、四档 ACL/溯源/级联删除、MCP+Skill、Claude Code/Cursor/Codex/OpenCode 原生薄壳、`/compat/mem0`、结构化槽位 `memory_slot` + 业务事件适配器、团队审批流 `review_queue` + 一键撤回、轻量零代码 `LLM Proxy`、关系型 1–2 跳轻图 `entities` & `memory_links` + 可选云端 Rerank、同可见性桶 `L2_observation` + Dream 整理 + PG `FOR SHARE`、`Reflect` 逐层下钻问答、超长工具日志符号化卸载 `refs/*.md` + Mermaid 轻图视图、Redis 7 热缓存与分布式锁、KMS 信封加密 + S3/MinIO 密文冷归档、RTBF `dry_run` + DEK Crypto-Shredding + `HMAC-SHA256` 签名证书、四维配额与五类成本台账 + `/metrics` + Helm Chart、零构建 `/console` 第 4 薄壳与 128 题 `Q1–Q16` 基准。
+   - **实线已完成（v1.1.0，M1–M4，22 张 PG `FORCE RLS` 表 / 86 个仓储方法 / 13 个 MCP 工具 / 59 路径 74 操作）**：
+     - **M1（`v11-m1-rag-grep-and-recall-quality`）**：`task_type=rag_only` 资源切块与多标签、ACL 受控 `POST /v1/uri/grep`（含 ReDoS 防护）、零 LLM 意图与相对时间窗路由、`session_id` 去重与前缀差分、`memohub-bash` 跨平台虚拟文件 CLI、`memory_grep`。
+     - **M2（`v11-m2-memory-evolution-and-mental-models`）**：混合双时间轴临时记忆过期、Dream 四动作演化 + `procedure` 轨道 + `:feedback` 调权、溯源级联撤回（`:invalidate` / `:forget`）、零 LLM 缓存心智模型（`/mental-models`）、实体别名与 `MEMOHUB_DECISION_MODEL_*`。
+     - **M3（`v11-m3-compaction-console-ops-and-otel`）**：目标导向 `compact-context` + `memory_compact_context`、`/mcp/{space_id}` 挂载、空间级 API Key（`mh_sk_`）、人工编辑/回滚/批量重抽（+ `/console` 运维台）、S3 删除证明归档核验、零开销零 PII OTLP/Langfuse 追踪。
+     - **M4（`v11-m4-benchmarks-diagnoser-and-release`）**：MIT MemoryBench 适配器（`eval-memorybench`）、四桶确定性失败归因诊断器（`eval --diagnose`）、160 题双语 `Q1–Q20` 默认基准、PyPI OIDC 发布流与 `v1.1.0` 发版验收。
 8. **同级只读参考库查阅原则**
    - 父目录 `..\` 下存放的参考源码库仅作只读参考，**必须按文件名/主题定点精准查阅，严禁全量递归扫描**，严禁修改父目录中任何非 `memohub` 文件。
 

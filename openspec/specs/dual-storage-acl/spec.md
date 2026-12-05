@@ -125,3 +125,11 @@
 #### Scenario: 过期临时事件退出默认查询但历史 as_of 回放仍可见
 - **WHEN** 写入一条 `valid_from = T0`、`valid_to = T1`（`T1 < now`）且 `status = 'active'` 的临时事件
 - **THEN** 默认查询（`as_of=None`）MUST 不返回该事件，而 `as_of` 位于 `[T0, T1)` 的历史回放 MUST 精确返回该事件
+
+### Requirement: Symmetric Scoped API Keys Table With PG16 FORCE RLS And 22-Table Zero-Residue Erasure
+SQLite and PostgreSQL SHALL both apply `010_v11_scoped_keys.sql` adding `scoped_api_keys` with PostgreSQL `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY` (`22` total tenant-isolated RLS tables, `86` symmetric `StorageRepository` abstract methods). `preview_subject_erasure`, `cascade_erase_subject`, and `verify_subject_erasure_residue` SHALL cover `scoped_api_keys` rows created by the target subject so zero subject residue remains across all 22 tables.
+
+#### Scenario: Cross-tenant scoped key lookup is blocked by PostgreSQL FORCE RLS
+- **WHEN** tenant A creates a scoped API key in PostgreSQL under non-superuser `NOBYPASSRLS`
+- **THEN** querying `scoped_api_keys` with `app.tenant_id` set to tenant B MUST return zero rows
+- **AND** `cascade_erase_subject` for the creator MUST leave zero residue in `scoped_api_keys`.

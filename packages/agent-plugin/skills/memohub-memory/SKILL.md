@@ -40,6 +40,10 @@ description: Use MemoHub MCP tools for persistent personal and team memory: fast
 - `fact_types` (`list[str] | None`): 按事实类型过滤，枚举值包括 `world`、`experience`、`preference`、`procedure`。
 - `visibilities` (`list[str] | None`): 限定可见性范围列表（如 `["private", "team"]`）。
 - `min_confidence` (`float | None`): 最低置信度阈值（`0.0 ~ 1.0`）。
+- `search_mode` (`str`, 默认 `"memories"`): 召回模式，可选 `"memories"`（仅个人/团队记忆）、`"resources"`（仅 `rag_only` 文档切块）或 `"hybrid"`（记忆与文档切块同查融合）。
+- `tags` (`list[str] | None`): 按实体/资源标签在 SQL 层精准过滤（规范化小写标签列表）。
+- `session_id` (`str | None`): 会话标识；开启跨轮自动去重，严格绑定调用者 `caller_scope` 防止串读。
+- `max_per_source` (`int | None`): 单来源（`source_id` / `resource_id`）最大占位上限，防止长文档垄断 Top-K。
 
 ### 2.3 `memory_retain` — 显式沉淀持久化记忆
 将规范、偏好、决策或故障复盘写入 `L0` 原文区（同步经 WriteGuard 检测并立即返回 `202` `operation_id`，后台队列抽取事实）。
@@ -50,6 +54,9 @@ description: Use MemoHub MCP tools for persistent personal and team memory: fast
 - `uri_hint` (`str | None`): 目标空间下的**完整且唯一** `mem://` 路径（例如 `mem://personal/owner/memories/decisions/arch-2026.md` 或 `mem://team/alpha/conventions/uv-policy.md`）；若留空则由 MemoHub 自动生成 `mem://personal/{subject_id}/memories/{subpath}/{memory_id}.md` 或 `mem://team/{space_slug}/{subpath}/{memory_id}.md`（避免传入不带空间前缀或缺少唯一 `.md` 文件名的短路径以免发生 URI 冲突）。
 - `kind` (`str`, 默认 `"conversation"`): 源记录类型（如 `conversation`、`note`、`decision`）。
 - `subject_id` (`str | None`): 归属主体 ID。
+- `task_type` (`str`, 默认 `"memory"`): 写入轨道，可选 `"memory"`（异步抽取 L1 事实）或 `"rag_only"`（跳过 LLM 抽事实，按标题/代码围栏分块 + 商用 Embedding 入文档资源库）。
+- `tags` (`list[str] | None`): 附带的受控实体/资源标签（最多 5 个规范化小写标签，长度 1..64）。
+- `external_ref` (`str | None`): 外部会话或文档幂等引用键；同 `external_ref` 连续提交增长型会话全文时自动触发前缀 Diff，仅抽取尾部新增增量。
 
 ### 2.4 `memory_browse` — `mem://` 虚拟目录渐进读取
 按 `L0 -> L1 -> L2` 三层渐进式浏览记忆树，大幅降低无关上下文的 Token 消耗。
@@ -123,6 +130,17 @@ description: Use MemoHub MCP tools for persistent personal and team memory: fast
 - `verify` (`bool`, 默认 `false`): 为 `true` 时调用 `POST /v1/erasure-requests/{request_id}:verify` 执行 `HMAC-SHA256` 签名、摘要与列一致性防篡改核验（返回 `valid`、`tampered`、`verified_zero_residue`；要求必须提供非空 `request_id`）。
 - `space_id` (`str | None`): 仅列表模式（`request_id` 留空）生效，按空间 ID 过滤历史删除证明。
 - `limit` (`int`, 默认 `20`): 仅列表模式生效，最大返回条数。
+
+### 2.12 `memory_grep` — 强 ACL/RLS 精确子串与正则检索（带 ReDoS 护栏）
+在 `mem://` 指定前缀下对已授权的记忆条目、`rag_only` 文档切块、`refs/*.md` 卸载日志与结构化槽位执行精确子串或正则检索，返回精确 1-based 行号与上下文片段（全程 SQL ACL 与 PG `FORCE RLS` 下推，越权泄露严格为 `0`，内置长度与嵌套量词 ReDoS 护栏）。
+- `pattern` (`str`, 必填): 精确子串或正则表达式（最长 256 字符；灾难性回溯正则将被拒绝返回 422）。
+- `space_id` (`str | None`): 目标空间 ID，默认取 `MEMOHUB_SPACE_ID`。
+- `uri_prefix` (`str`, 默认 `"mem://"`): 限定搜索的 `mem://` 路径前缀（自动拦截 `..` 路径穿越）。
+- `regex` (`bool`, 默认 `false`): 为 `false` 时执行安全子串匹配；为 `true` 时执行正则匹配。
+- `case_sensitive` (`bool`, 默认 `false`): 是否区分大小写。
+- `as_of` (`str | None`): ISO-8601 双时间轴历史时间点。
+- `include_kinds` (`list[str] | None`): 限定搜索对象类型，可选 `memory`、`resource`、`ref`、`slot` 子集。
+- `limit` (`int`, 默认 `50`): 最大返回命中条数（1–500）。
 
 ---
 

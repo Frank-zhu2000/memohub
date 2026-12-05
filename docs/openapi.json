@@ -1144,6 +1144,172 @@
         "title": "GraphQueryResponse",
         "type": "object"
       },
+      "GrepMatch": {
+        "properties": {
+          "end_line": {
+            "title": "End Line",
+            "type": "integer"
+          },
+          "heading_breadcrumb": {
+            "default": "",
+            "title": "Heading Breadcrumb",
+            "type": "string"
+          },
+          "item_id": {
+            "title": "Item Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "memory",
+              "resource",
+              "ref",
+              "slot"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "match_count": {
+            "default": 1,
+            "title": "Match Count",
+            "type": "integer"
+          },
+          "snippet": {
+            "title": "Snippet",
+            "type": "string"
+          },
+          "start_line": {
+            "title": "Start Line",
+            "type": "integer"
+          },
+          "uri": {
+            "title": "Uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "uri",
+          "kind",
+          "item_id",
+          "start_line",
+          "end_line",
+          "snippet"
+        ],
+        "title": "GrepMatch",
+        "type": "object"
+      },
+      "GrepRequest": {
+        "properties": {
+          "as_of": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "As Of"
+          },
+          "case_sensitive": {
+            "default": false,
+            "title": "Case Sensitive",
+            "type": "boolean"
+          },
+          "include_kinds": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "memory",
+                    "resource",
+                    "ref",
+                    "slot"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Include Kinds"
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 500.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "max_scan_items": {
+            "default": 2000,
+            "maximum": 10000.0,
+            "minimum": 1.0,
+            "title": "Max Scan Items",
+            "type": "integer"
+          },
+          "pattern": {
+            "title": "Pattern",
+            "type": "string"
+          },
+          "regex": {
+            "default": false,
+            "title": "Regex",
+            "type": "boolean"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          },
+          "uri_prefix": {
+            "default": "mem://",
+            "title": "Uri Prefix",
+            "type": "string"
+          }
+        },
+        "required": [
+          "space_id",
+          "pattern"
+        ],
+        "title": "GrepRequest",
+        "type": "object"
+      },
+      "GrepResponse": {
+        "properties": {
+          "latency_ms": {
+            "default": 0.0,
+            "title": "Latency Ms",
+            "type": "number"
+          },
+          "matches": {
+            "items": {
+              "$ref": "#/components/schemas/GrepMatch"
+            },
+            "title": "Matches",
+            "type": "array"
+          },
+          "scanned_items": {
+            "default": 0,
+            "title": "Scanned Items",
+            "type": "integer"
+          },
+          "total_matches": {
+            "default": 0,
+            "title": "Total Matches",
+            "type": "integer"
+          },
+          "truncated": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "title": "GrepResponse",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -2268,6 +2434,193 @@
         "title": "MemoryLink",
         "type": "object"
       },
+      "MemoryResource": {
+        "description": "Standalone RAG document resource stored outside memory_items (with v1.2 extension cols).",
+        "properties": {
+          "agent_id": {
+            "default": "default",
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "attachment_uri": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attachment Uri"
+          },
+          "char_count": {
+            "default": 0,
+            "title": "Char Count",
+            "type": "integer"
+          },
+          "chunk_count": {
+            "default": 0,
+            "title": "Chunk Count",
+            "type": "integer"
+          },
+          "content": {
+            "default": "",
+            "title": "Content",
+            "type": "string"
+          },
+          "content_hash": {
+            "title": "Content Hash",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "deleted_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deleted At"
+          },
+          "external_etag": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "External Etag"
+          },
+          "external_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "External Ref"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "line_count": {
+            "default": 0,
+            "title": "Line Count",
+            "type": "integer"
+          },
+          "matched_guard_rules": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Matched Guard Rules",
+            "type": "array"
+          },
+          "media_type": {
+            "default": "text/markdown",
+            "title": "Media Type",
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "title": "Metadata",
+            "type": "object"
+          },
+          "outline_l1": {
+            "default": "",
+            "title": "Outline L1",
+            "type": "string"
+          },
+          "pii_redacted": {
+            "default": false,
+            "title": "Pii Redacted",
+            "type": "boolean"
+          },
+          "source_connector": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Connector"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          },
+          "status": {
+            "default": "active",
+            "enum": [
+              "active",
+              "deleted"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "subject_id": {
+            "title": "Subject Id",
+            "type": "string"
+          },
+          "summary_l0": {
+            "default": "",
+            "title": "Summary L0",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
+          "tenant_id": {
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "title": {
+            "default": "",
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "uri_path": {
+            "title": "Uri Path",
+            "type": "string"
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/Visibility",
+            "default": "private"
+          }
+        },
+        "required": [
+          "id",
+          "tenant_id",
+          "space_id",
+          "subject_id",
+          "uri_path",
+          "content_hash"
+        ],
+        "title": "MemoryResource",
+        "type": "object"
+      },
       "MemoryRevision": {
         "properties": {
           "action": {
@@ -2596,6 +2949,46 @@
         "title": "MemoryStatus",
         "type": "string"
       },
+      "ParsedTimeWindow": {
+        "properties": {
+          "end": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End"
+          },
+          "label": {
+            "default": "",
+            "title": "Label",
+            "type": "string"
+          },
+          "matched_phrase": {
+            "default": "",
+            "title": "Matched Phrase",
+            "type": "string"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start"
+          }
+        },
+        "title": "ParsedTimeWindow",
+        "type": "object"
+      },
       "PostScanVerificationResult": {
         "description": "Independent post-erasure zero-residue scan report across all storage layers.",
         "properties": {
@@ -2668,6 +3061,44 @@
           }
         },
         "title": "ProfileUpdateRequest",
+        "type": "object"
+      },
+      "QueryIntentRoute": {
+        "properties": {
+          "explicit_as_of_override": {
+            "default": false,
+            "title": "Explicit As Of Override",
+            "type": "boolean"
+          },
+          "intent": {
+            "default": "memory_lookup",
+            "enum": [
+              "chitchat",
+              "exact_slot",
+              "resource_lookup",
+              "memory_lookup",
+              "hybrid"
+            ],
+            "title": "Intent",
+            "type": "string"
+          },
+          "reason": {
+            "default": "",
+            "title": "Reason",
+            "type": "string"
+          },
+          "short_circuited": {
+            "default": false,
+            "title": "Short Circuited",
+            "type": "boolean"
+          },
+          "time_window_applied": {
+            "default": false,
+            "title": "Time Window Applied",
+            "type": "boolean"
+          }
+        },
+        "title": "QueryIntentRoute",
         "type": "object"
       },
       "QuotaExceededErrorResponse": {
@@ -2761,6 +3192,20 @@
             ],
             "title": "Min Confidence"
           },
+          "tags": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tags"
+          },
           "user_id": {
             "anyOf": [
               {
@@ -2809,6 +3254,11 @@
             "title": "Budget Tokens",
             "type": "integer"
           },
+          "enable_intent_short_circuit": {
+            "default": false,
+            "title": "Enable Intent Short Circuit",
+            "type": "boolean"
+          },
           "enable_rerank": {
             "anyOf": [
               {
@@ -2819,6 +3269,13 @@
               }
             ],
             "title": "Enable Rerank"
+          },
+          "exclude_memory_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Exclude Memory Ids",
+            "type": "array"
           },
           "filters": {
             "anyOf": [
@@ -2847,9 +3304,43 @@
             "title": "Include Slots",
             "type": "boolean"
           },
+          "max_per_source": {
+            "anyOf": [
+              {
+                "maximum": 100.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Per Source"
+          },
           "query": {
             "title": "Query",
             "type": "string"
+          },
+          "search_mode": {
+            "default": "memories",
+            "enum": [
+              "memories",
+              "resources",
+              "hybrid"
+            ],
+            "title": "Search Mode",
+            "type": "string"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
           },
           "subject_id": {
             "anyOf": [
@@ -2897,6 +3388,16 @@
             "title": "Graph Expanded Count",
             "type": "integer"
           },
+          "intent_route": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueryIntentRoute"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/MemoryItem"
@@ -2908,6 +3409,16 @@
             "default": 0.0,
             "title": "Latency Ms",
             "type": "number"
+          },
+          "parsed_time_window": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ParsedTimeWindow"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "profile": {
             "anyOf": [
@@ -2923,6 +3434,18 @@
             "default": false,
             "title": "Reranked",
             "type": "boolean"
+          },
+          "resource_chunks": {
+            "items": {
+              "$ref": "#/components/schemas/ResourceChunk"
+            },
+            "title": "Resource Chunks",
+            "type": "array"
+          },
+          "session_dedup_excluded_count": {
+            "default": 0,
+            "title": "Session Dedup Excluded Count",
+            "type": "integer"
           },
           "slots": {
             "items": {
@@ -3220,15 +3743,182 @@
         "title": "ReflectResponse",
         "type": "object"
       },
+      "ResourceChunk": {
+        "description": "Line-numbered Markdown/text chunk belonging to a MemoryResource.",
+        "properties": {
+          "agent_id": {
+            "default": "default",
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "chunk_index": {
+            "default": 0,
+            "title": "Chunk Index",
+            "type": "integer"
+          },
+          "content_hash": {
+            "default": "",
+            "title": "Content Hash",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "end_line": {
+            "default": 1,
+            "title": "End Line",
+            "type": "integer"
+          },
+          "fts_tokens": {
+            "default": "",
+            "title": "Fts Tokens",
+            "type": "string"
+          },
+          "heading_breadcrumb": {
+            "default": "",
+            "title": "Heading Breadcrumb",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "resource_id": {
+            "title": "Resource Id",
+            "type": "string"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          },
+          "start_line": {
+            "default": 1,
+            "title": "Start Line",
+            "type": "integer"
+          },
+          "subject_id": {
+            "title": "Subject Id",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
+          "tenant_id": {
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "uri_path": {
+            "title": "Uri Path",
+            "type": "string"
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/Visibility",
+            "default": "private"
+          }
+        },
+        "required": [
+          "id",
+          "tenant_id",
+          "space_id",
+          "resource_id",
+          "subject_id",
+          "uri_path",
+          "text"
+        ],
+        "title": "ResourceChunk",
+        "type": "object"
+      },
+      "ResourceDeleteResponse": {
+        "properties": {
+          "deleted": {
+            "default": false,
+            "title": "Deleted",
+            "type": "boolean"
+          },
+          "deleted_chunks": {
+            "default": 0,
+            "title": "Deleted Chunks",
+            "type": "integer"
+          },
+          "deleted_tags": {
+            "default": 0,
+            "title": "Deleted Tags",
+            "type": "integer"
+          },
+          "resource_id": {
+            "title": "Resource Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "resource_id"
+        ],
+        "title": "ResourceDeleteResponse",
+        "type": "object"
+      },
+      "ResourceListResponse": {
+        "properties": {
+          "limit": {
+            "default": 50,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "title": "Offset",
+            "type": "integer"
+          },
+          "resources": {
+            "items": {
+              "$ref": "#/components/schemas/MemoryResource"
+            },
+            "title": "Resources",
+            "type": "array"
+          },
+          "total": {
+            "default": 0,
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "title": "ResourceListResponse",
+        "type": "object"
+      },
       "RetainRequest": {
         "properties": {
           "content": {
             "title": "Content",
             "type": "string"
           },
+          "external_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "External Ref"
+          },
           "kind": {
             "default": "conversation",
             "title": "Kind",
+            "type": "string"
+          },
+          "media_type": {
+            "default": "text/markdown",
+            "title": "Media Type",
             "type": "string"
           },
           "metadata": {
@@ -3259,6 +3949,33 @@
             ],
             "title": "Subject Id"
           },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
+          "task_type": {
+            "default": "memory",
+            "enum": [
+              "memory",
+              "rag_only"
+            ],
+            "title": "Task Type",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
           "uri_hint": {
             "anyOf": [
               {
@@ -3283,6 +4000,11 @@
       },
       "RetainResponse": {
         "properties": {
+          "chunk_count": {
+            "default": 0,
+            "title": "Chunk Count",
+            "type": "integer"
+          },
           "deduplicated": {
             "default": false,
             "title": "Deduplicated",
@@ -3304,6 +4026,33 @@
             "title": "Pii Redacted",
             "type": "boolean"
           },
+          "prefix_diff_applied": {
+            "default": false,
+            "title": "Prefix Diff Applied",
+            "type": "boolean"
+          },
+          "prefix_parent_source_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefix Parent Source Id"
+          },
+          "resource_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resource Id"
+          },
           "source_id": {
             "title": "Source Id",
             "type": "string"
@@ -3311,6 +4060,22 @@
           "status": {
             "default": "accepted",
             "title": "Status",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
+          "task_type": {
+            "default": "memory",
+            "enum": [
+              "memory",
+              "rag_only"
+            ],
+            "title": "Task Type",
             "type": "string"
           }
         },
@@ -3847,6 +4612,62 @@
           "owner_id"
         ],
         "title": "SpaceRecord",
+        "type": "object"
+      },
+      "TagCountItem": {
+        "properties": {
+          "count": {
+            "default": 0,
+            "title": "Count",
+            "type": "integer"
+          },
+          "memory_count": {
+            "default": 0,
+            "title": "Memory Count",
+            "type": "integer"
+          },
+          "resource_count": {
+            "default": 0,
+            "title": "Resource Count",
+            "type": "integer"
+          },
+          "tag": {
+            "title": "Tag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tag"
+        ],
+        "title": "TagCountItem",
+        "type": "object"
+      },
+      "TagListResponse": {
+        "properties": {
+          "limit": {
+            "default": 50,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "title": "Offset",
+            "type": "integer"
+          },
+          "tags": {
+            "items": {
+              "$ref": "#/components/schemas/TagCountItem"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
+          "total": {
+            "default": 0,
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "title": "TagListResponse",
         "type": "object"
       },
       "TenantQuotaRecord": {
@@ -8533,6 +9354,436 @@
         ]
       }
     },
+    "/v1/spaces/{space_id}/resources": {
+      "get": {
+        "description": "Enumerate `rag_only` document resources visible to the caller in `space_id` via SQL-pushed 4-tier ACL with optional `uri_prefix`, `tag`, `as_of`, and pagination.",
+        "operationId": "list_resources_v1_spaces__space_id__resources_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "uri_prefix",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Uri Prefix"
+            }
+          },
+          {
+            "in": "query",
+            "name": "tag",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tag"
+            }
+          },
+          {
+            "in": "query",
+            "name": "as_of",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "As Of"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List authorized RAG document resources in a space",
+        "tags": [
+          "memory-core"
+        ]
+      }
+    },
+    "/v1/spaces/{space_id}/resources/{resource_id}": {
+      "delete": {
+        "description": "Enforce 4-tier write/delete ACL (owner-only for `private`) and atomically remove the resource, all `resource_chunks`, vector/FTS indexes, and associated `memory_tags`.",
+        "operationId": "delete_resource_v1_spaces__space_id__resources__resource_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "resource_id",
+            "required": true,
+            "schema": {
+              "title": "Resource Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceDeleteResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target memory item not found or invisible under caller ACL."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Delete a RAG document resource and its chunks/tags",
+        "tags": [
+          "memory-core"
+        ]
+      },
+      "get": {
+        "description": "Fetch a single active `MemoryResource` by `resource_id` enforcing tenant isolation and four-tier SQL ACL (unauthorized or missing resources return HTTP 404).",
+        "operationId": "get_resource_v1_spaces__space_id__resources__resource_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "resource_id",
+            "required": true,
+            "schema": {
+              "title": "Resource Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryResource"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target memory item not found or invisible under caller ACL."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Get a single authorized RAG document resource",
+        "tags": [
+          "memory-core"
+        ]
+      }
+    },
     "/v1/spaces/{space_id}/retain": {
       "post": {
         "description": "Run synchronous WriteGuard PII redaction and prompt-injection checks, persist the L0 source with MD5 deduplication, and enqueue it in the DB-backed per-user extraction buffer.",
@@ -10338,6 +11589,149 @@
         ]
       }
     },
+    "/v1/spaces/{space_id}/tags": {
+      "get": {
+        "description": "Aggregate distinct normalized lowercase tags visible to the caller across active `memory_items` and `memory_resources` in `space_id` with optional prefix & pagination.",
+        "operationId": "list_space_tags_v1_spaces__space_id__tags_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "prefix",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Prefix"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List ACL-scoped entity and resource tags in a space",
+        "tags": [
+          "memory-core"
+        ]
+      }
+    },
     "/v1/subjects/{subject_id}/erasure": {
       "delete": {
         "description": "Transactionally erase all L0 sources, L1 facts, vector rows, FTS entries, provenance, revisions, dual-layer profile, cold archive blobs, subject DEKs, and Personal Markdown files for `subject_id`. Pass `dry_run=true` for a read-only zero-side-effect preview.",
@@ -11052,6 +12446,121 @@
         "summary": "Query multi-dimensional tenant token and USD cost ledger",
         "tags": [
           "governance"
+        ]
+      }
+    },
+    "/v1/uri/grep": {
+      "post": {
+        "description": "Search authorized `memory_items`, `resource_chunks`, `refs/*.md`, and `memory_slots` under `uri_prefix` using SQL-pushed 4-tier ACL, PG `FORCE RLS`, static ReDoS guards, and time-bounded line scanning with exact 1-based line numbers.",
+        "operationId": "grep_uri_v1_uri_grep_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrepRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GrepResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Exact or regex grep across ACL-authorized mem:// items",
+        "tags": [
+          "uri"
         ]
       }
     },

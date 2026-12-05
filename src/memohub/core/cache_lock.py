@@ -177,6 +177,29 @@ def build_space_invalidation_pattern(tenant_id: str, space_id: str) -> str:
     return f"mh:v1:t:{_encode_key_part(tenant_id)}:sp:{_encode_key_part(space_id)}:*"
 
 
+def build_session_seen_cache_key(
+    ctx: RequestContext, space_id: str, session_id: str
+) -> str:
+    """Build caller-scope-isolated key for cross-turn recall session deduplication."""
+    caller_scope = compute_caller_cache_scope(ctx)
+    return (
+        f"mh:v1:t:{_encode_key_part(ctx.tenant_id)}"
+        f":sp:{_encode_key_part(space_id)}"
+        f":seen:{caller_scope}"
+        f":sid:{_encode_key_part(session_id)}"
+    )
+
+
+def build_session_seen_invalidation_pattern(
+    tenant_id: str, space_id: str | None
+) -> str:
+    """Build invalidation pattern for session seen keys in one space or across a tenant."""
+    enc_tenant = _encode_key_part(tenant_id)
+    if space_id is None:
+        return f"mh:v1:t:{enc_tenant}:sp:*:seen:*"
+    return f"mh:v1:t:{enc_tenant}:sp:{_encode_key_part(space_id)}:seen:*"
+
+
 def build_lock_key(lock_name: str) -> str:
     """Build percent-encoded Redis key for a distributed lock."""
     return f"mh:v1:lock:{_encode_key_part(lock_name)}"
@@ -297,6 +320,51 @@ class HotCacheBackend(ABC):
     async def invalidate_space(self, tenant_id: str, space_id: str) -> int:
         """Invalidate all cached entries within a tenant space."""
         pattern = build_space_invalidation_pattern(tenant_id, space_id)
+        return await self.delete_pattern(pattern)
+
+    async def get_session_seen_ids(
+        self, ctx: RequestContext, space_id: str, session_id: str
+    ) -> list[str]:
+        """Fetch caller-scope-isolated recently returned IDs for session_id."""
+        cleaned_sid = session_id.strip()
+        if not cleaned_sid:
+            return []
+        key = build_session_seen_cache_key(ctx, space_id, cleaned_sid)
+        payload = await self.get_json(key)
+        if payload is None:
+            return []
+        if not isinstance(payload, list):
+            await self.delete(key)
+            return []
+        return [str(x) for x in payload if isinstance(x, str) and x]
+
+    async def add_session_seen_ids(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        session_id: str,
+        ids: list[str],
+        *,
+        max_ids: int = 500,
+        ttl_s: int = 3600,
+    ) -> list[str]:
+        """Append returned IDs to a bounded caller-scope-isolated session seen set."""
+        cleaned_sid = session_id.strip()
+        if not cleaned_sid or not ids:
+            return []
+        existing = await self.get_session_seen_ids(ctx, space_id, cleaned_sid)
+        merged = list(dict.fromkeys([*existing, *[i for i in ids if i]]))
+        if len(merged) > max_ids:
+            merged = merged[-max_ids:]
+        key = build_session_seen_cache_key(ctx, space_id, cleaned_sid)
+        await self.set_json(key, merged, ttl_s=max(1, int(ttl_s)))
+        return merged
+
+    async def invalidate_session_seen(
+        self, tenant_id: str, space_id: str | None
+    ) -> int:
+        """Invalidate session seen sets for one space or an entire tenant (e.g. on erasure)."""
+        pattern = build_session_seen_invalidation_pattern(tenant_id, space_id)
         return await self.delete_pattern(pattern)
 
     async def get_tenant_quota(self, tenant_id: str) -> dict[str, Any] | None:

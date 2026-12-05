@@ -183,7 +183,7 @@ async def test_mcp_memory_streams_all_five_tools_roundtrip(
 
     try:
         async with _open_mcp_client(mcp_srv) as session:
-            # 1. Exact 11 registered MCP tools
+            # 1. Exact 12 registered MCP tools
             listed = await session.list_tools()
             tool_names = {tool.name for tool in listed.tools}
             assert tool_names == {
@@ -198,6 +198,7 @@ async def test_mcp_memory_streams_all_five_tools_roundtrip(
                 "memory_review_decide",
                 "memory_reflect",
                 "memory_erasure_certificate",
+                "memory_grep",
             }
 
             # 2. memory_retain with Chinese PII redaction + occurred_at
@@ -500,6 +501,7 @@ async def test_mcp_streamable_http_transport_roundtrip(
                     "memory_review_decide",
                     "memory_reflect",
                     "memory_erasure_certificate",
+                    "memory_grep",
                 }
 
                 # 3. JSON-RPC tools/call memory_retain -> flush -> memory_profile
@@ -677,6 +679,7 @@ async def test_mcp_streamable_http_team_bearer_auth_enforcement(
                         "memory_review_decide",
                         "memory_reflect",
                         "memory_erasure_certificate",
+                        "memory_grep",
                     }
 
                     retain_resp = await http_client.post(
@@ -1337,9 +1340,9 @@ async def test_mcp_memory_forget_erasure_and_certificate_http_forwarding() -> No
     mcp_srv = mcp_server_mod.create_mcp_server(cfg, client_factory=client_factory)
 
     async with _open_mcp_client(mcp_srv) as session:
-        # 1. Exact 11 tools and JSON Schema parameter parity
+        # 1. Exact 12 tools and JSON Schema parameter parity
         listed = await session.list_tools()
-        assert len(listed.tools) == 11
+        assert len(listed.tools) == 12
         forget_tool = next(t for t in listed.tools if t.name == "memory_forget")
         assert set(forget_tool.input_schema.get("properties", {}).keys()) == {
             "memory_id",

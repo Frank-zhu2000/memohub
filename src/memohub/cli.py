@@ -1224,14 +1224,35 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument("--json", action="store_true", default=False, dest="as_json")
     eval_parser.add_argument("--output", default=None)
 
+    fs_parser = subparsers.add_parser(
+        "fs",
+        help="Run cross-platform zero-kernel mem:// virtual filesystem commands (ls/tree/cat/grep)",
+        add_help=False,
+    )
+    fs_parser.add_argument("fs_args", nargs=argparse.REMAINDER)
+
+    grep_parser = subparsers.add_parser(
+        "grep",
+        help="Semantic (/recall) or exact/regex (-F/-E/-n -> /v1/uri/grep) search over mem://",
+        add_help=False,
+    )
+    grep_parser.add_argument("grep_args", nargs=argparse.REMAINDER)
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point returning an integer process exit code."""
     _configure_utf8_stdio()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] in {"fs", "grep"}:
+        from memohub.bash_shell import main as bash_shell_main
+
+        if raw_argv[0] == "fs":
+            return bash_shell_main(raw_argv[1:])
+        return bash_shell_main(["grep", *raw_argv[1:]])
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     if args.command == "up":
         return _cmd_up(args)
     if args.command == "proxy":

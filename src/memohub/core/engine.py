@@ -10,7 +10,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 import httpx
@@ -42,10 +42,12 @@ from memohub.core.erasure import (
     sanitize_erasure_reason,
     verify_deletion_certificate,
 )
+from memohub.core.grep_service import execute_grep, validate_grep_pattern
 from memohub.core.guard import WriteGuard
 from memohub.core.kms import KmsProvider, build_kms_provider
 from memohub.core.llm_router import ModelRouter
 from memohub.core.metrics import MetricsRegistry
+from memohub.core.query_router import route_query
 from memohub.core.quota_cost import (
     CapturedModelUsage,
     ModelPricingTable,
@@ -54,8 +56,15 @@ from memohub.core.quota_cost import (
     utc_month_start,
 )
 from memohub.core.quota_cost import estimate_tokens as estimate_usage_tokens
-from memohub.core.recall_assembler import assemble_recall_with_slots, estimate_tokens
+from memohub.core.recall_assembler import (
+    apply_chunk_diversity_cap,
+    apply_source_diversity_cap,
+    assemble_recall_hybrid,
+    assemble_recall_with_slots,
+    estimate_tokens,
+)
 from memohub.core.rerank_client import RerankClient
+from memohub.core.resource_chunker import chunk_markdown_resource
 from memohub.core.slot_service import (
     _validate_subject_id,
     adapt_business_event,
@@ -94,11 +103,14 @@ from memohub.models import (
     FactType,
     GraphNodeSummary,
     GraphQueryResponse,
+    GrepRequest,
+    GrepResponse,
     LinkType,
     MdSyncResponse,
     MemoryItem,
     MemoryLayer,
     MemoryLink,
+    MemoryResource,
     MemoryRevision,
     MemorySlot,
     MemorySource,
@@ -113,6 +125,9 @@ from memohub.models import (
     ReflectRequest,
     ReflectResponse,
     RequestContext,
+    ResourceChunk,
+    ResourceDeleteResponse,
+    ResourceListResponse,
     RetainRequest,
     RetainResponse,
     ReviewItem,
@@ -128,6 +143,7 @@ from memohub.models import (
     SpaceRecord,
     SubjectKeyRecord,
     SubjectKeyStatus,
+    TagListResponse,
     TenantQuotaRecord,
     TenantQuotaUpdateRequest,
     TenantUsageSummaryResponse,
@@ -674,6 +690,142 @@ class MemoHubEngine:
         )
         return await self.dream_worker.run_space(ctx, space_id, req)
 
+    @staticmethod
+    def _build_resource_uri(resource_id: str, uri_hint: str | None) -> str:
+        if uri_hint and uri_hint.strip():
+            raw = uri_hint.strip()
+            norm = UriProjector.normalize_uri(raw)
+            if raw.lower().startswith("mem://"):
+                if norm == "mem://":
+                    return f"mem://resources/{resource_id}.md"
+                if norm.endswith("/"):
+                    return f"{norm}{resource_id}.md"
+                return norm
+            sub = norm[len("mem://") :].lstrip("/")
+            if not sub:
+                return f"mem://resources/{resource_id}.md"
+            if sub.startswith("resources/"):
+                base = f"mem://{sub}"
+            else:
+                base = f"mem://resources/{sub}"
+            return f"{base}{resource_id}.md" if base.endswith("/") else base
+        return f"mem://resources/{resource_id}.md"
+
+    async def _retain_rag_only(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        req: RetainRequest,
+        *,
+        subject: str,
+        space_kind: SpaceKind,
+        default_vis: Visibility,
+    ) -> RetainResponse:
+        await self.enforce_quota(
+            ctx.tenant_id,
+            check_qps=True,
+            check_monthly_tokens=True,
+            check_write_capacity=False,
+            incoming_bytes=len(req.content.encode("utf-8")),
+        )
+        guarded = self.guard.inspect_and_redact(req.content)
+        await self.repo.ensure_space(
+            ctx,
+            SpaceRecord(
+                id=space_id,
+                tenant_id=ctx.tenant_id,
+                kind=space_kind,
+                owner_id=ctx.user_id,
+                default_visibility=default_vis,
+            ),
+        )
+        chunked = chunk_markdown_resource(guarded.sanitized_text, title=req.title)
+        chunk_texts = [c.text for c in chunked.chunks]
+
+        t_emb = time.perf_counter()
+        with capture_model_usage() as captured:
+            embeddings = await self.router.embed(chunk_texts)
+        embed_latency_ms = (time.perf_counter() - t_emb) * 1000.0
+        await self.record_model_usage(
+            tenant_id=ctx.tenant_id,
+            space_id=space_id,
+            operation=UsageOperation.EMBED,
+            captured=list(captured),
+            default_model=self.cfg.embedding_model,
+            fallback_prompt="\n".join(chunk_texts),
+            latency_ms=embed_latency_ms,
+        )
+
+        now = utc_now()
+        operation_id = f"op_{uuid.uuid4().hex[:12]}"
+        resource_id = f"res_{uuid.uuid4().hex[:12]}"
+        uri_path = self._build_resource_uri(resource_id, req.uri_hint)
+        content_hash = hashlib.md5(guarded.sanitized_text.encode("utf-8")).hexdigest()
+        res_metadata = dict(req.metadata)
+        res_metadata["actor_user_id"] = ctx.user_id
+        res_metadata["trust_level"] = guarded.trust_level
+
+        resource = MemoryResource(
+            id=resource_id,
+            tenant_id=ctx.tenant_id,
+            space_id=space_id,
+            subject_id=subject,
+            agent_id=ctx.agent_id,
+            visibility=req.visibility,
+            uri_path=uri_path,
+            title=chunked.title,
+            summary_l0=chunked.summary_l0,
+            outline_l1=chunked.outline_l1,
+            content=guarded.sanitized_text,
+            content_hash=content_hash,
+            char_count=chunked.char_count,
+            line_count=chunked.line_count,
+            chunk_count=len(chunked.chunks),
+            pii_redacted=guarded.redacted,
+            matched_guard_rules=list(guarded.matched_rules),
+            metadata=res_metadata,
+            tags=list(req.tags),
+            media_type=req.media_type,
+            external_ref=(req.external_ref.strip() if req.external_ref else None) or None,
+            created_at=now,
+            updated_at=now,
+        )
+        chunk_models = [
+            ResourceChunk(
+                id=f"chk_{uuid.uuid4().hex[:12]}",
+                tenant_id=ctx.tenant_id,
+                space_id=space_id,
+                resource_id=resource_id,
+                subject_id=subject,
+                agent_id=ctx.agent_id,
+                visibility=req.visibility,
+                uri_path=uri_path,
+                chunk_index=c.chunk_index,
+                heading_breadcrumb=c.heading_breadcrumb,
+                start_line=c.start_line,
+                end_line=c.end_line,
+                text=c.text,
+                content_hash=hashlib.md5(c.text.encode("utf-8")).hexdigest(),
+                created_at=now,
+            )
+            for c in chunked.chunks
+        ]
+        saved_resource, created = await self.repo.save_resource_with_chunks(
+            ctx, resource, chunk_models, embeddings, tags=list(req.tags)
+        )
+        return RetainResponse(
+            operation_id=operation_id,
+            source_id=saved_resource.id,
+            status="completed",
+            pii_redacted=guarded.redacted,
+            deduplicated=not created,
+            matched_rules=list(guarded.matched_rules),
+            task_type="rag_only",
+            resource_id=saved_resource.id,
+            chunk_count=saved_resource.chunk_count,
+            tags=list(req.tags) if req.tags else list(saved_resource.tags),
+        )
+
     async def retain(
         self, ctx: RequestContext, space_id: str, req: RetainRequest
     ) -> RetainResponse:
@@ -687,6 +839,16 @@ class MemoHubEngine:
             raise PermissionError("Personal space retain requires subject_id == caller user_id")
         if req.visibility == Visibility.PRIVATE and subject != ctx.user_id:
             raise PermissionError("PRIVATE visibility requires subject_id == caller user_id")
+
+        if req.task_type == "rag_only":
+            return await self._retain_rag_only(
+                ctx,
+                space_id,
+                req,
+                subject=subject,
+                space_kind=space_kind,
+                default_vis=default_vis,
+            )
 
         await self.enforce_quota(
             ctx.tenant_id,
@@ -716,7 +878,14 @@ class MemoHubEngine:
 
         operation_id = f"op_{uuid.uuid4().hex[:12]}"
         source_id = f"src_{uuid.uuid4().hex[:12]}"
-        content_hash = hashlib.md5(guarded.sanitized_text.encode("utf-8")).hexdigest()
+        full_sanitized = guarded.sanitized_text
+        full_hash = hashlib.md5(full_sanitized.encode("utf-8")).hexdigest()
+        effective_text = full_sanitized
+        stored_external_ref: str | None = None
+        prefix_diff_applied = False
+        prefix_parent_source_id: str | None = None
+        source_created_at = utc_now()
+
         source_metadata = dict(req.metadata)
         source_metadata.pop("offloaded", None)
         source_metadata.pop("offload_uri", None)
@@ -726,8 +895,62 @@ class MemoHubEngine:
         source_metadata.pop("archive_key_id", None)
         source_metadata["actor_user_id"] = ctx.user_id
         source_metadata["actor_roles"] = list(ctx.roles)
+        if req.tags:
+            source_metadata["tags"] = list(req.tags)
+
+        ext_ref = req.external_ref.strip() if req.external_ref else ""
+        if ext_ref:
+            prev = await self.repo.get_latest_source_for_external_ref(
+                ctx, space_id, subject, ext_ref
+            )
+            if prev is not None:
+                prev_full_text = str(prev.metadata.get("prefix_full_text") or prev.content)
+                prev_full_hash = str(prev.metadata.get("prefix_full_hash") or prev.content_hash)
+                if full_hash == prev_full_hash or full_sanitized == prev_full_text:
+                    return RetainResponse(
+                        operation_id=prev.operation_id or operation_id,
+                        source_id=prev.id,
+                        status="accepted",
+                        pii_redacted=guarded.redacted,
+                        deduplicated=True,
+                        matched_rules=list(guarded.matched_rules),
+                        task_type="memory",
+                        tags=list(req.tags),
+                    )
+                if len(full_sanitized) > len(prev_full_text) and full_sanitized.startswith(
+                    prev_full_text
+                ):
+                    delta = full_sanitized[len(prev_full_text) :].strip()
+                    if not delta:
+                        return RetainResponse(
+                            operation_id=prev.operation_id or operation_id,
+                            source_id=prev.id,
+                            status="accepted",
+                            pii_redacted=guarded.redacted,
+                            deduplicated=True,
+                            matched_rules=list(guarded.matched_rules),
+                            task_type="memory",
+                            tags=list(req.tags),
+                        )
+                    effective_text = delta
+                    prefix_diff_applied = True
+                    prefix_parent_source_id = prev.id
+                    stored_external_ref = f"{ext_ref}#delta:{full_hash[:12]}"
+                    source_metadata["prefix_diff_applied"] = True
+                    source_metadata["prefix_parent_source_id"] = prev.id
+                else:
+                    stored_external_ref = f"{ext_ref}#snap:{full_hash[:12]}"
+                if source_created_at <= prev.created_at:
+                    source_created_at = prev.created_at + timedelta(microseconds=1)
+            else:
+                stored_external_ref = ext_ref
+            source_metadata["prefix_external_ref"] = ext_ref
+            source_metadata["prefix_full_text"] = full_sanitized
+            source_metadata["prefix_full_hash"] = full_hash
+
+        content_hash = hashlib.md5(effective_text.encode("utf-8")).hexdigest()
         should_offload = (req.kind.strip().lower() == "tool_log") or (
-            len(guarded.sanitized_text) > self.cfg.offload_threshold_chars
+            len(effective_text) > self.cfg.offload_threshold_chars
         )
         if should_offload:
             ref_uri = build_ref_uri(
@@ -740,7 +963,7 @@ class MemoHubEngine:
             )
             source_metadata["offloaded"] = True
             source_metadata["offload_uri"] = ref_uri
-            source_metadata["offload_chars"] = len(guarded.sanitized_text)
+            source_metadata["offload_chars"] = len(effective_text)
         source = MemorySource(
             id=source_id,
             tenant_id=ctx.tenant_id,
@@ -748,7 +971,8 @@ class MemoHubEngine:
             subject_id=subject,
             agent_id=ctx.agent_id,
             kind=req.kind,
-            content=guarded.sanitized_text,
+            external_ref=stored_external_ref,
+            content=effective_text,
             content_hash=content_hash,
             pii_redacted=guarded.redacted,
             matched_guard_rules=list(guarded.matched_rules),
@@ -759,6 +983,7 @@ class MemoHubEngine:
             operation_id=operation_id,
             extract_status=ExtractStatus.PENDING,
             metadata=source_metadata,
+            created_at=source_created_at,
         )
         saved_source, created = await self.repo.save_source(ctx, source)
         if created:
@@ -771,6 +996,78 @@ class MemoHubEngine:
             pii_redacted=guarded.redacted,
             deduplicated=not created,
             matched_rules=list(guarded.matched_rules),
+            task_type="memory",
+            tags=list(req.tags),
+            prefix_diff_applied=prefix_diff_applied,
+            prefix_parent_source_id=prefix_parent_source_id,
+        )
+
+    async def get_resource(
+        self, ctx: RequestContext, space_id: str, resource_id: str
+    ) -> MemoryResource | None:
+        return await self.repo.get_resource(ctx, space_id, resource_id)
+
+    async def list_resources(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        uri_prefix: str | None = None,
+        tag: str | None = None,
+        as_of: datetime | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> ResourceListResponse:
+        norm_prefix: str | None = None
+        if uri_prefix:
+            norm_prefix = UriProjector.normalize_uri(uri_prefix)
+        resources, total = await self.repo.list_resources(
+            ctx,
+            space_id,
+            uri_prefix=norm_prefix,
+            tag=tag,
+            as_of=as_of,
+            limit=limit,
+            offset=offset,
+        )
+        return ResourceListResponse(
+            resources=resources,
+            total=total,
+            limit=limit,
+            offset=max(0, offset),
+        )
+
+    async def delete_resource(
+        self, ctx: RequestContext, space_id: str, resource_id: str
+    ) -> ResourceDeleteResponse | None:
+        deleted = await self.repo.delete_resource(ctx, space_id, resource_id)
+        if deleted is None:
+            return None
+        await self.cache.invalidate_space(ctx.tenant_id, space_id)
+        return ResourceDeleteResponse(
+            resource_id=resource_id,
+            deleted=deleted.get("resources", 0) > 0,
+            deleted_chunks=deleted.get("chunks", 0),
+            deleted_tags=deleted.get("tags", 0),
+        )
+
+    async def list_tags(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        prefix: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> TagListResponse:
+        items, total = await self.repo.list_space_tags(
+            ctx, space_id, prefix=prefix, limit=limit, offset=offset
+        )
+        return TagListResponse(
+            tags=items,
+            total=total,
+            limit=limit,
+            offset=max(0, offset),
         )
 
     async def flush_buffer(
@@ -1696,6 +1993,12 @@ class MemoHubEngine:
             req.budget_tokens if req.budget_tokens > 0 else self.cfg.default_recall_budget_tokens
         )
         normalized_as_of = _normalize_utc(req.as_of) if req.as_of is not None else None
+        intent_route, parsed_time_window = route_query(
+            req.query,
+            search_mode=req.search_mode,
+            explicit_as_of=normalized_as_of,
+            enable_short_circuit=req.enable_intent_short_circuit,
+        )
 
         raw_slots: list[MemorySlot] = []
         if req.include_slots:
@@ -1708,7 +2011,7 @@ class MemoHubEngine:
             if req.uri_prefix:
                 raw_slots = self.projector.filter_slots_for_uri(req.uri_prefix, raw_slots)
 
-        if req.top_k <= 0 or recall_filters_are_empty(req.filters):
+        if intent_route.short_circuited or req.top_k <= 0 or recall_filters_are_empty(req.filters):
             selected_slots, _, used, _ = assemble_recall_with_slots(
                 profile, raw_slots, [], budget
             )
@@ -1717,23 +2020,38 @@ class MemoHubEngine:
                 profile=profile,
                 slots=selected_slots,
                 items=[],
+                resource_chunks=[],
                 used_tokens_estimate=used,
                 truncated_count=0,
                 latency_ms=latency_ms,
                 degraded=False,
                 graph_expanded_count=0,
                 reranked=False,
+                intent_route=intent_route,
+                parsed_time_window=parsed_time_window,
             )
+
+        excluded_ids: set[str] = {mid for mid in req.exclude_memory_ids if mid}
+        cleaned_session_id = (req.session_id or "").strip()
+        if cleaned_session_id:
+            seen_ids = await self.cache.get_session_seen_ids(ctx, space_id, cleaned_session_id)
+            excluded_ids.update(seen_ids)
 
         timeout_s = max(self.cfg.recall_timeout_ms, 1) / 1000.0
         candidate_cap = max(req.top_k * 2, 20)
-        seed_top_k = candidate_cap if use_rerank else req.top_k
+        base_seed_top_k = candidate_cap if use_rerank else req.top_k
+        overfetch_extra = len(excluded_ids)
+        if req.max_per_source is not None:
+            overfetch_extra += req.top_k * 2
+        seed_top_k = min(max(base_seed_top_k + overfetch_extra, base_seed_top_k), 200)
 
         embed_captured: list[CapturedModelUsage] = []
         embed_latency_ms = 0.0
         embed_completed = False
+        want_memories = req.search_mode in ("memories", "hybrid")
+        want_resources = req.search_mode in ("resources", "hybrid")
 
-        async def _search() -> tuple[list[MemoryItem], list[tuple[MemoryItem, int, float]]]:
+        async def _core_search() -> tuple[list[MemoryItem], list[ResourceChunk]]:
             nonlocal embed_captured, embed_latency_ms, embed_completed
             t_emb = time.perf_counter()
             with capture_model_usage() as cap:
@@ -1741,40 +2059,43 @@ class MemoHubEngine:
             embed_latency_ms = (time.perf_counter() - t_emb) * 1000.0
             embed_captured = list(cap)
             embed_completed = True
-            seeds = await self.repo.hybrid_search(
-                ctx=ctx,
-                space_id=space_id,
-                query=req.query,
-                query_embedding=query_vec,
-                as_of=normalized_as_of,
-                uri_prefix=req.uri_prefix,
-                top_k=seed_top_k,
-                filters=req.filters,
-            )
-            expanded_neighbors: list[tuple[MemoryItem, int, float]] = []
-            if req.graph_hops in (1, 2) and seeds:
-                graph_seed_ids = [m.id for m in seeds[: req.top_k]]
-                expanded_neighbors = await self.repo.expand_graph_neighbors(
+            mem_seeds: list[MemoryItem] = []
+            res_chunks: list[ResourceChunk] = []
+            if want_memories:
+                mem_seeds = await self.repo.hybrid_search(
                     ctx=ctx,
                     space_id=space_id,
-                    seed_memory_ids=graph_seed_ids,
-                    hops=req.graph_hops,
+                    query=req.query,
+                    query_embedding=query_vec,
                     as_of=normalized_as_of,
                     uri_prefix=req.uri_prefix,
+                    top_k=seed_top_k,
                     filters=req.filters,
-                    limit=candidate_cap,
                 )
-            return seeds, expanded_neighbors
+            if want_resources:
+                res_chunks = await self.repo.hybrid_search_resources(
+                    ctx=ctx,
+                    space_id=space_id,
+                    query=req.query,
+                    query_embedding=query_vec,
+                    uri_prefix=req.uri_prefix,
+                    top_k=seed_top_k,
+                    filters=req.filters,
+                )
+            return mem_seeds, res_chunks
 
+        core_start = time.perf_counter()
         try:
-            seed_items, neighbors = await asyncio.wait_for(_search(), timeout=timeout_s)
+            seed_items, raw_resource_chunks = await asyncio.wait_for(
+                _core_search(), timeout=timeout_s
+            )
         except (TimeoutError, httpx.TimeoutException):
             selected_slots, _, used, _ = assemble_recall_with_slots(
                 profile, raw_slots, [], budget
             )
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             logger.warning(
-                "Recall timed out after %.2fms (timeout_ms=%d) for space=%s subject=%s; "
+                "Recall core RRF timed out after %.2fms (timeout_ms=%d) for space=%s subject=%s; "
                 "returning degraded profile+slots response",
                 latency_ms,
                 self.cfg.recall_timeout_ms,
@@ -1785,12 +2106,15 @@ class MemoHubEngine:
                 profile=profile,
                 slots=selected_slots,
                 items=[],
+                resource_chunks=[],
                 used_tokens_estimate=used,
                 truncated_count=0,
                 latency_ms=latency_ms,
                 degraded=True,
                 graph_expanded_count=0,
                 reranked=False,
+                intent_route=intent_route,
+                parsed_time_window=parsed_time_window,
             )
         finally:
             if embed_completed:
@@ -1804,13 +2128,60 @@ class MemoHubEngine:
                     latency_ms=embed_latency_ms,
                 )
 
-        if neighbors:
+        # Phase B (Fine-grained degradation): graph expansion timeout skips graph ONLY,
+        # preserving core RRF results instead of dropping all recall items!
+        degraded = False
+        neighbors: list[tuple[MemoryItem, int, float]] = []
+        if want_memories and req.graph_hops in (1, 2) and seed_items:
+            elapsed_core = time.perf_counter() - core_start
+            rem_timeout_s = max(0.01, timeout_s - elapsed_core)
+            graph_seed_ids = [m.id for m in seed_items[: req.top_k]]
+            try:
+                neighbors = await asyncio.wait_for(
+                    self.repo.expand_graph_neighbors(
+                        ctx=ctx,
+                        space_id=space_id,
+                        seed_memory_ids=graph_seed_ids,
+                        hops=req.graph_hops,
+                        as_of=normalized_as_of,
+                        uri_prefix=req.uri_prefix,
+                        filters=req.filters,
+                        limit=candidate_cap,
+                    ),
+                    timeout=rem_timeout_s,
+                )
+            except (TimeoutError, httpx.TimeoutException):
+                logger.warning(
+                    "Recall graph expansion timed out for space=%s subject=%s; "
+                    "preserving core RRF results",
+                    space_id,
+                    profile_subject,
+                )
+                degraded = True
+                neighbors = []
+
+        def _in_parsed_window(item: MemoryItem) -> bool:
+            if not intent_route.time_window_applied or parsed_time_window is None:
+                return False
+            ts = _normalize_utc(item.valid_from)
+            if parsed_time_window.start is not None and ts < parsed_time_window.start:
+                return False
+            if parsed_time_window.end is not None and ts > parsed_time_window.end:
+                return False
+            return True
+
+        if neighbors or intent_route.time_window_applied:
             scored: dict[str, tuple[float, MemoryItem]] = {}
             for rank, item in enumerate(seed_items, start=1):
-                scored[item.id] = (1.0 / (60.0 + rank), item)
+                base_score = 1.0 / (60.0 + rank)
+                if _in_parsed_window(item):
+                    base_score += 0.008
+                scored[item.id] = (base_score, item)
             for rank, (neighbor_item, hop_dist, weight) in enumerate(neighbors, start=1):
                 hop_factor = 0.65 if hop_dist == 1 else 0.35
                 n_score = (hop_factor * float(weight)) / (60.0 + rank)
+                if _in_parsed_window(neighbor_item):
+                    n_score += 0.004
                 existing = scored.get(neighbor_item.id)
                 if existing is None or n_score > existing[0]:
                     scored[neighbor_item.id] = (n_score, neighbor_item)
@@ -1825,11 +2196,35 @@ class MemoHubEngine:
         else:
             fused_items = list(seed_items)
 
+        # Cross-turn session_id / exclude_memory_ids deduplication + source diversity cap
+        dedup_excluded_count = 0
+        if excluded_ids:
+            filtered_items: list[MemoryItem] = []
+            for m in fused_items:
+                if m.id in excluded_ids:
+                    dedup_excluded_count += 1
+                else:
+                    filtered_items.append(m)
+            fused_items = filtered_items
+
+            filtered_chunks: list[ResourceChunk] = []
+            for c in raw_resource_chunks:
+                if c.id in excluded_ids:
+                    dedup_excluded_count += 1
+                else:
+                    filtered_chunks.append(c)
+            raw_resource_chunks = filtered_chunks
+
+        if req.max_per_source is not None:
+            fused_items = apply_source_diversity_cap(fused_items, req.max_per_source)
+            raw_resource_chunks = apply_chunk_diversity_cap(
+                raw_resource_chunks, req.max_per_source
+            )
+
         non_rerank_limit = (
             req.top_k + min(len(neighbors), req.top_k) if req.graph_hops > 0 else req.top_k
         )
         reranked = False
-        degraded = False
         candidates: list[MemoryItem]
         if use_rerank and active_reranker is not None and fused_items:
             rerank_pool = fused_items[:candidate_cap]
@@ -1902,10 +2297,18 @@ class MemoHubEngine:
         else:
             candidates = fused_items[:non_rerank_limit]
 
+        chunk_candidates = raw_resource_chunks[: req.top_k]
         seed_id_set = {m.id for m in seed_items}
-        selected_slots, selected_items, used, truncated = assemble_recall_with_slots(
-            profile, raw_slots, candidates, budget
+        selected_slots, selected_items, selected_chunks, used, truncated = assemble_recall_hybrid(
+            profile, raw_slots, candidates, chunk_candidates, budget
         )
+        if cleaned_session_id:
+            returned_ids = [m.id for m in selected_items] + [c.id for c in selected_chunks]
+            if returned_ids:
+                seen_ttl = max(self.cfg.redis_cache_ttl_s, 3600)
+                await self.cache.add_session_seen_ids(
+                    ctx, space_id, cleaned_session_id, returned_ids, ttl_s=seen_ttl
+                )
         graph_expanded_count = (
             sum(1 for item in selected_items if item.id not in seed_id_set)
             if req.graph_hops > 0
@@ -1916,12 +2319,16 @@ class MemoHubEngine:
             profile=profile,
             slots=selected_slots,
             items=selected_items,
+            resource_chunks=selected_chunks,
             used_tokens_estimate=used,
             truncated_count=truncated,
             latency_ms=latency_ms,
             degraded=degraded,
             graph_expanded_count=graph_expanded_count,
             reranked=reranked,
+            intent_route=intent_route,
+            parsed_time_window=parsed_time_window,
+            session_dedup_excluded_count=dedup_excluded_count,
         )
 
     async def _should_route_to_review(
@@ -2835,6 +3242,35 @@ class MemoHubEngine:
             return ctx.user_id
         return None
 
+    async def grep_uri(
+        self, ctx: RequestContext, req: GrepRequest
+    ) -> GrepResponse:
+        """Execute SQL-ACL-enforced exact or regex grep across authorized mem:// items."""
+        await self.enforce_quota(ctx.tenant_id, check_qps=True)
+        norm_prefix = self.projector.normalize_uri(req.uri_prefix)
+        compiled = validate_grep_pattern(
+            req.pattern, regex=req.regex, case_sensitive=req.case_sensitive
+        )
+        normalized_as_of = _normalize_utc(req.as_of) if req.as_of is not None else None
+        raw_candidates = await self.repo.scan_grep_candidates(
+            ctx,
+            req.space_id,
+            uri_prefix=norm_prefix,
+            as_of=normalized_as_of,
+            include_kinds=req.include_kinds,
+            limit=req.max_scan_items + 1,
+        )
+        has_more = len(raw_candidates) > req.max_scan_items
+        bounded = raw_candidates[: req.max_scan_items]
+        grep_timeout_ms = min(max(self.cfg.recall_timeout_ms, 50), 500)
+        return execute_grep(
+            bounded,
+            req,
+            compiled=compiled,
+            has_more_candidates=has_more,
+            timeout_ms=grep_timeout_ms,
+        )
+
     async def list_uri(
         self,
         ctx: RequestContext,
@@ -2844,16 +3280,26 @@ class MemoHubEngine:
     ) -> list[UriNode]:
         await self.enforce_quota(ctx.tenant_id, check_qps=True)
         normalized = self.projector.normalize_uri(uri)
+        normalized_as_of = _normalize_utc(as_of) if as_of is not None else None
+        if self.projector.is_timeline_uri(normalized):
+            items = await self.repo.list_by_uri(ctx, space_id, "mem://", as_of=normalized_as_of)
+            resources, _ = await self.repo.list_resources(
+                ctx, space_id, as_of=normalized_as_of, limit=500
+            )
+            return self.projector.list_timeline_children(normalized, items, resources)
+
         query_prefix = (
             normalized
             if (normalized == "mem://" or normalized.endswith("/"))
             else f"{normalized}/"
         )
-        normalized_as_of = _normalize_utc(as_of) if as_of is not None else None
         items = await self.repo.list_by_uri(
             ctx, space_id, query_prefix, as_of=normalized_as_of
         )
         slots = await self.repo.list_slots(ctx, space_id, as_of=normalized_as_of)
+        resources, _ = await self.repo.list_resources(
+            ctx, space_id, uri_prefix=query_prefix, as_of=normalized_as_of, limit=500
+        )
         target_subject = self._resolve_profile_target(space_id, normalized, ctx)
         profile = (
             await self._get_cached_profile(ctx, space_id, target_subject)
@@ -2861,7 +3307,7 @@ class MemoHubEngine:
             else None
         )
         return self.projector.list_uri_children(
-            normalized, items, profile=profile, slots=slots
+            normalized, items, profile=profile, slots=slots, resources=resources
         )
 
     async def browse_uri(
@@ -2875,6 +3321,13 @@ class MemoHubEngine:
         await self.enforce_quota(ctx.tenant_id, check_qps=True)
         normalized = self.projector.normalize_uri(uri)
         normalized_as_of = _normalize_utc(as_of) if as_of is not None else None
+
+        if self.projector.is_timeline_uri(normalized):
+            items = await self.repo.list_by_uri(ctx, space_id, "mem://", as_of=normalized_as_of)
+            resources, _ = await self.repo.list_resources(
+                ctx, space_id, as_of=normalized_as_of, limit=500
+            )
+            return self.projector.render_timeline_view(normalized, items, resources, tier=tier)
 
         if self.projector.is_graph_uri(normalized):
             namespace_allowed = True
@@ -2939,6 +3392,10 @@ class MemoHubEngine:
         scoped_items = self.projector.filter_items_for_uri(query_prefix, items)
         all_slots = await self.repo.list_slots(ctx, space_id, as_of=normalized_as_of)
         scoped_slots = self.projector.filter_slots_for_uri(query_prefix, all_slots)
+        raw_resources, _ = await self.repo.list_resources(
+            ctx, space_id, uri_prefix=query_prefix, as_of=normalized_as_of, limit=500
+        )
+        scoped_resources = self.projector.filter_resources_for_uri(query_prefix, raw_resources)
         provenance_map: dict[str, list[MemorySource]] | None = None
         if effective_tier == UriTier.L2 and scoped_items:
             provenance_map = {}
@@ -2951,6 +3408,7 @@ class MemoHubEngine:
             effective_tier,
             provenance_map=provenance_map,
             slots=scoped_slots,
+            resources=scoped_resources,
         )
 
     async def _collect_personal_ref_pairs(
@@ -3241,6 +3699,7 @@ class MemoHubEngine:
         )
         counts = await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
         await self.cache.invalidate_subject(ctx.tenant_id, space_id, subject_id)
+        await self.cache.invalidate_session_seen(ctx.tenant_id, space_id)
         if (
             should_erase_md
             and not has_personal_in_tenant

@@ -21,12 +21,14 @@ from memohub.models import (
     MemoryItem,
     MemoryLayer,
     MemoryLink,
+    MemoryResource,
     MemorySlot,
     MemorySource,
     MemoryStatus,
     PostScanVerificationResult,
     RecallFilters,
     RequestContext,
+    ResourceChunk,
     ReviewItem,
     ReviewKind,
     ReviewStatus,
@@ -6297,6 +6299,9 @@ async def assert_v10_m2_erasure_preview_verify_and_audit_contract(
         "memory_links",
         "entities",
         "archive_blobs",
+        "memory_resources",
+        "resource_chunks",
+        "memory_tags",
         "active_keys",
     }
     assert admin_preview["items"] == 3  # mem_alice_team + obs_hop1 + obs_hop2
@@ -6344,11 +6349,14 @@ async def assert_v10_m2_erasure_preview_verify_and_audit_contract(
         "memory_links",
         "entities",
         "archive_blobs",
+        "memory_resources",
+        "resource_chunks",
+        "memory_tags",
     ):
         assert admin_preview[key] == admin_erased[key], f"Mismatch on {key}"
     assert admin_preview["active_keys"] == admin_erased["destroyed_keys"] == 0
 
-    # Independent post-scan confirms strictly ZERO residue across all 14 keys
+    # Independent post-scan confirms strictly ZERO residue across all 19 keys
     post_admin_residue = await repo.verify_subject_erasure_residue(admin, None, "alice")
     expected_verify_keys = {
         "items",
@@ -6362,9 +6370,14 @@ async def assert_v10_m2_erasure_preview_verify_and_audit_contract(
         "memory_links",
         "entities",
         "archive_blobs",
+        "memory_resources",
+        "resource_chunks",
+        "memory_tags",
         "active_subject_keys",
         "memory_vec",
         "memory_fts",
+        "resource_chunks_vec",
+        "resource_chunks_fts",
     }
     assert set(post_admin_residue.keys()) == expected_verify_keys
     assert sum(post_admin_residue.values()) == 0, post_admin_residue
@@ -7029,6 +7042,502 @@ async def assert_v10_m3_quotas_and_usage_ledger_contract(
     assert res_after.current_month_tokens == expected_month_tokens
 
 
+async def assert_v11_m1_resources_tags_grep_and_erasure_contract(
+    repo: StorageRepository, dim: int
+) -> None:
+    """Contract for v1.1-M1 resources, chunks, tags, grep & 19-table zero-residue RTBF."""
+    tenant_id = "tenant_v11_m1_erase"
+    other_tenant = "tenant_v11_m1_other"
+    alice = RequestContext(
+        tenant_id=tenant_id, user_id="alice", agent_id="claude", roles=["member"]
+    )
+    bob = RequestContext(tenant_id=tenant_id, user_id="bob", agent_id="codex", roles=["member"])
+    admin = RequestContext(tenant_id=tenant_id, user_id="boss", agent_id="ops", roles=["admin"])
+    outsider = RequestContext(
+        tenant_id=other_tenant, user_id="alice", agent_id="claude", roles=["admin"]
+    )
+
+    await repo.ensure_space(
+        admin,
+        SpaceRecord(id="team:v11", tenant_id=tenant_id, kind=SpaceKind.TEAM, owner_id="boss"),
+    )
+    await repo.grant_acl(
+        admin,
+        AclEntry(
+            id="acl_v11_alice_w",
+            tenant_id=tenant_id,
+            space_id="team:v11",
+            resource_uri_prefix="mem://",
+            principal_id="alice",
+            permission=AclPermission.WRITE,
+        ),
+    )
+    await repo.grant_acl(
+        admin,
+        AclEntry(
+            id="acl_v11_bob_r",
+            tenant_id=tenant_id,
+            space_id="team:v11",
+            resource_uri_prefix="mem://resources/team/",
+            principal_id="bob",
+            permission=AclPermission.READ,
+        ),
+    )
+    await repo.grant_acl(
+        admin,
+        AclEntry(
+            id="acl_v11_bob_w_own",
+            tenant_id=tenant_id,
+            space_id="team:v11",
+            resource_uri_prefix="mem://resources/bob/",
+            principal_id="bob",
+            permission=AclPermission.WRITE,
+        ),
+    )
+
+    t1 = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+    t2 = datetime(2026, 12, 2, 9, 0, tzinfo=UTC)
+
+    # 1. Save private (Alice), team (Alice), restricted (Admin), and control team (Bob) resources
+    res_priv_content = "# 私有笔记\nALPHA_PRIVATE_SECRET 部署密码"
+    res_priv = MemoryResource(
+        id="res_v11_priv",
+        tenant_id=tenant_id,
+        space_id="team:v11",
+        subject_id="alice",
+        agent_id="claude",
+        visibility=Visibility.PRIVATE,
+        uri_path="mem://resources/res_v11_priv.md",
+        title="私有笔记",
+        summary_l0="私有笔记摘要",
+        outline_l1="# 私有笔记 (L1-L2)",
+        content=res_priv_content,
+        content_hash=hashlib.md5(res_priv_content.encode("utf-8")).hexdigest(),
+        char_count=len(res_priv_content),
+        line_count=2,
+        chunk_count=1,
+        media_type="text/markdown",
+        attachment_uri="s3://bucket/private-note.md",
+        source_connector="manual",
+        external_etag="etag-1",
+        external_ref="doc-priv-1",
+        created_at=t1,
+        updated_at=t1,
+    )
+    chunk_priv = ResourceChunk(
+        id="chk_v11_priv_0",
+        tenant_id=tenant_id,
+        space_id="team:v11",
+        resource_id=res_priv.id,
+        subject_id="alice",
+        agent_id="claude",
+        visibility=Visibility.PRIVATE,
+        uri_path=res_priv.uri_path,
+        chunk_index=0,
+        heading_breadcrumb="# 私有笔记",
+        start_line=1,
+        end_line=2,
+        text=res_priv_content,
+        content_hash=res_priv.content_hash,
+        created_at=t1,
+    )
+    stored_priv, created_priv = await repo.save_resource_with_chunks(
+        alice,
+        res_priv,
+        [chunk_priv],
+        [deterministic_embed(chunk_priv.text, dim)],
+        tags=["secret", "k8s"],
+    )
+    assert created_priv is True
+    assert stored_priv.media_type == "text/markdown"
+    assert stored_priv.attachment_uri == "s3://bucket/private-note.md"
+    assert stored_priv.source_connector == "manual"
+    assert stored_priv.external_etag == "etag-1"
+
+    # Idempotent dedup by (tenant_id, space_id, subject_id, content_hash)
+    dup_priv, created_dup = await repo.save_resource_with_chunks(
+        alice,
+        res_priv.model_copy(update={"id": "res_v11_priv_dup"}),
+        [chunk_priv.model_copy(update={"id": "chk_v11_priv_dup"})],
+        [deterministic_embed(chunk_priv.text, dim)],
+        tags=["secret"],
+    )
+    assert created_dup is False
+    assert dup_priv.id == res_priv.id
+
+    res_team_content = "# 数据库架构\nPostgreSQL pgvector HNSW 索引\nALPHA_TEAM_MARKER"
+    res_team = MemoryResource(
+        id="res_v11_team",
+        tenant_id=tenant_id,
+        space_id="team:v11",
+        subject_id="alice",
+        agent_id="claude",
+        visibility=Visibility.TEAM,
+        uri_path="mem://resources/team/db-arch.md",
+        title="数据库架构",
+        summary_l0="PostgreSQL HNSW 架构文档",
+        outline_l1="# 数据库架构 (L1-L3)",
+        content=res_team_content,
+        content_hash=hashlib.md5(res_team_content.encode("utf-8")).hexdigest(),
+        char_count=len(res_team_content),
+        line_count=3,
+        chunk_count=2,
+        created_at=t1,
+        updated_at=t1,
+    )
+    chunks_team = [
+        ResourceChunk(
+            id="chk_v11_team_0",
+            tenant_id=tenant_id,
+            space_id="team:v11",
+            resource_id=res_team.id,
+            subject_id="alice",
+            agent_id="claude",
+            visibility=Visibility.TEAM,
+            uri_path=res_team.uri_path,
+            chunk_index=0,
+            heading_breadcrumb="# 数据库架构",
+            start_line=1,
+            end_line=2,
+            text="# 数据库架构\nPostgreSQL pgvector HNSW 索引",
+            content_hash="h_chk_t0",
+            created_at=t1,
+        ),
+        ResourceChunk(
+            id="chk_v11_team_1",
+            tenant_id=tenant_id,
+            space_id="team:v11",
+            resource_id=res_team.id,
+            subject_id="alice",
+            agent_id="claude",
+            visibility=Visibility.TEAM,
+            uri_path=res_team.uri_path,
+            chunk_index=1,
+            heading_breadcrumb="# 数据库架构 > ## 标记",
+            start_line=3,
+            end_line=3,
+            text="ALPHA_TEAM_MARKER",
+            content_hash="h_chk_t1",
+            created_at=t1,
+        ),
+    ]
+    await repo.save_resource_with_chunks(
+        alice,
+        res_team,
+        chunks_team,
+        [deterministic_embed(c.text, dim) for c in chunks_team],
+        tags=["postgres", "k8s"],
+    )
+
+    res_rest_content = "# 审计机密\nALPHA_RESTRICTED_AUDIT"
+    res_rest = MemoryResource(
+        id="res_v11_rest",
+        tenant_id=tenant_id,
+        space_id="team:v11",
+        subject_id="boss",
+        agent_id="ops",
+        visibility=Visibility.RESTRICTED,
+        uri_path="mem://resources/restricted_sec/audit.md",
+        title="审计机密",
+        summary_l0="受限审计文档",
+        content=res_rest_content,
+        content_hash=hashlib.md5(res_rest_content.encode("utf-8")).hexdigest(),
+        char_count=len(res_rest_content),
+        line_count=2,
+        chunk_count=1,
+        created_at=t2,
+        updated_at=t2,
+    )
+    chk_rest = ResourceChunk(
+        id="chk_v11_rest_0",
+        tenant_id=tenant_id,
+        space_id="team:v11",
+        resource_id=res_rest.id,
+        subject_id="boss",
+        agent_id="ops",
+        visibility=Visibility.RESTRICTED,
+        uri_path=res_rest.uri_path,
+        chunk_index=0,
+        heading_breadcrumb="# 审计机密",
+        start_line=1,
+        end_line=2,
+        text=res_rest_content,
+        content_hash=res_rest.content_hash,
+        created_at=t2,
+    )
+    await repo.save_resource_with_chunks(
+        admin,
+        res_rest,
+        [chk_rest],
+        [deterministic_embed(chk_rest.text, dim)],
+        tags=["audit"],
+    )
+
+    res_bob_content = "# Bob 控制组文档\nBob 保留资源 Redis 缓存规范"
+    res_bob = MemoryResource(
+        id="res_v11_bob",
+        tenant_id=tenant_id,
+        space_id="team:v11",
+        subject_id="bob",
+        agent_id="codex",
+        visibility=Visibility.TEAM,
+        uri_path="mem://resources/bob/cache.md",
+        title="Bob 控制组文档",
+        summary_l0="Bob 缓存规范",
+        content=res_bob_content,
+        content_hash=hashlib.md5(res_bob_content.encode("utf-8")).hexdigest(),
+        char_count=len(res_bob_content),
+        line_count=2,
+        chunk_count=1,
+        created_at=t2,
+        updated_at=t2,
+    )
+    chk_bob = ResourceChunk(
+        id="chk_v11_bob_0",
+        tenant_id=tenant_id,
+        space_id="team:v11",
+        resource_id=res_bob.id,
+        subject_id="bob",
+        agent_id="codex",
+        visibility=Visibility.TEAM,
+        uri_path=res_bob.uri_path,
+        chunk_index=0,
+        heading_breadcrumb="# Bob 控制组文档",
+        start_line=1,
+        end_line=2,
+        text=res_bob_content,
+        content_hash=res_bob.content_hash,
+        created_at=t2,
+    )
+    await repo.save_resource_with_chunks(
+        bob,
+        res_bob,
+        [chk_bob],
+        [deterministic_embed(chk_bob.text, dim)],
+        tags=["redis"],
+    )
+
+    # 2. 4-tier SQL ACL on get_resource, list_resources, chunks & hybrid_search_resources
+    assert await repo.get_resource(alice, "team:v11", res_priv.id) is not None
+    assert await repo.get_resource(bob, "team:v11", res_priv.id) is None
+    assert await repo.get_resource(admin, "team:v11", res_priv.id) is None  # admin != private owner
+    assert await repo.get_resource(outsider, "team:v11", res_team.id) is None
+    assert await repo.get_resource(bob, "team:v11", res_rest.id) is None
+    assert await repo.get_resource(admin, "team:v11", res_rest.id) is not None
+
+    bob_resources, bob_total = await repo.list_resources(bob, "team:v11")
+    assert {r.id for r in bob_resources} == {res_team.id, res_bob.id}
+    assert bob_total == 2
+
+    k8s_resources, k8s_total = await repo.list_resources(bob, "team:v11", tag="k8s")
+    assert [r.id for r in k8s_resources] == [res_team.id]
+    assert k8s_total == 1
+
+    # as_of filters resources created after as_of
+    t1_resources, _ = await repo.list_resources(admin, "team:v11", as_of=t1)
+    assert [r.id for r in t1_resources] == [res_team.id]
+
+    team_chunks_out = await repo.list_resource_chunks(bob, "team:v11", res_team.id)
+    assert [c.id for c in team_chunks_out] == ["chk_v11_team_0", "chk_v11_team_1"]
+    assert team_chunks_out[1].start_line == 3 and team_chunks_out[1].end_line == 3
+    assert await repo.list_resource_chunks(admin, "team:v11", res_priv.id) == []
+
+    # Resource hybrid search enforces ACL + tag SQL pushdown
+    q_priv_emb = deterministic_embed(res_priv_content, dim)
+    admin_chunk_hits = await repo.hybrid_search_resources(
+        admin, "team:v11", "ALPHA_PRIVATE_SECRET", q_priv_emb, top_k=10
+    )
+    assert all(c.resource_id != res_priv.id for c in admin_chunk_hits)
+
+    pg_chunk_hits = await repo.hybrid_search_resources(
+        bob,
+        "team:v11",
+        "PostgreSQL HNSW",
+        deterministic_embed("PostgreSQL HNSW", dim),
+        top_k=5,
+        filters=RecallFilters(tags=["postgres"]),
+    )
+    assert pg_chunk_hits
+    assert {c.resource_id for c in pg_chunk_hits} == {res_team.id}
+    assert pg_chunk_hits[0].id == "chk_v11_team_0"
+    assert (
+        await repo.hybrid_search_resources(
+            bob,
+            "team:v11",
+            "PostgreSQL",
+            deterministic_embed("PostgreSQL", dim),
+            top_k=5,
+            filters=RecallFilters(tags=[]),
+        )
+        == []
+    )
+
+    # 3. memory_tags on memory_items + RecallFilters.tags SQL pushdown + list_space_tags ACL
+    mem_alice_tagged = MemoryItem(
+        id="mem_v11_tagged_pg",
+        tenant_id=tenant_id,
+        space_id="team:v11",
+        user_id="alice",
+        agent_id="claude",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/v11/db.md",
+        text="团队主库采用 PostgreSQL 16",
+        content_hash="h_v11_pg",
+        valid_from=t1,
+    )
+    mem_alice_priv = MemoryItem(
+        id="mem_v11_priv_secret",
+        tenant_id=tenant_id,
+        space_id="team:v11",
+        user_id="alice",
+        agent_id="claude",
+        visibility=Visibility.PRIVATE,
+        uri_path="mem://private/alice/secret.md",
+        text="ALPHA_PRIVATE_MEM_SECRET",
+        content_hash="h_v11_priv",
+        valid_from=t1,
+    )
+    await repo.upsert_memory(
+        alice, mem_alice_tagged, deterministic_embed(mem_alice_tagged.text, dim)
+    )
+    await repo.upsert_memory(alice, mem_alice_priv, deterministic_embed(mem_alice_priv.text, dim))
+    await repo.upsert_tags(
+        alice,
+        "team:v11",
+        target_kind="memory",
+        target_id=mem_alice_tagged.id,
+        subject_id="alice",
+        visibility=Visibility.TEAM,
+        uri_path=mem_alice_tagged.uri_path,
+        agent_id="claude",
+        tags=["postgres", "infra"],
+    )
+    await repo.upsert_tags(
+        alice,
+        "team:v11",
+        target_kind="memory",
+        target_id=mem_alice_priv.id,
+        subject_id="alice",
+        visibility=Visibility.PRIVATE,
+        uri_path=mem_alice_priv.uri_path,
+        agent_id="claude",
+        tags=["secret_mem_only"],
+    )
+
+    tag_hits = await repo.hybrid_search(
+        bob,
+        "team:v11",
+        "数据库",
+        deterministic_embed("数据库", dim),
+        top_k=5,
+        filters=RecallFilters(tags=["postgres"]),
+    )
+    assert [m.id for m in tag_hits] == [mem_alice_tagged.id]
+
+    # list_space_tags strictly respects 4-tier ACL (admin/bob never see Alice's private tags)
+    bob_tags, bob_tag_total = await repo.list_space_tags(bob, "team:v11")
+    bob_tag_map = {t.tag: t for t in bob_tags}
+    assert "secret" not in bob_tag_map
+    assert "secret_mem_only" not in bob_tag_map
+    assert "audit" not in bob_tag_map
+    assert bob_tag_map["postgres"].count == 2
+    assert bob_tag_map["postgres"].memory_count == 1
+    assert bob_tag_map["postgres"].resource_count == 1
+    assert bob_tag_total == len(bob_tags)
+
+    prefixed_tags, prefixed_total = await repo.list_space_tags(
+        bob, "team:v11", prefix="post", limit=1, offset=0
+    )
+    assert [t.tag for t in prefixed_tags] == ["postgres"]
+    assert prefixed_total == 1
+
+    # 4. scan_grep_candidates enforces 4-tier SQL ACL (admin cannot see Alice's private rows)
+    admin_cands = await repo.scan_grep_candidates(admin, "team:v11", uri_prefix="mem://")
+    admin_cand_texts = [c.text for c in admin_cands]
+    assert all("ALPHA_PRIVATE_SECRET" not in t for t in admin_cand_texts)
+    assert all("ALPHA_PRIVATE_MEM_SECRET" not in t for t in admin_cand_texts)
+    assert any("ALPHA_TEAM_MARKER" in t for t in admin_cand_texts)
+    assert any("ALPHA_RESTRICTED_AUDIT" in t for t in admin_cand_texts)
+
+    # 5. get_latest_source_for_external_ref supports base & delta sources
+    src_base = MemorySource(
+        id="src_v11_pref_1",
+        tenant_id=tenant_id,
+        space_id="team:v11",
+        subject_id="alice",
+        external_ref="sess-v11",
+        content="Turn 1",
+        content_hash=hashlib.md5(b"Turn 1").hexdigest(),
+        metadata={"prefix_external_ref": "sess-v11", "prefix_full_text": "Turn 1"},
+        created_at=t1,
+    )
+    src_delta = MemorySource(
+        id="src_v11_pref_2",
+        tenant_id=tenant_id,
+        space_id="team:v11",
+        subject_id="alice",
+        external_ref="sess-v11#delta:abc",
+        content="Turn 2",
+        content_hash=hashlib.md5(b"Turn 2").hexdigest(),
+        metadata={
+            "prefix_external_ref": "sess-v11",
+            "prefix_full_text": "Turn 1\nTurn 2",
+            "prefix_diff_applied": True,
+        },
+        created_at=t2,
+    )
+    await repo.save_source(alice, src_base)
+    await repo.save_source(alice, src_delta)
+    latest_ref = await repo.get_latest_source_for_external_ref(
+        alice, "team:v11", "alice", "sess-v11"
+    )
+    assert latest_ref is not None and latest_ref.id == src_delta.id
+
+    # 6. get_tenant_resource_usage counts active resource bytes without inflating active_memories
+    usage_before = await repo.get_tenant_resource_usage(tenant_id, month_start=t1)
+    assert usage_before.active_memories == 2  # only memory_items, NOT resources/chunks!
+    min_resource_bytes = sum(
+        len(c.encode("utf-8"))
+        for c in (res_priv_content, res_team_content, res_rest_content, res_bob_content)
+    )
+    assert usage_before.storage_bytes >= min_resource_bytes
+
+    # 7. delete_resource enforces 4-tier write/delete ACL (admin CANNOT delete Alice's private)
+    with pytest.raises(PermissionError):
+        await repo.delete_resource(admin, "team:v11", res_priv.id)
+    with pytest.raises(PermissionError):
+        await repo.delete_resource(bob, "team:v11", res_rest.id)
+    assert await repo.delete_resource(alice, "team:v11", "res_nonexistent") is None
+
+    # 8. 19-table preview / cascade_erase_subject / verify_subject_erasure_residue zero residue
+    preview = await repo.preview_subject_erasure(alice, "team:v11", "alice")
+    assert preview["memory_resources"] == 2
+    assert preview["resource_chunks"] == 3
+    assert preview["memory_tags"] == 7  # 2 (res_priv) + 2 (res_team) + 2 (mem_pg) + 1 (mem_priv)
+
+    erased = await repo.cascade_erase_subject(alice, "team:v11", "alice")
+    assert erased["memory_resources"] == 2
+    assert erased["resource_chunks"] == 3
+    assert erased["memory_tags"] == 7
+
+    residue = await repo.verify_subject_erasure_residue(alice, "team:v11", "alice")
+    assert residue["memory_resources"] == 0
+    assert residue["resource_chunks"] == 0
+    assert residue["memory_tags"] == 0
+    assert residue["resource_chunks_vec"] == 0
+    assert residue["resource_chunks_fts"] == 0
+    assert sum(residue.values()) == 0, residue
+
+    # Bob's control resource, chunk, and tag survive intact; delete_resource removes Bob's cleanly
+    assert await repo.get_resource(bob, "team:v11", res_bob.id) is not None
+    bob_del = await repo.delete_resource(bob, "team:v11", res_bob.id)
+    assert bob_del == {"resources": 1, "chunks": 1, "tags": 1}
+    assert await repo.get_resource(bob, "team:v11", res_bob.id) is None
+    # Clean up remaining boss resource so tenant_v11_m1_erase has 0 rows for SQLite audit
+    await repo.cascade_erase_subject(admin, "team:v11", "boss")
+    await repo.cascade_erase_subject(bob, "team:v11", "bob")
+
+
 async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_bitemporal_and_hybrid_search(repo, dim)
     await assert_zero_acl_and_cross_tenant_leakage(repo, dim)
@@ -7045,3 +7554,4 @@ async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_v10_subject_keys_and_cold_archive_contract(repo, dim)
     await assert_v10_m2_erasure_preview_verify_and_audit_contract(repo, dim)
     await assert_v10_m3_quotas_and_usage_ledger_contract(repo, dim)
+    await assert_v11_m1_resources_tags_grep_and_erasure_contract(repo, dim)

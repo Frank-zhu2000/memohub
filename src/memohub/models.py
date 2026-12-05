@@ -1,12 +1,48 @@
 """Core domain models: bi-temporal facts, dual-layer profiles, 4-tier ACL, mem:// URI."""
 
 import hashlib
+import unicodedata
 import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
+
+MAX_ENTITY_TAGS = 5
+MAX_TAG_LENGTH = 64
+
+
+def normalize_tag(raw: str) -> str:
+    """Normalize and validate a single entity tag (lowercase NFKC, 1..64 chars, no ctrl chars)."""
+    if not isinstance(raw, str):
+        raise ValueError("Tag must be a string")
+    if any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) == "Cc" for ch in raw):
+        raise ValueError(f"Tag contains illegal control character: {raw!r}")
+    normalized = unicodedata.normalize("NFKC", raw).strip().lower()
+    if not normalized:
+        raise ValueError("Tag must not be empty")
+    if len(normalized) > MAX_TAG_LENGTH:
+        raise ValueError(f"Tag length exceeds {MAX_TAG_LENGTH} characters: {normalized!r}")
+    return normalized
+
+
+def normalize_tags(
+    tags: list[str] | None, *, max_tags: int | None = MAX_ENTITY_TAGS
+) -> list[str]:
+    """Normalize, deduplicate (order-preserving), and validate a list of tags."""
+    if not tags:
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in tags:
+        cleaned = normalize_tag(raw)
+        if cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    if max_tags is not None and len(result) > max_tags:
+        raise ValueError(f"At most {max_tags} distinct tags are allowed (got {len(result)})")
+    return result
 
 
 def utc_now() -> datetime:
@@ -253,6 +289,16 @@ class RetainRequest(BaseModel):
     uri_hint: str | None = None
     occurred_at: datetime | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    task_type: Literal["memory", "rag_only"] = "memory"
+    tags: list[str] = Field(default_factory=list)
+    external_ref: str | None = None
+    title: str | None = None
+    media_type: str = "text/markdown"
+
+    @field_validator("tags")
+    @classmethod
+    def _validate_tags(cls, value: list[str]) -> list[str]:
+        return normalize_tags(value, max_tags=MAX_ENTITY_TAGS)
 
 
 class RetainResponse(BaseModel):
@@ -262,6 +308,12 @@ class RetainResponse(BaseModel):
     pii_redacted: bool = False
     deduplicated: bool = False
     matched_rules: list[str] = Field(default_factory=list)
+    task_type: Literal["memory", "rag_only"] = "memory"
+    resource_id: str | None = None
+    chunk_count: int = 0
+    tags: list[str] = Field(default_factory=list)
+    prefix_diff_applied: bool = False
+    prefix_parent_source_id: str | None = None
 
 
 class RecallFilters(BaseModel):
@@ -271,6 +323,16 @@ class RecallFilters(BaseModel):
     min_confidence: float | None = None
     user_id: str | None = None
     agent_id: str | None = None
+    tags: list[str] | None = None
+
+    @field_validator("tags")
+    @classmethod
+    def _validate_filter_tags(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if not value:
+            return []
+        return normalize_tags(value, max_tags=None)
 
 
 class UriNode(BaseModel):
@@ -381,6 +443,149 @@ class BusinessEventResponse(BaseModel):
     narrative_enqueued: bool = False
 
 
+class MemoryResource(BaseModel):
+    """Standalone RAG document resource stored outside memory_items (with v1.2 extension cols)."""
+
+    id: str
+    tenant_id: str
+    space_id: str
+    subject_id: str
+    agent_id: str = "default"
+    visibility: Visibility = Visibility.PRIVATE
+    uri_path: str
+    title: str = ""
+    summary_l0: str = ""
+    outline_l1: str = ""
+    content: str = ""
+    content_hash: str
+    char_count: int = 0
+    line_count: int = 0
+    chunk_count: int = 0
+    pii_redacted: bool = False
+    matched_guard_rules: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    tags: list[str] = Field(default_factory=list)
+    media_type: str = "text/markdown"
+    attachment_uri: str | None = None
+    source_connector: str | None = None
+    external_etag: str | None = None
+    external_ref: str | None = None
+    status: Literal["active", "deleted"] = "active"
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+    deleted_at: datetime | None = None
+
+
+class ResourceChunk(BaseModel):
+    """Line-numbered Markdown/text chunk belonging to a MemoryResource."""
+
+    id: str
+    tenant_id: str
+    space_id: str
+    resource_id: str
+    subject_id: str
+    agent_id: str = "default"
+    visibility: Visibility = Visibility.PRIVATE
+    uri_path: str
+    chunk_index: int = 0
+    heading_breadcrumb: str = ""
+    start_line: int = 1
+    end_line: int = 1
+    text: str
+    fts_tokens: str = ""
+    content_hash: str = ""
+    tags: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class ResourceListResponse(BaseModel):
+    resources: list[MemoryResource] = Field(default_factory=list)
+    total: int = 0
+    limit: int = 50
+    offset: int = 0
+
+
+class ResourceDeleteResponse(BaseModel):
+    resource_id: str
+    deleted: bool = False
+    deleted_chunks: int = 0
+    deleted_tags: int = 0
+
+
+class TagCountItem(BaseModel):
+    tag: str
+    count: int = 0
+    memory_count: int = 0
+    resource_count: int = 0
+
+
+class TagListResponse(BaseModel):
+    tags: list[TagCountItem] = Field(default_factory=list)
+    total: int = 0
+    limit: int = 50
+    offset: int = 0
+
+
+class ParsedTimeWindow(BaseModel):
+    start: datetime | None = None
+    end: datetime | None = None
+    label: str = ""
+    matched_phrase: str = ""
+
+
+class QueryIntentRoute(BaseModel):
+    intent: Literal[
+        "chitchat", "exact_slot", "resource_lookup", "memory_lookup", "hybrid"
+    ] = "memory_lookup"
+    short_circuited: bool = False
+    time_window_applied: bool = False
+    explicit_as_of_override: bool = False
+    reason: str = ""
+
+
+class GrepCandidate(BaseModel):
+    """SQL-ACL-filtered candidate item supplied by StorageRepository to GrepService."""
+
+    kind: Literal["memory", "resource", "ref", "slot"]
+    item_id: str
+    uri_path: str
+    text: str
+    start_line_offset: int = 1
+    heading_breadcrumb: str = ""
+    resource_id: str | None = None
+
+
+class GrepRequest(BaseModel):
+    space_id: str
+    pattern: str
+    uri_prefix: str = "mem://"
+    regex: bool = False
+    case_sensitive: bool = False
+    as_of: datetime | None = None
+    include_kinds: list[Literal["memory", "resource", "ref", "slot"]] | None = None
+    limit: int = Field(default=50, ge=1, le=500)
+    max_scan_items: int = Field(default=2000, ge=1, le=10000)
+
+
+class GrepMatch(BaseModel):
+    uri: str
+    kind: Literal["memory", "resource", "ref", "slot"]
+    item_id: str
+    start_line: int
+    end_line: int
+    snippet: str
+    match_count: int = 1
+    heading_breadcrumb: str = ""
+
+
+class GrepResponse(BaseModel):
+    matches: list[GrepMatch] = Field(default_factory=list)
+    total_matches: int = 0
+    scanned_items: int = 0
+    truncated: bool = False
+    latency_ms: float = 0.0
+
+
 class RecallRequest(BaseModel):
     query: str
     subject_id: str | None = None
@@ -393,18 +598,27 @@ class RecallRequest(BaseModel):
     filters: RecallFilters | None = None
     graph_hops: int = Field(default=0, ge=0, le=2)
     enable_rerank: bool | None = None
+    search_mode: Literal["memories", "resources", "hybrid"] = "memories"
+    session_id: str | None = None
+    exclude_memory_ids: list[str] = Field(default_factory=list)
+    max_per_source: int | None = Field(default=None, ge=1, le=100)
+    enable_intent_short_circuit: bool = False
 
 
 class RecallResponse(BaseModel):
     profile: UserProfile | None = None
     slots: list[MemorySlot] = Field(default_factory=list)
     items: list[MemoryItem] = Field(default_factory=list)
+    resource_chunks: list[ResourceChunk] = Field(default_factory=list)
     used_tokens_estimate: int = 0
     degraded: bool = False
     truncated_count: int = 0
     latency_ms: float = 0.0
     graph_expanded_count: int = 0
     reranked: bool = False
+    intent_route: QueryIntentRoute | None = None
+    parsed_time_window: ParsedTimeWindow | None = None
+    session_dedup_excluded_count: int = 0
 
 
 class SpaceConfigUpdateRequest(BaseModel):

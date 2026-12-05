@@ -45,6 +45,7 @@ from memohub.models import (
     UsageOperation,
     UserProfile,
     Visibility,
+    normalize_tags,
     utc_now,
 )
 from memohub.storage.base import (
@@ -1050,6 +1051,17 @@ class ExtractionBufferWorker:
             invalidated_by_idx: dict[int, MemoryItem] = {}
 
             if normal_sources:
+                raw_batch_tags: list[str] = []
+                for src in normal_sources:
+                    src_tags = src.metadata.get("tags")
+                    if isinstance(src_tags, list):
+                        raw_batch_tags.extend(str(t) for t in src_tags if isinstance(t, str))
+                batch_tags: list[str] = []
+                if raw_batch_tags:
+                    try:
+                        batch_tags = normalize_tags(raw_batch_tags, max_tags=None)[:5]
+                    except ValueError:
+                        batch_tags = []
                 if valid_slot_proposals:
                     for target_slot, prop in valid_slot_proposals:
                         slot_review = ReviewItem(
@@ -1120,6 +1132,7 @@ class ExtractionBufferWorker:
                                 "extractor_model": extractor_model,
                                 "prompt_version": self.cfg.prompt_version,
                                 "entities": [name for name, _ in bounded_entities],
+                                "tags": list(batch_tags),
                             },
                             submitted_by=actor_ctx.user_id,
                             submitted_agent_id=agent_id,
@@ -1162,6 +1175,18 @@ class ExtractionBufferWorker:
                             )
                         else:
                             written_count += 1
+                            if batch_tags:
+                                await self.repo.upsert_tags(
+                                    actor_ctx,
+                                    space_id,
+                                    target_kind="memory",
+                                    target_id=reinforced.id,
+                                    subject_id=reinforced.user_id,
+                                    visibility=reinforced.visibility,
+                                    uri_path=reinforced.uri_path,
+                                    agent_id=reinforced.agent_id,
+                                    tags=batch_tags,
+                                )
 
                     if facts_to_insert:
                         for (fact_hash, fact), vec in zip(facts_to_insert, vectors, strict=True):
@@ -1250,6 +1275,18 @@ class ExtractionBufferWorker:
                                 version=1,
                             )
                             await self.repo.upsert_memory(actor_ctx, item, vec)
+                            if batch_tags:
+                                await self.repo.upsert_tags(
+                                    actor_ctx,
+                                    space_id,
+                                    target_kind="memory",
+                                    target_id=item.id,
+                                    subject_id=item.user_id,
+                                    visibility=item.visibility,
+                                    uri_path=item.uri_path,
+                                    agent_id=item.agent_id,
+                                    tags=batch_tags,
+                                )
 
                             for ent in persisted_entities:
                                 peer_ids = await self.repo.find_recent_memories_for_entity(

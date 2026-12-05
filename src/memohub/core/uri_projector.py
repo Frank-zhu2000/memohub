@@ -21,6 +21,7 @@ from memohub.models import (
     LinkType,
     MemoryItem,
     MemoryLayer,
+    MemoryResource,
     MemorySlot,
     MemorySource,
     MemoryStatus,
@@ -29,7 +30,7 @@ from memohub.models import (
     UserProfile,
 )
 
-_UriScopedT = TypeVar("_UriScopedT", MemoryItem, MemorySlot)
+_UriScopedT = TypeVar("_UriScopedT", MemoryItem, MemorySlot, MemoryResource)
 
 _WINDOWS_RESERVED_NAMES = frozenset(
     {
@@ -239,6 +240,12 @@ class UriProjector:
         normalized = cls.normalize_uri(uri)
         return normalized == "mem://graph.md" or normalized.endswith("/graph.md")
 
+    @classmethod
+    def is_timeline_uri(cls, uri: str) -> bool:
+        """Return True if uri targets the virtual mem://timeline/ hierarchy."""
+        normalized = cls.normalize_uri(uri)
+        return normalized == "mem://timeline" or normalized.startswith("mem://timeline/")
+
     _escape_mermaid_label = staticmethod(_escape_mermaid_label)
     render_graph_mermaid = staticmethod(render_graph_mermaid)
 
@@ -273,6 +280,13 @@ class UriProjector:
     def filter_slots_for_uri(cls, uri: str, slots: list[MemorySlot]) -> list[MemorySlot]:
         """Filter slots to those strictly at or beneath normalized uri's path boundary."""
         return cls._filter_by_uri_scope(uri, slots)
+
+    @classmethod
+    def filter_resources_for_uri(
+        cls, uri: str, resources: list[MemoryResource]
+    ) -> list[MemoryResource]:
+        """Filter resources to those strictly at or beneath normalized uri's path boundary."""
+        return cls._filter_by_uri_scope(uri, resources)
 
     @staticmethod
     def slot_uri(space_id: str, subject_id: str, slot_key: str) -> str:
@@ -332,6 +346,7 @@ class UriProjector:
         items: list[MemoryItem],
         profile: UserProfile | None = None,
         slots: list[MemorySlot] | None = None,
+        resources: list[MemoryResource] | None = None,
     ) -> list[UriNode]:
         """Compute immediate directory and file UriNodes under base_uri."""
         norm_base = self.normalize_uri(base_uri)
@@ -343,6 +358,7 @@ class UriProjector:
 
         dir_items: dict[str, list[MemoryItem]] = defaultdict(list)
         dir_slots: dict[str, list[MemorySlot]] = defaultdict(list)
+        dir_resources: dict[str, list[MemoryResource]] = defaultdict(list)
         dir_virtual_counts: dict[str, int] = defaultdict(int)
         file_nodes: dict[str, UriNode] = {}
         slot_file_groups: dict[str, list[MemorySlot]] = defaultdict(list)
@@ -477,27 +493,59 @@ class UriProjector:
                             ),
                         )
 
+        for res in resources or ():
+            try:
+                norm_res = self.normalize_uri(res.uri_path)
+            except InvalidInputError:
+                continue
+            if not norm_res.startswith(dir_prefix):
+                continue
+            rel = norm_res[len(dir_prefix) :]
+            if not rel:
+                continue
+            if "/" in rel:
+                child_name = rel.split("/", 1)[0]
+                dir_resources[child_name].append(res)
+            else:
+                file_nodes.setdefault(
+                    rel,
+                    UriNode(
+                        uri=f"{dir_prefix}{rel}",
+                        name=rel,
+                        kind="file",
+                        item_count=max(1, res.chunk_count),
+                        abstract_l0=res.summary_l0.strip() or res.title or rel,
+                        memory_id=res.id,
+                    ),
+                )
+
         all_dir_names = sorted(
-            set(dir_items.keys()) | set(dir_virtual_counts.keys()) | set(dir_slots.keys())
+            set(dir_items.keys())
+            | set(dir_virtual_counts.keys())
+            | set(dir_slots.keys())
+            | set(dir_resources.keys())
         )
-        nodes: list[UriNode] = [
-            UriNode(
-                uri=f"{dir_prefix}{dname}/",
-                name=dname,
-                kind="dir",
-                item_count=(
-                    len(dir_items.get(dname, ()))
-                    + dir_virtual_counts.get(dname, 0)
-                    + len(dir_slots.get(dname, ()))
-                ),
-                abstract_l0=self._format_dir_abstract(
-                    dir_items.get(dname, []),
-                    dir_virtual_counts.get(dname, 0),
-                    len(dir_slots.get(dname, ())),
-                ),
+        nodes: list[UriNode] = []
+        for dname in all_dir_names:
+            d_items = dir_items.get(dname, [])
+            d_slots = dir_slots.get(dname, [])
+            d_res = dir_resources.get(dname, [])
+            d_virt = dir_virtual_counts.get(dname, 0)
+            base_abs = self._format_dir_abstract(d_items, d_virt, len(d_slots))
+            if d_res:
+                res_abs = f"{len(d_res)} 个文档资源"
+                abstract = f"{base_abs} | {res_abs}" if (d_items or d_slots or d_virt) else res_abs
+            else:
+                abstract = base_abs
+            nodes.append(
+                UriNode(
+                    uri=f"{dir_prefix}{dname}/",
+                    name=dname,
+                    kind="dir",
+                    item_count=len(d_items) + d_virt + len(d_slots) + len(d_res),
+                    abstract_l0=abstract,
+                )
             )
-            for dname in all_dir_names
-        ]
         nodes.extend(sorted(file_nodes.values(), key=lambda n: (n.name, n.uri)))
         return nodes
 
@@ -509,6 +557,7 @@ class UriProjector:
         profile: UserProfile | None = None,
         provenance_map: dict[str, list[MemorySource]] | None = None,
         slots: list[MemorySlot] | None = None,
+        resources: list[MemoryResource] | None = None,
     ) -> str:
         norm_uri = self.normalize_uri(uri)
 
@@ -547,14 +596,15 @@ class UriProjector:
 
         scoped = self.filter_items_for_uri(target_uri, items)
         scoped_slots = self.filter_slots_for_uri(target_uri, slots or [])
+        scoped_resources = self.filter_resources_for_uri(target_uri, resources or [])
 
         if effective_tier == UriTier.L0:
-            return self._render_l0_abstract(target_uri, scoped, scoped_slots)
+            return self._render_l0_abstract(target_uri, scoped, scoped_slots, scoped_resources)
 
         if effective_tier == UriTier.L1:
-            return self._render_l1_overview(target_uri, scoped, scoped_slots)
+            return self._render_l1_overview(target_uri, scoped, scoped_slots, scoped_resources)
 
-        if not scoped and not scoped_slots:
+        if not scoped and not scoped_slots and not scoped_resources:
             return f"# {target_uri} (L2 Details)\n\n(空)"
 
         prov_lookup = provenance_map or {}
@@ -635,6 +685,24 @@ class UriProjector:
                 "```",
             ]
             blocks.append("\n".join(slot_lines))
+
+        for res in scoped_resources:
+            tags_str = ", ".join(f"`{t}`" for t in res.tags) if res.tags else "(none)"
+            fence = _safe_markdown_fence(res.content)
+            res_lines = [
+                f"## {res.uri_path} (`{res.id}` | {res.title})",
+                (
+                    f"- 属性: visibility=`{res.visibility.value}` | "
+                    f"media_type=`{res.media_type}` | lines={res.line_count} | "
+                    f"chunks={res.chunk_count}"
+                ),
+                f"- 标签 (tags): {tags_str}",
+                "",
+                f"{fence}markdown",
+                res.content,
+                fence,
+            ]
+            blocks.append("\n".join(res_lines))
         return f"# {target_uri} (L2 Details)\n\n" + "\n\n".join(blocks)
 
     @staticmethod
@@ -642,35 +710,55 @@ class UriProjector:
         target_uri: str,
         items: list[MemoryItem],
         slots: list[MemorySlot] | None = None,
+        resources: list[MemoryResource] | None = None,
     ) -> str:
         slot_list = slots or []
-        if not items and not slot_list:
+        res_list = resources or []
+        if not items and not slot_list and not res_list:
             return f"# {target_uri} (L0 Abstract)\n\n共 0 条记忆。(空)"
-        if items and not slot_list:
+        if not items and not slot_list and res_list:
+            if len(res_list) == 1:
+                r = res_list[0]
+                return (
+                    f"# {target_uri} (L0 Abstract)\n\n"
+                    f"**{r.title}**: {r.summary_l0 or r.title} "
+                    f"({r.line_count} lines, {r.chunk_count} chunks)"
+                )
+            lines = [f"- `{r.id}` {r.title}: {r.summary_l0}" for r in res_list[:20]]
+            return (
+                f"# {target_uri} (L0 Abstract)\n\n共 {len(res_list)} 个文档资源。\n\n"
+                + "\n".join(lines)
+            )
+        if items and not slot_list and not res_list:
             counts = Counter(m.fact_type.value for m in items)
             dist = ", ".join(f"{ft}: {cnt}" for ft, cnt in sorted(counts.items()))
             return f"# {target_uri} (L0 Abstract)\n\n共 {len(items)} 条记忆（{dist}）。"
-        if not items and slot_list:
+        if not items and slot_list and not res_list:
             return (
                 f"# {target_uri} (L0 Abstract)\n\n"
                 f"共 {len(slot_list)} 个结构化槽位（slots: {len(slot_list)}）。"
             )
-        counts = Counter(m.fact_type.value for m in items)
-        dist = ", ".join(f"{ft}: {cnt}" for ft, cnt in sorted(counts.items()))
-        return (
-            f"# {target_uri} (L0 Abstract)\n\n"
-            f"共 {len(items)} 条记忆（{dist}），"
-            f"共 {len(slot_list)} 个结构化槽位（slots: {len(slot_list)}）。"
-        )
+        parts: list[str] = []
+        if items:
+            counts = Counter(m.fact_type.value for m in items)
+            dist = ", ".join(f"{ft}: {cnt}" for ft, cnt in sorted(counts.items()))
+            parts.append(f"共 {len(items)} 条记忆（{dist}）")
+        if slot_list:
+            parts.append(f"共 {len(slot_list)} 个结构化槽位（slots: {len(slot_list)}）")
+        if res_list:
+            parts.append(f"共 {len(res_list)} 个文档资源")
+        return f"# {target_uri} (L0 Abstract)\n\n" + "，".join(parts) + "。"
 
     @staticmethod
     def _render_l1_overview(
         target_uri: str,
         items: list[MemoryItem],
         slots: list[MemorySlot] | None = None,
+        resources: list[MemoryResource] | None = None,
     ) -> str:
         slot_list = slots or []
-        if not items and not slot_list:
+        res_list = resources or []
+        if not items and not slot_list and not res_list:
             return f"# {target_uri} (L1 Overview)\n\n(空)"
         grouped: dict[str, list[MemoryItem]] = defaultdict(list)
         for item in items:
@@ -696,7 +784,131 @@ class UriProjector:
                     f"v{s.version}, {date_str}): {val_preview}"
                 )
             sections.append("\n".join(slot_lines))
+        if res_list:
+            res_lines = ["## resources"]
+            for r in res_list:
+                date_str = r.created_at.strftime("%Y-%m-%d")
+                res_lines.append(
+                    f"### {r.title} (`{r.id}`, {date_str}, {r.line_count} lines)"
+                )
+                res_lines.append(r.outline_l1 or f"- {r.summary_l0}")
+            sections.append("\n".join(res_lines))
         return f"# {target_uri} (L1 Overview)\n\n" + "\n\n".join(sections)
+
+    @classmethod
+    def list_timeline_children(
+        cls,
+        uri: str,
+        items: list[MemoryItem],
+        resources: list[MemoryResource],
+    ) -> list[UriNode]:
+        """List YYYY-MM-DD timeline date buckets or per-date memory/resource entries."""
+        norm = cls.normalize_uri(uri).rstrip("/")
+        if norm == "mem://timeline":
+            by_date_items: dict[str, list[MemoryItem]] = defaultdict(list)
+            by_date_res: dict[str, list[MemoryResource]] = defaultdict(list)
+            for m in items:
+                by_date_items[m.valid_from.strftime("%Y-%m-%d")].append(m)
+            for r in resources:
+                by_date_res[r.created_at.strftime("%Y-%m-%d")].append(r)
+            all_dates = sorted(set(by_date_items) | set(by_date_res), reverse=True)
+            nodes: list[UriNode] = []
+            for d in all_dates:
+                mc = len(by_date_items.get(d, ()))
+                rc = len(by_date_res.get(d, ()))
+                parts: list[str] = []
+                if mc:
+                    parts.append(f"{mc} 条记忆")
+                if rc:
+                    parts.append(f"{rc} 个资源")
+                nodes.append(
+                    UriNode(
+                        uri=f"mem://timeline/{d}/",
+                        name=d,
+                        kind="dir",
+                        item_count=mc + rc,
+                        abstract_l0=" / ".join(parts),
+                    )
+                )
+            return nodes
+
+        suffix = norm[len("mem://timeline/") :]
+        if "/" in suffix:
+            return []
+        date_str = suffix
+        day_nodes: list[UriNode] = []
+        for m in items:
+            if m.valid_from.strftime("%Y-%m-%d") == date_str:
+                day_nodes.append(
+                    UriNode(
+                        uri=f"mem://timeline/{date_str}/{m.id}.md",
+                        name=f"{m.id}.md",
+                        kind="file",
+                        item_count=1,
+                        abstract_l0=m.summary_l0.strip() or m.text.strip()[:80],
+                        memory_id=m.id,
+                    )
+                )
+        for r in resources:
+            if r.created_at.strftime("%Y-%m-%d") == date_str:
+                day_nodes.append(
+                    UriNode(
+                        uri=f"mem://timeline/{date_str}/{r.id}.md",
+                        name=f"{r.id}.md",
+                        kind="file",
+                        item_count=max(1, r.chunk_count),
+                        abstract_l0=r.summary_l0.strip() or r.title,
+                        memory_id=r.id,
+                    )
+                )
+        day_nodes.sort(key=lambda n: n.name)
+        return day_nodes
+
+    @classmethod
+    def render_timeline_view(
+        cls,
+        uri: str,
+        items: list[MemoryItem],
+        resources: list[MemoryResource],
+        tier: UriTier = UriTier.L1,
+    ) -> str:
+        """Render progressive L0/L1/L2 view for mem://timeline/ root, date, or entry."""
+        norm = cls.normalize_uri(uri).rstrip("/")
+        rel = norm[len("mem://timeline") :].lstrip("/")
+        if not rel:
+            filtered_items = list(items)
+            filtered_res = list(resources)
+        else:
+            parts = rel.split("/")
+            date_str = parts[0]
+            filtered_items = [
+                m for m in items if m.valid_from.strftime("%Y-%m-%d") == date_str
+            ]
+            filtered_res = [
+                r for r in resources if r.created_at.strftime("%Y-%m-%d") == date_str
+            ]
+            if len(parts) >= 2:
+                entry_id = parts[1].removesuffix(".md")
+                filtered_items = [m for m in filtered_items if m.id == entry_id]
+                filtered_res = [r for r in filtered_res if r.id == entry_id]
+
+        if tier == UriTier.L0:
+            return cls._render_l0_abstract(norm, filtered_items, [], filtered_res)
+        if tier == UriTier.L1:
+            return cls._render_l1_overview(norm, filtered_items, [], filtered_res)
+        if not filtered_items and not filtered_res:
+            return f"# {norm} (L2 Details)\n\n(空)"
+        blocks: list[str] = []
+        for m in filtered_items:
+            blocks.append(
+                f"## {m.uri_path} (`{m.id}` | {m.valid_from.isoformat()})\n\n{m.text}"
+            )
+        for r in filtered_res:
+            blocks.append(
+                f"## {r.uri_path} (`{r.id}` | {r.title} | {r.created_at.isoformat()})\n\n"
+                f"{r.content}"
+            )
+        return f"# {norm} (L2 Details)\n\n" + "\n\n".join(blocks)
 
     @staticmethod
     def render_profile_md(profile: UserProfile) -> str:

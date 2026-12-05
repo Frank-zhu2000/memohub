@@ -31,10 +31,12 @@ from memohub.models import (
     ErasureStatus,
     ExtractStatus,
     FactType,
+    GrepCandidate,
     LinkType,
     MemoryItem,
     MemoryLayer,
     MemoryLink,
+    MemoryResource,
     MemoryRevision,
     MemorySlot,
     MemorySource,
@@ -42,6 +44,7 @@ from memohub.models import (
     PostScanVerificationResult,
     RecallFilters,
     RequestContext,
+    ResourceChunk,
     ReviewItem,
     ReviewKind,
     ReviewStatus,
@@ -51,6 +54,7 @@ from memohub.models import (
     SpaceRecord,
     SubjectKeyRecord,
     SubjectKeyStatus,
+    TagCountItem,
     TenantQuotaRecord,
     TenantResourceUsage,
     TenantUsageSummaryResponse,
@@ -60,12 +64,14 @@ from memohub.models import (
     UserProfile,
     Visibility,
     compute_subject_key_hash,
+    normalize_tags,
     utc_now,
 )
 from memohub.storage.base import (
     StorageRepository,
     build_erase_space_filter,
     build_recall_filter_sql,
+    build_resource_filter_sql,
     can_approve_review_item,
     compute_entity_owner_scope,
     eval_acl_manage_access,
@@ -76,6 +82,7 @@ from memohub.storage.base import (
     normalize_entity_name,
     normalize_restricted_uri_bucket,
     recall_filters_are_empty,
+    validate_resource_write_preconditions,
     validate_slot_write_preconditions,
 )
 from memohub.storage.tokenizer import build_pg_tsquery, tokenize_for_fts
@@ -568,6 +575,114 @@ def _entity_acl_clause(ctx: RequestContext, write: bool = False) -> tuple[str, l
     return sql, params
 
 
+def _scoped_acl_clause(
+    ctx: RequestContext, alias: str, *, write: bool = False
+) -> tuple[str, list[Any]]:
+    """Build 4-tier SQL ACL predicate for subject_id/agent_id/visibility/uri_path tables."""
+    is_admin = 1 if "admin" in ctx.roles else 0
+    perms_sql = "('write', 'admin')" if write else "('read', 'write', 'admin')"
+    uri_match_sql = _pg_uri_prefix_match_sql(f"{alias}.uri_path")
+    sql = f"""(
+        ({alias}.visibility = 'private' AND {alias}.subject_id = %s)
+        OR ({alias}.visibility = 'agent' AND {alias}.agent_id = %s)
+        OR (
+            {alias}.visibility = 'team' AND (
+                %s = 1
+                OR EXISTS (
+                    SELECT 1 FROM spaces sp
+                    WHERE sp.tenant_id = {alias}.tenant_id AND sp.id = {alias}.space_id
+                      AND sp.owner_id = %s
+                )
+                OR EXISTS (
+                    SELECT 1 FROM memory_acl a
+                    WHERE a.tenant_id = {alias}.tenant_id AND a.space_id = {alias}.space_id
+                      AND a.principal_id = %s AND a.permission IN {perms_sql}
+                )
+            )
+        )
+        OR (
+            {alias}.visibility = 'restricted' AND (
+                %s = 1
+                OR EXISTS (
+                    SELECT 1 FROM memory_acl a
+                    WHERE a.tenant_id = {alias}.tenant_id AND a.space_id = {alias}.space_id
+                      AND a.principal_id = %s AND a.permission IN {perms_sql}
+                      AND {uri_match_sql}
+                )
+            )
+        )
+    )"""
+    params: list[Any] = [
+        ctx.user_id,
+        ctx.agent_id,
+        is_admin,
+        ctx.user_id,
+        ctx.user_id,
+        is_admin,
+        ctx.user_id,
+    ]
+    return sql, params
+
+
+def _row_to_resource(
+    row: dict[str, Any], tags: list[str] | None = None
+) -> MemoryResource:
+    return MemoryResource(
+        id=str(row["id"]),
+        tenant_id=str(row["tenant_id"]),
+        space_id=str(row["space_id"]),
+        subject_id=str(row["subject_id"]),
+        agent_id=str(row["agent_id"]),
+        visibility=Visibility(str(row["visibility"])),
+        uri_path=str(row["uri_path"]),
+        title=str(row["title"]),
+        summary_l0=str(row["summary_l0"]),
+        outline_l1=str(row["outline_l1"]),
+        content=str(row["content"]),
+        content_hash=str(row["content_hash"]),
+        char_count=int(row["char_count"]),
+        line_count=int(row["line_count"]),
+        chunk_count=int(row["chunk_count"]),
+        pii_redacted=bool(row["pii_redacted"]),
+        matched_guard_rules=_parse_json(row.get("matched_guard_rules_json"), []),
+        metadata=_parse_json(row.get("metadata_json"), {}),
+        tags=list(tags or []),
+        media_type=str(row.get("media_type") or "text/markdown"),
+        attachment_uri=row.get("attachment_uri"),
+        source_connector=row.get("source_connector"),
+        external_etag=row.get("external_etag"),
+        external_ref=row.get("external_ref"),
+        status="deleted" if str(row.get("status", "active")) == "deleted" else "active",
+        created_at=_parse_dt(row.get("created_at")) or utc_now(),
+        updated_at=_parse_dt(row.get("updated_at")) or utc_now(),
+        deleted_at=_parse_dt(row.get("deleted_at")),
+    )
+
+
+def _row_to_resource_chunk(
+    row: dict[str, Any], tags: list[str] | None = None
+) -> ResourceChunk:
+    return ResourceChunk(
+        id=str(row["id"]),
+        tenant_id=str(row["tenant_id"]),
+        space_id=str(row["space_id"]),
+        resource_id=str(row["resource_id"]),
+        subject_id=str(row["subject_id"]),
+        agent_id=str(row["agent_id"]),
+        visibility=Visibility(str(row["visibility"])),
+        uri_path=str(row["uri_path"]),
+        chunk_index=int(row["chunk_index"]),
+        heading_breadcrumb=str(row.get("heading_breadcrumb") or ""),
+        start_line=int(row["start_line"]),
+        end_line=int(row["end_line"]),
+        text=str(row["text"]),
+        fts_tokens=str(row.get("fts_tokens") or ""),
+        content_hash=str(row.get("content_hash") or ""),
+        tags=list(tags or []),
+        created_at=_parse_dt(row.get("created_at")) or utc_now(),
+    )
+
+
 def _slot_acl_clause(ctx: RequestContext, write: bool = False) -> tuple[str, list[Any]]:
     is_admin = 1 if "admin" in ctx.roles else 0
     perms_sql = "('write', 'admin')" if write else "('read', 'write', 'admin')"
@@ -930,6 +1045,9 @@ class PostgresRepository(StorageRepository):
         "erasure_requests",
         "tenant_quotas",
         "usage_ledger",
+        "memory_resources",
+        "resource_chunks",
+        "memory_tags",
     )
 
     def __init__(
@@ -2313,6 +2431,15 @@ class PostgresRepository(StorageRepository):
             blobs_filter = build_erase_space_filter(
                 "cold_archive_blobs", space_id, exclude_personal=exclude_personal, pg=True
             )
+            resources_filter = build_erase_space_filter(
+                "memory_resources", space_id, exclude_personal=exclude_personal, pg=True
+            )
+            chunks_filter = build_erase_space_filter(
+                "resource_chunks", space_id, exclude_personal=exclude_personal, pg=True
+            )
+            tags_filter = build_erase_space_filter(
+                "memory_tags", space_id, exclude_personal=exclude_personal, pg=True
+            )
             scoped_prefix_params: list[Any] = (
                 [ctx.tenant_id, space_id] if space_id is not None else [ctx.tenant_id]
             )
@@ -2460,6 +2587,51 @@ class PostgresRepository(StorageRepository):
             )
             reviews_count = max(0, int(cur.rowcount or 0))
 
+            await cur.execute(
+                f"""
+                DELETE FROM memory_tags
+                WHERE tenant_id = %s{tags_filter}
+                  AND (
+                      subject_id = %s
+                      OR (target_kind = 'memory' AND target_id = ANY(%s))
+                      OR (
+                          target_kind = 'resource'
+                          AND target_id IN (
+                              SELECT id FROM memory_resources
+                              WHERE tenant_id = %s AND subject_id = %s{resources_filter}
+                          )
+                      )
+                  )
+                """,
+                [*scoped_prefix_params, subject_id, erased_memory_ids, *subject_params],
+            )
+            tags_count = max(0, int(cur.rowcount or 0))
+
+            await cur.execute(
+                f"""
+                DELETE FROM resource_chunks
+                WHERE tenant_id = %s{chunks_filter}
+                  AND (
+                      subject_id = %s
+                      OR resource_id IN (
+                          SELECT id FROM memory_resources
+                          WHERE tenant_id = %s AND subject_id = %s{resources_filter}
+                      )
+                  )
+                """,
+                [*scoped_prefix_params, subject_id, *subject_params],
+            )
+            chunks_count = max(0, int(cur.rowcount or 0))
+
+            await cur.execute(
+                f"""
+                DELETE FROM memory_resources
+                WHERE tenant_id = %s AND subject_id = %s{resources_filter}
+                """,
+                subject_params,
+            )
+            resources_count = max(0, int(cur.rowcount or 0))
+
             attrs_ref_sql = _pg_attrs_has_entity_id_sql("m", "= entities.id")
             await cur.execute(
                 f"""
@@ -2526,6 +2698,9 @@ class PostgresRepository(StorageRepository):
                 "memory_links": links_count,
                 "entities": entities_count,
                 "archive_blobs": archive_blobs_count,
+                "memory_resources": resources_count,
+                "resource_chunks": chunks_count,
+                "memory_tags": tags_count,
                 "destroyed_keys": destroyed_keys_count,
             }
 
@@ -5706,6 +5881,15 @@ class PostgresRepository(StorageRepository):
         blobs_filter = build_erase_space_filter(
             "cold_archive_blobs", space_id, exclude_personal=exclude_personal, pg=True
         )
+        resources_filter = build_erase_space_filter(
+            "memory_resources", space_id, exclude_personal=exclude_personal, pg=True
+        )
+        chunks_filter = build_erase_space_filter(
+            "resource_chunks", space_id, exclude_personal=exclude_personal, pg=True
+        )
+        tags_filter = build_erase_space_filter(
+            "memory_tags", space_id, exclude_personal=exclude_personal, pg=True
+        )
         subject_params: list[Any] = (
             [ctx.tenant_id, subject_id, space_id]
             if space_id is not None
@@ -5962,6 +6146,54 @@ class PostgresRepository(StorageRepository):
         reviews_count = int(reviews_row["cnt"]) if reviews_row is not None else 0
 
         await cur.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM memory_resources
+            WHERE tenant_id = %s AND subject_id = %s{resources_filter}
+            """,
+            subject_params,
+        )
+        resources_row = await cur.fetchone()
+        resources_count = int(resources_row["cnt"]) if resources_row is not None else 0
+
+        await cur.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM resource_chunks
+            WHERE tenant_id = %s{chunks_filter}
+              AND (
+                  subject_id = %s
+                  OR resource_id IN (
+                      SELECT id FROM memory_resources
+                      WHERE tenant_id = %s AND subject_id = %s{resources_filter}
+                  )
+              )
+            """,
+            [*scoped_prefix_params, subject_id, *subject_params],
+        )
+        chunks_row = await cur.fetchone()
+        chunks_count = int(chunks_row["cnt"]) if chunks_row is not None else 0
+
+        await cur.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM memory_tags
+            WHERE tenant_id = %s{tags_filter}
+              AND (
+                  subject_id = %s
+                  OR (target_kind = 'memory' AND target_id = ANY(%s))
+                  OR (
+                      target_kind = 'resource'
+                      AND target_id IN (
+                          SELECT id FROM memory_resources
+                          WHERE tenant_id = %s AND subject_id = %s{resources_filter}
+                      )
+                  )
+              )
+            """,
+            [*scoped_prefix_params, subject_id, erased_memory_ids, *subject_params],
+        )
+        tags_row = await cur.fetchone()
+        tags_count = int(tags_row["cnt"]) if tags_row is not None else 0
+
+        await cur.execute(
             """
             SELECT COUNT(*) AS cnt FROM cold_archive_blobs
             WHERE tenant_id = %s AND subject_id = %s
@@ -5997,11 +6229,16 @@ class PostgresRepository(StorageRepository):
             "memory_links": links_count,
             "entities": entities_count,
             "archive_blobs": archive_blobs_count,
+            "memory_resources": resources_count,
+            "resource_chunks": chunks_count,
+            "memory_tags": tags_count,
         }
         if include_orphans:
             counts["active_subject_keys"] = active_keys_count
             counts["memory_vec"] = 0
             counts["memory_fts"] = 0
+            counts["resource_chunks_vec"] = 0
+            counts["resource_chunks_fts"] = 0
         else:
             counts["active_keys"] = active_keys_count
         return counts
@@ -6344,6 +6581,16 @@ class PostgresRepository(StorageRepository):
 
             await cur.execute(
                 """
+                SELECT COALESCE(SUM(OCTET_LENGTH(content)), 0) AS resources_bytes
+                FROM memory_resources
+                WHERE tenant_id = %s AND status = 'active' AND deleted_at IS NULL
+                """,
+                (tenant_id,),
+            )
+            resources_row = await cur.fetchone()
+
+            await cur.execute(
+                """
                 SELECT COALESCE(SUM(plaintext_bytes), 0) AS archive_bytes
                 FROM cold_archive_blobs
                 WHERE tenant_id = %s
@@ -6367,12 +6614,822 @@ class PostgresRepository(StorageRepository):
         active_memories = int(items_row["active_memories"]) if items_row is not None else 0
         items_bytes = int(items_row["items_bytes"]) if items_row is not None else 0
         sources_bytes = int(sources_row["sources_bytes"]) if sources_row is not None else 0
+        resources_bytes = int(resources_row["resources_bytes"]) if resources_row is not None else 0
         archive_bytes = int(archive_row["archive_bytes"]) if archive_row is not None else 0
         month_tokens = int(usage_row["current_month_tokens"]) if usage_row is not None else 0
         month_cost = float(usage_row["current_month_cost_usd"]) if usage_row is not None else 0.0
         return TenantResourceUsage(
             active_memories=active_memories,
-            storage_bytes=items_bytes + sources_bytes + archive_bytes,
+            storage_bytes=items_bytes + sources_bytes + resources_bytes + archive_bytes,
             current_month_tokens=month_tokens,
             current_month_cost_usd=round(month_cost, 8),
         )
+
+    async def _hydrate_tags_map(
+        self,
+        cur: Any,
+        tenant_id: str,
+        target_kind: Literal["memory", "resource"],
+        target_ids: list[str],
+    ) -> dict[str, list[str]]:
+        if not target_ids:
+            return {}
+        await cur.execute(
+            """
+            SELECT target_id, tag
+            FROM memory_tags
+            WHERE tenant_id = %s AND target_kind = %s AND target_id = ANY(%s)
+            ORDER BY tag ASC
+            """,
+            (tenant_id, target_kind, target_ids),
+        )
+        rows = await cur.fetchall()
+        tags_map: dict[str, list[str]] = {}
+        for r in rows:
+            tags_map.setdefault(str(r["target_id"]), []).append(str(r["tag"]))
+        return tags_map
+
+    async def _upsert_tags_in_tx(
+        self,
+        cur: Any,
+        tenant_id: str,
+        space_id: str,
+        *,
+        target_kind: Literal["memory", "resource"],
+        target_id: str,
+        subject_id: str,
+        visibility: Visibility,
+        uri_path: str,
+        agent_id: str,
+        tags: list[str],
+    ) -> list[str]:
+        cleaned = normalize_tags(tags, max_tags=5)
+        if not cleaned:
+            return []
+        now_utc = utc_now()
+        for tag in cleaned:
+            await cur.execute(
+                """
+                INSERT INTO memory_tags (
+                    tenant_id, space_id, subject_id, target_kind, target_id,
+                    tag, visibility, uri_path, agent_id, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_id, target_kind, target_id, tag) DO NOTHING
+                """,
+                (
+                    tenant_id,
+                    space_id,
+                    subject_id,
+                    target_kind,
+                    target_id,
+                    tag,
+                    visibility.value,
+                    uri_path,
+                    agent_id,
+                    now_utc,
+                ),
+            )
+        return cleaned
+
+    async def save_resource_with_chunks(
+        self,
+        ctx: RequestContext,
+        resource: MemoryResource,
+        chunks: list[ResourceChunk],
+        embeddings: list[list[float]],
+        tags: list[str] | None = None,
+    ) -> tuple[MemoryResource, bool]:
+        validate_resource_write_preconditions(ctx, resource)
+        if len(chunks) != len(embeddings):
+            raise InvalidInputError(
+                f"Chunk count ({len(chunks)}) does not match embedding count ({len(embeddings)})"
+            )
+        for emb in embeddings:
+            self._assert_embedding_dim(emb)
+        cleaned_tags = normalize_tags(tags if tags is not None else resource.tags, max_tags=5)
+
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            space_row = await self._fetch_space_write_row(cur, ctx, resource.space_id)
+            if not eval_space_write_access(ctx, resource.space_id, space_row):
+                raise PermissionError(f"Write access denied for space '{resource.space_id}'")
+            if resource.visibility == Visibility.RESTRICTED:
+                await self._assert_restricted_slot_writable(
+                    cur, ctx, resource.space_id, resource.uri_path
+                )
+
+            await cur.execute(
+                """
+                SELECT * FROM memory_resources
+                WHERE tenant_id = %s AND space_id = %s AND subject_id = %s
+                  AND content_hash = %s AND status = 'active' AND deleted_at IS NULL
+                LIMIT 1
+                """,
+                (
+                    ctx.tenant_id,
+                    resource.space_id,
+                    resource.subject_id,
+                    resource.content_hash,
+                ),
+            )
+            existing = await cur.fetchone()
+            if existing is not None:
+                existing_id = str(existing["id"])
+                if cleaned_tags:
+                    await self._upsert_tags_in_tx(
+                        cur,
+                        ctx.tenant_id,
+                        resource.space_id,
+                        target_kind="resource",
+                        target_id=existing_id,
+                        subject_id=str(existing["subject_id"]),
+                        visibility=Visibility(str(existing["visibility"])),
+                        uri_path=str(existing["uri_path"]),
+                        agent_id=str(existing["agent_id"]),
+                        tags=cleaned_tags,
+                    )
+                tmap = await self._hydrate_tags_map(cur, ctx.tenant_id, "resource", [existing_id])
+                return _row_to_resource(existing, tmap.get(existing_id, [])), False
+
+            try:
+                await cur.execute(
+                    """
+                    INSERT INTO memory_resources (
+                        id, tenant_id, space_id, subject_id, agent_id, visibility, uri_path,
+                        title, summary_l0, outline_l1, content, content_hash,
+                        char_count, line_count, chunk_count, pii_redacted,
+                        matched_guard_rules_json, metadata_json, media_type,
+                        attachment_uri, source_connector, external_etag, external_ref,
+                        status, created_at, updated_at, deleted_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    )
+                    RETURNING *
+                    """,
+                    (
+                        resource.id,
+                        ctx.tenant_id,
+                        resource.space_id,
+                        resource.subject_id,
+                        resource.agent_id,
+                        resource.visibility.value,
+                        resource.uri_path,
+                        resource.title,
+                        resource.summary_l0,
+                        resource.outline_l1,
+                        resource.content,
+                        resource.content_hash,
+                        resource.char_count,
+                        resource.line_count,
+                        len(chunks),
+                        bool(resource.pii_redacted),
+                        Jsonb(resource.matched_guard_rules),
+                        Jsonb(resource.metadata),
+                        resource.media_type,
+                        resource.attachment_uri,
+                        resource.source_connector,
+                        resource.external_etag,
+                        resource.external_ref,
+                        resource.status,
+                        _ensure_utc(resource.created_at),
+                        _ensure_utc(resource.updated_at),
+                        _ensure_utc(resource.deleted_at),
+                    ),
+                )
+            except psycopg.errors.InsufficientPrivilege as exc:
+                raise PermissionError("Cross-tenant resource write denied by RLS") from exc
+            stored_row = await cur.fetchone()
+            assert stored_row is not None
+
+            for chk, emb in zip(chunks, embeddings, strict=True):
+                fts_tokens = chk.fts_tokens or tokenize_for_fts(
+                    f"{chk.heading_breadcrumb} {chk.text}".strip()
+                )
+                content_hash = chk.content_hash or hashlib.md5(
+                    chk.text.encode("utf-8")
+                ).hexdigest()
+                await cur.execute(
+                    """
+                    INSERT INTO resource_chunks (
+                        id, tenant_id, space_id, resource_id, subject_id, agent_id,
+                        visibility, uri_path, chunk_index, heading_breadcrumb,
+                        start_line, end_line, text, fts_tokens, embedding,
+                        content_hash, created_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    )
+                    """,
+                    (
+                        chk.id,
+                        ctx.tenant_id,
+                        resource.space_id,
+                        resource.id,
+                        resource.subject_id,
+                        resource.agent_id,
+                        resource.visibility.value,
+                        resource.uri_path,
+                        chk.chunk_index,
+                        chk.heading_breadcrumb,
+                        chk.start_line,
+                        chk.end_line,
+                        chk.text,
+                        fts_tokens,
+                        Vector(emb),
+                        content_hash,
+                        _ensure_utc(chk.created_at),
+                    ),
+                )
+
+            if cleaned_tags:
+                await self._upsert_tags_in_tx(
+                    cur,
+                    ctx.tenant_id,
+                    resource.space_id,
+                    target_kind="resource",
+                    target_id=resource.id,
+                    subject_id=resource.subject_id,
+                    visibility=resource.visibility,
+                    uri_path=resource.uri_path,
+                    agent_id=resource.agent_id,
+                    tags=cleaned_tags,
+                )
+
+            return _row_to_resource(stored_row, cleaned_tags), True
+
+    async def get_resource(
+        self, ctx: RequestContext, space_id: str, resource_id: str
+    ) -> MemoryResource | None:
+        acl_sql, acl_params = _scoped_acl_clause(ctx, "r")
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT r.* FROM memory_resources r
+                WHERE r.tenant_id = %s AND r.space_id = %s AND r.id = %s
+                  AND r.status = 'active' AND r.deleted_at IS NULL
+                  AND {acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, space_id, resource_id, *acl_params],
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            tmap = await self._hydrate_tags_map(cur, ctx.tenant_id, "resource", [resource_id])
+            return _row_to_resource(row, tmap.get(resource_id, []))
+
+    async def list_resources(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        uri_prefix: str | None = None,
+        tag: str | None = None,
+        as_of: datetime | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[MemoryResource], int]:
+        if limit <= 0:
+            return [], 0
+        safe_offset = max(0, offset)
+        acl_sql, acl_params = _scoped_acl_clause(ctx, "r")
+        clauses = ["r.tenant_id = %s", "r.space_id = %s", acl_sql]
+        params: list[Any] = [ctx.tenant_id, space_id, *acl_params]
+        if as_of is None:
+            clauses.append("r.status = 'active' AND r.deleted_at IS NULL")
+        else:
+            as_of_utc = _ensure_utc(as_of)
+            clauses.append(
+                "r.created_at <= %s AND (r.deleted_at IS NULL OR r.deleted_at > %s)"
+            )
+            params.extend([as_of_utc, as_of_utc])
+        if uri_prefix and uri_prefix != "mem://":
+            clauses.append("LEFT(r.uri_path, LENGTH(%s)) = %s")
+            params.extend([uri_prefix, uri_prefix])
+        if tag is not None:
+            norm_tag = normalize_tags([tag], max_tags=1)[0]
+            clauses.append(
+                "EXISTS ("
+                "SELECT 1 FROM memory_tags mt "
+                "WHERE mt.tenant_id = r.tenant_id AND mt.target_kind = 'resource' "
+                "AND mt.target_id = r.id AND mt.tag = %s"
+                ")"
+            )
+            params.append(norm_tag)
+        where_sql = " AND ".join(clauses)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"SELECT COUNT(*) AS total FROM memory_resources r WHERE {where_sql}",
+                params,
+            )
+            total_row = await cur.fetchone()
+            total = int(total_row["total"]) if total_row is not None else 0
+            await cur.execute(
+                f"""
+                SELECT r.* FROM memory_resources r
+                WHERE {where_sql}
+                ORDER BY r.created_at DESC, r.id DESC
+                LIMIT %s OFFSET %s
+                """,
+                [*params, limit, safe_offset],
+            )
+            rows = await cur.fetchall()
+            rids = [str(r["id"]) for r in rows]
+            tmap = await self._hydrate_tags_map(cur, ctx.tenant_id, "resource", rids)
+            return [_row_to_resource(r, tmap.get(str(r["id"]), [])) for r in rows], total
+
+    async def list_resource_chunks(
+        self, ctx: RequestContext, space_id: str, resource_id: str
+    ) -> list[ResourceChunk]:
+        acl_sql, acl_params = _scoped_acl_clause(ctx, "c")
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT c.*
+                FROM resource_chunks c
+                JOIN memory_resources r
+                  ON r.tenant_id = c.tenant_id AND r.id = c.resource_id
+                WHERE c.tenant_id = %s AND c.space_id = %s AND c.resource_id = %s
+                  AND r.status = 'active' AND r.deleted_at IS NULL
+                  AND {acl_sql}
+                ORDER BY c.chunk_index ASC, c.id ASC
+                """,
+                [ctx.tenant_id, space_id, resource_id, *acl_params],
+            )
+            rows = await cur.fetchall()
+            if not rows:
+                return []
+            tmap = await self._hydrate_tags_map(cur, ctx.tenant_id, "resource", [resource_id])
+            tags = tmap.get(resource_id, [])
+            return [_row_to_resource_chunk(r, tags) for r in rows]
+
+    async def delete_resource(
+        self, ctx: RequestContext, space_id: str, resource_id: str
+    ) -> dict[str, int] | None:
+        write_acl_sql, write_acl_params = _scoped_acl_clause(ctx, "r", write=True)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                """
+                SELECT id, visibility, subject_id, space_id FROM memory_resources
+                WHERE tenant_id = %s AND space_id = %s AND id = %s
+                  AND status = 'active' AND deleted_at IS NULL
+                LIMIT 1
+                FOR UPDATE
+                """,
+                (ctx.tenant_id, space_id, resource_id),
+            )
+            existing = await cur.fetchone()
+            if existing is None:
+                return None
+            await cur.execute(
+                "SELECT kind, owner_id FROM spaces WHERE tenant_id = %s AND id = %s LIMIT 1",
+                (ctx.tenant_id, space_id),
+            )
+            space_row = await cur.fetchone()
+            if (
+                space_row is not None
+                and space_row["kind"] == SpaceKind.PERSONAL.value
+                and space_row["owner_id"] != ctx.user_id
+            ):
+                raise PermissionError("Cannot delete resource in another user's personal space")
+            await cur.execute(
+                f"""
+                SELECT 1 FROM memory_resources r
+                WHERE r.tenant_id = %s AND r.space_id = %s AND r.id = %s
+                  AND {write_acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, space_id, resource_id, *write_acl_params],
+            )
+            if await cur.fetchone() is None:
+                raise PermissionError("Write ACL denied for resource deletion")
+
+            await cur.execute(
+                """
+                DELETE FROM resource_chunks
+                WHERE tenant_id = %s AND space_id = %s AND resource_id = %s
+                """,
+                (ctx.tenant_id, space_id, resource_id),
+            )
+            chunks_count = max(0, int(cur.rowcount or 0))
+            await cur.execute(
+                """
+                DELETE FROM memory_tags
+                WHERE tenant_id = %s AND target_kind = 'resource' AND target_id = %s
+                """,
+                (ctx.tenant_id, resource_id),
+            )
+            tags_count = max(0, int(cur.rowcount or 0))
+            await cur.execute(
+                """
+                DELETE FROM memory_resources
+                WHERE tenant_id = %s AND space_id = %s AND id = %s
+                """,
+                (ctx.tenant_id, space_id, resource_id),
+            )
+            res_count = max(0, int(cur.rowcount or 0))
+            return {"resources": res_count, "chunks": chunks_count, "tags": tags_count}
+
+    async def hybrid_search_resources(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        query: str,
+        query_embedding: list[float],
+        *,
+        uri_prefix: str | None = None,
+        top_k: int = 10,
+        filters: RecallFilters | None = None,
+    ) -> list[ResourceChunk]:
+        self._assert_embedding_dim(query_embedding)
+        if top_k <= 0:
+            return []
+        if filters is not None and (
+            (filters.visibilities is not None and not filters.visibilities)
+            or (filters.tags is not None and not filters.tags)
+        ):
+            return []
+
+        acl_sql, acl_params = _scoped_acl_clause(ctx, "c")
+        filter_clauses, filter_params = build_resource_filter_sql(filters, pg=True)
+        shared_clauses = [
+            "c.tenant_id = %s",
+            "c.space_id = %s",
+            "r.status = 'active'",
+            "r.deleted_at IS NULL",
+            acl_sql,
+            *filter_clauses,
+        ]
+        shared_params: list[Any] = [ctx.tenant_id, space_id, *acl_params, *filter_params]
+        if uri_prefix and uri_prefix != "mem://":
+            shared_clauses.append("LEFT(c.uri_path, LENGTH(%s)) = %s")
+            shared_params.extend([uri_prefix, uri_prefix])
+        shared_where = " AND ".join(shared_clauses)
+
+        candidate_limit = max(top_k * 5, 50)
+        vec_param = Vector(query_embedding)
+        pg_tsquery = build_pg_tsquery(query)
+
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT c.*, (c.embedding <=> %s) AS _vec_dist
+                FROM resource_chunks c
+                JOIN memory_resources r
+                  ON r.tenant_id = c.tenant_id AND r.id = c.resource_id
+                WHERE {shared_where}
+                  AND c.embedding IS NOT NULL
+                ORDER BY c.embedding <=> %s ASC
+                LIMIT %s
+                """,
+                [vec_param, *shared_params, vec_param, candidate_limit],
+            )
+            vec_rows = await cur.fetchall()
+
+            fts_rows: list[dict[str, Any]] = []
+            if pg_tsquery:
+                await cur.execute(
+                    f"""
+                    SELECT c.*, ts_rank_cd(c.fts_tsv, to_tsquery('simple', %s)) AS _fts_score
+                    FROM resource_chunks c
+                    JOIN memory_resources r
+                      ON r.tenant_id = c.tenant_id AND r.id = c.resource_id
+                    WHERE {shared_where}
+                      AND c.fts_tsv @@ to_tsquery('simple', %s)
+                    ORDER BY _fts_score DESC, c.created_at ASC, c.id ASC
+                    LIMIT %s
+                    """,
+                    [pg_tsquery, *shared_params, pg_tsquery, candidate_limit],
+                )
+                fts_rows = await cur.fetchall()
+
+            rrf_scores: dict[str, float] = {}
+            rows_by_id: dict[str, dict[str, Any]] = {}
+            for rank, row in enumerate(vec_rows, start=1):
+                cid = str(row["id"])
+                rows_by_id[cid] = row
+                rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 1.0 / (_RRF_K + rank)
+            for rank, row in enumerate(fts_rows, start=1):
+                cid = str(row["id"])
+                rows_by_id.setdefault(cid, row)
+                rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 1.0 / (_RRF_K + rank)
+            if not rrf_scores:
+                return []
+
+            ranked_ids = sorted(
+                rrf_scores,
+                key=lambda cid: (
+                    -rrf_scores[cid],
+                    _parse_dt(rows_by_id[cid]["created_at"]) or utc_now(),
+                    cid,
+                ),
+            )[:top_k]
+            ordered = [rows_by_id[cid] for cid in ranked_ids]
+            res_ids = list(dict.fromkeys(str(r["resource_id"]) for r in ordered))
+            tmap = await self._hydrate_tags_map(cur, ctx.tenant_id, "resource", res_ids)
+            return [_row_to_resource_chunk(r, tmap.get(str(r["resource_id"]), [])) for r in ordered]
+
+    async def upsert_tags(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        target_kind: Literal["memory", "resource"],
+        target_id: str,
+        subject_id: str,
+        visibility: Visibility,
+        uri_path: str,
+        agent_id: str,
+        tags: list[str],
+    ) -> list[str]:
+        cleaned = normalize_tags(tags, max_tags=5)
+        if not cleaned:
+            return []
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            return await self._upsert_tags_in_tx(
+                cur,
+                ctx.tenant_id,
+                space_id,
+                target_kind=target_kind,
+                target_id=target_id,
+                subject_id=subject_id,
+                visibility=visibility,
+                uri_path=uri_path,
+                agent_id=agent_id,
+                tags=cleaned,
+            )
+
+    async def list_space_tags(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        prefix: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[TagCountItem], int]:
+        if limit <= 0:
+            return [], 0
+        safe_offset = max(0, offset)
+        acl_sql, acl_params = _scoped_acl_clause(ctx, "t")
+        clauses = [
+            "t.tenant_id = %s",
+            "t.space_id = %s",
+            acl_sql,
+            """(
+                (t.target_kind = 'memory' AND EXISTS (
+                    SELECT 1 FROM memory_items m
+                    WHERE m.tenant_id = t.tenant_id AND m.id = t.target_id
+                      AND m.status = 'active' AND m.valid_to IS NULL
+                ))
+                OR (t.target_kind = 'resource' AND EXISTS (
+                    SELECT 1 FROM memory_resources r
+                    WHERE r.tenant_id = t.tenant_id AND r.id = t.target_id
+                      AND r.status = 'active' AND r.deleted_at IS NULL
+                ))
+            )""",
+        ]
+        params: list[Any] = [ctx.tenant_id, space_id, *acl_params]
+        if prefix:
+            norm_prefix = prefix.strip().lower()
+            if norm_prefix:
+                clauses.append("LEFT(t.tag, LENGTH(%s)) = %s")
+                params.extend([norm_prefix, norm_prefix])
+        where_sql = " AND ".join(clauses)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"SELECT COUNT(DISTINCT t.tag) AS total FROM memory_tags t WHERE {where_sql}",
+                params,
+            )
+            total_row = await cur.fetchone()
+            total = int(total_row["total"]) if total_row is not None else 0
+            await cur.execute(
+                f"""
+                SELECT
+                    t.tag,
+                    COUNT(*) AS cnt,
+                    SUM(CASE WHEN t.target_kind = 'memory' THEN 1 ELSE 0 END) AS memory_cnt,
+                    SUM(CASE WHEN t.target_kind = 'resource' THEN 1 ELSE 0 END) AS resource_cnt
+                FROM memory_tags t
+                WHERE {where_sql}
+                GROUP BY t.tag
+                ORDER BY cnt DESC, t.tag ASC
+                LIMIT %s OFFSET %s
+                """,
+                [*params, limit, safe_offset],
+            )
+            rows = await cur.fetchall()
+            items = [
+                TagCountItem(
+                    tag=str(r["tag"]),
+                    count=int(r["cnt"]),
+                    memory_count=int(r["memory_cnt"] or 0),
+                    resource_count=int(r["resource_cnt"] or 0),
+                )
+                for r in rows
+            ]
+            return items, total
+
+    async def scan_grep_candidates(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        uri_prefix: str = "mem://",
+        as_of: datetime | None = None,
+        include_kinds: list[Literal["memory", "resource", "ref", "slot"]] | None = None,
+        limit: int = 2000,
+    ) -> list[GrepCandidate]:
+        if limit <= 0:
+            return []
+        kinds = list(dict.fromkeys(include_kinds or ["memory", "resource", "ref", "slot"]))
+        candidates: list[GrepCandidate] = []
+        has_uri_filter = bool(uri_prefix and uri_prefix != "mem://")
+
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            if ("memory" in kinds or "ref" in kinds) and len(candidates) < limit:
+                temp_sql, temp_params = _temporal_clause(as_of)
+                acl_sql, acl_params = _acl_clause(ctx)
+                clauses = ["m.tenant_id = %s", "m.space_id = %s", temp_sql, acl_sql]
+                params: list[Any] = [ctx.tenant_id, space_id, *temp_params, *acl_params]
+                if has_uri_filter:
+                    clauses.append("LEFT(m.uri_path, LENGTH(%s)) = %s")
+                    params.extend([uri_prefix, uri_prefix])
+                if "memory" in kinds and "ref" not in kinds:
+                    clauses.append(
+                        "COALESCE((m.attrs_json ->> 'offloaded')::boolean, FALSE) = FALSE"
+                    )
+                elif "ref" in kinds and "memory" not in kinds:
+                    clauses.append(
+                        "COALESCE((m.attrs_json ->> 'offloaded')::boolean, FALSE) = TRUE"
+                    )
+                rem = limit - len(candidates)
+                await cur.execute(
+                    f"""
+                    SELECT m.id, m.uri_path, m.text, m.attrs_json
+                    FROM memory_items m
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY m.uri_path ASC, m.id ASC
+                    LIMIT %s
+                    """,
+                    [*params, rem],
+                )
+                rows = await cur.fetchall()
+                ref_ids: list[str] = []
+                parsed_rows: list[tuple[dict[str, Any], bool]] = []
+                for r in rows:
+                    attrs = _parse_json(r.get("attrs_json"), {})
+                    is_ref = bool(attrs.get("offloaded"))
+                    parsed_rows.append((r, is_ref))
+                    if is_ref:
+                        ref_ids.append(str(r["id"]))
+                ref_source_texts: dict[str, str] = {}
+                if ref_ids:
+                    await cur.execute(
+                        """
+                        SELECT p.memory_id, s.content
+                        FROM memory_provenance p
+                        JOIN memory_sources s
+                          ON s.tenant_id = p.tenant_id AND s.id = p.source_id
+                        WHERE p.tenant_id = %s AND p.memory_id = ANY(%s)
+                          AND s.deleted_at IS NULL
+                        ORDER BY s.created_at ASC, s.id ASC
+                        """,
+                        (ctx.tenant_id, ref_ids),
+                    )
+                    for sr in await cur.fetchall():
+                        mid = str(sr["memory_id"])
+                        if mid in ref_source_texts:
+                            ref_source_texts[mid] += "\n" + str(sr["content"])
+                        else:
+                            ref_source_texts[mid] = str(sr["content"])
+                for r, is_ref in parsed_rows:
+                    if len(candidates) >= limit:
+                        break
+                    mid = str(r["id"])
+                    if is_ref:
+                        if "ref" in kinds:
+                            candidates.append(
+                                GrepCandidate(
+                                    kind="ref",
+                                    item_id=mid,
+                                    uri_path=str(r["uri_path"]),
+                                    text=ref_source_texts.get(mid, str(r["text"])),
+                                    start_line_offset=1,
+                                )
+                            )
+                    elif "memory" in kinds:
+                        candidates.append(
+                            GrepCandidate(
+                                kind="memory",
+                                item_id=mid,
+                                uri_path=str(r["uri_path"]),
+                                text=str(r["text"]),
+                                start_line_offset=1,
+                            )
+                        )
+
+            if "resource" in kinds and len(candidates) < limit:
+                acl_sql, acl_params = _scoped_acl_clause(ctx, "c")
+                clauses = ["c.tenant_id = %s", "c.space_id = %s", acl_sql]
+                params = [ctx.tenant_id, space_id, *acl_params]
+                if as_of is None:
+                    clauses.append("r.status = 'active' AND r.deleted_at IS NULL")
+                else:
+                    as_of_utc = _ensure_utc(as_of)
+                    clauses.append(
+                        "r.created_at <= %s AND (r.deleted_at IS NULL OR r.deleted_at > %s)"
+                    )
+                    params.extend([as_of_utc, as_of_utc])
+                if has_uri_filter:
+                    clauses.append("LEFT(c.uri_path, LENGTH(%s)) = %s")
+                    params.extend([uri_prefix, uri_prefix])
+                rem = limit - len(candidates)
+                await cur.execute(
+                    f"""
+                    SELECT c.id, c.resource_id, c.uri_path, c.text,
+                           c.start_line, c.heading_breadcrumb
+                    FROM resource_chunks c
+                    JOIN memory_resources r
+                      ON r.tenant_id = c.tenant_id AND r.id = c.resource_id
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY c.uri_path ASC, c.chunk_index ASC, c.id ASC
+                    LIMIT %s
+                    """,
+                    [*params, rem],
+                )
+                for r in await cur.fetchall():
+                    candidates.append(
+                        GrepCandidate(
+                            kind="resource",
+                            item_id=str(r["id"]),
+                            uri_path=str(r["uri_path"]),
+                            text=str(r["text"]),
+                            start_line_offset=int(r["start_line"]),
+                            heading_breadcrumb=str(r.get("heading_breadcrumb") or ""),
+                            resource_id=str(r["resource_id"]),
+                        )
+                    )
+
+            if "slot" in kinds and len(candidates) < limit:
+                temp_sql, temp_params = _slot_temporal_clause(as_of)
+                acl_sql, acl_params = _slot_acl_clause(ctx)
+                clauses = ["s.tenant_id = %s", "s.space_id = %s", temp_sql, acl_sql]
+                params = [ctx.tenant_id, space_id, *temp_params, *acl_params]
+                if has_uri_filter:
+                    clauses.append("LEFT(s.uri_path, LENGTH(%s)) = %s")
+                    params.extend([uri_prefix, uri_prefix])
+                rem = limit - len(candidates)
+                await cur.execute(
+                    f"""
+                    SELECT s.id, s.uri_path, s.slot_key, s.value_json
+                    FROM memory_slots s
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY s.uri_path ASC, s.slot_key ASC, s.id ASC
+                    LIMIT %s
+                    """,
+                    [*params, rem],
+                )
+                for r in await cur.fetchall():
+                    val = r["value_json"]
+                    val_str = (
+                        val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+                    )
+                    candidates.append(
+                        GrepCandidate(
+                            kind="slot",
+                            item_id=str(r["id"]),
+                            uri_path=str(r["uri_path"]),
+                            text=f"{r['slot_key']}: {val_str}",
+                            start_line_offset=1,
+                        )
+                    )
+
+        return candidates
+
+    async def get_latest_source_for_external_ref(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        subject_id: str,
+        external_ref: str,
+    ) -> MemorySource | None:
+        clean_ref = _normalize_external_ref(external_ref)
+        if clean_ref is None:
+            return None
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                """
+                SELECT * FROM memory_sources
+                WHERE tenant_id = %s AND space_id = %s AND subject_id = %s
+                  AND deleted_at IS NULL
+                  AND (
+                      external_ref = %s
+                      OR metadata_json ->> 'prefix_external_ref' = %s
+                  )
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                """,
+                (ctx.tenant_id, space_id, subject_id, clean_ref, clean_ref),
+            )
+            row = await cur.fetchone()
+            return _row_to_source(row) if row is not None else None

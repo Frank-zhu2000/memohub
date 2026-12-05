@@ -13,4 +13,4 @@
 ## 3. 零外部 subchart 生产级 `charts/memohub/` Helm Chart 与全链路验证（TDD）
 
 - [x] 3.1 创建完整自包含 `charts/memohub/`（`Chart.yaml`、`values.yaml`、API/MCP/Proxy/HPA/PDB/Ingress/NetworkPolicy/ServiceMonitor/可选内置 PG & Redis StatefulSet/Secret/ConfigMap/`NOTES.txt`），编写 `tests/test_helm_chart.py` 离线 + `helm lint`/`helm template` 校验，并在 `.github/workflows/ci.yml` 增加 Helm Chart lint & template 校验步骤。
-- [ ] 3.2 运行全量本地门禁（`openspec validate --all --strict`、`ruff`、`pytest -v -W error`、`memohub eval` 96/64/40）及 `memohub-cloud` 真机 PostgreSQL 16 16 表 `FORCE RLS` + Redis 7 Lua QPS 限流 + Helm Chart 渲染验证，经独立审查 Worker 审校清零后提交 PR。
+- [x] 3.2 运行全量本地门禁（`openspec validate --all --strict`、`ruff`、`pytest -v -W error`、`memohub eval` 96/64/40）及 `memohub-cloud` 真机 PostgreSQL 16 16 表 `FORCE RLS` + Redis 7 Lua QPS 限流 + Helm Chart 渲染验证，经独立审查 Worker 审校清零后提交 PR。

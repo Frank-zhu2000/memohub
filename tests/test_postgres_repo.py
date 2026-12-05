@@ -82,6 +82,7 @@ _TENANT_TABLES = (
     "memory_tags",
     "mental_models",
     "entity_aliases",
+    "scoped_api_keys",
 )
 
 
@@ -279,7 +280,7 @@ def test_postgres_migration_sql_has_parity_tables_rls_and_indexes() -> None:
     assert "WHERE external_ref IS NULL AND deleted_at IS NULL" in ddl
     assert "WHERE deleted_at IS NULL" in ddl
 
-    assert len(_TENANT_TABLES) == 21
+    assert len(_TENANT_TABLES) == 22
     assert PostgresRepository._TENANT_TABLES == _TENANT_TABLES
     for table in _TENANT_TABLES:
         assert re.search(rf"CREATE TABLE IF NOT EXISTS {table}\b", ddl), table
@@ -456,7 +457,7 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
         for name, val in inspect.getmembers(StorageRepository)
         if getattr(val, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 82
+    assert len(abstract_methods) == 86
     for method_name in abstract_methods:
         impl = getattr(PostgresRepository, method_name)
         assert impl is not getattr(StorageRepository, method_name)
@@ -531,7 +532,7 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     pool.next_rowcount = 1
     await repo.cascade_erase_subject(boss_admin, None, "alice")
     delete_sqls = [sql for sql, _ in pool.executed if "DELETE FROM" in sql]
-    assert len(delete_sqls) == 15
+    assert len(delete_sqls) == 16
     assert any("DELETE FROM memory_slots" in sql for sql in delete_sqls)
     assert any("DELETE FROM review_queue" in sql for sql in delete_sqls)
     assert any("DELETE FROM memory_links" in sql for sql in delete_sqls)
@@ -718,6 +719,7 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
         "memory_tags": 2,
         "mental_models": 2,
         "entity_aliases": 2,
+        "scoped_api_keys": 2,
         "destroyed_keys": 2,
     }
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_rls",))
@@ -3643,6 +3645,7 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
             {"cnt": 4},  # memory_tags
             {"cnt": 1},  # mental_models
             {"cnt": 2},  # entity_aliases
+            {"cnt": 1},  # scoped_api_keys
             {"cnt": 1},  # total_subject_blobs in tenant -> remaining == 0!
             {"cnt": 1},  # active subject_keys
         ]
@@ -3665,6 +3668,7 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
         "memory_tags": 4,
         "mental_models": 1,
         "entity_aliases": 2,
+        "scoped_api_keys": 1,
         "active_keys": 1,
     }
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_m2",))
@@ -3693,6 +3697,7 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
             {"cnt": 0},  # memory_tags
             {"cnt": 0},  # mental_models
             {"cnt": 0},  # entity_aliases
+            {"cnt": 0},  # scoped_api_keys
             {"cnt": 2},  # total_subject_blobs > 1 -> remaining == 1!
         ]
     )
@@ -3721,12 +3726,13 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
             {"cnt": 0},  # memory_tags
             {"cnt": 0},  # mental_models
             {"cnt": 0},  # entity_aliases
+            {"cnt": 0},  # scoped_api_keys
             {"cnt": 0},  # total_subject_blobs
             {"cnt": 0},  # active_subject_keys
         ]
     )
     residue = await repo.verify_subject_erasure_residue(admin, None, "alice")
-    assert len(residue) == 21
+    assert len(residue) == 22
     assert residue["memory_vec"] == 0
     assert residue["memory_fts"] == 0
     assert residue["resource_chunks_vec"] == 0

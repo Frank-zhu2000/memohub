@@ -1603,7 +1603,12 @@ async def test_e2e_disabled_archive_503_guard_and_transient_s3_delete_502_lossle
             assert retry_body["post_scan"]["s3_archive_objects_residue"] == 0
             assert retry_body["certificate"]["status"] == "completed"
             assert retry_body["certificate"]["key_destroyed"] is True
-            assert len(s3_store) == 0
+            non_cert_objects = {
+                k: v for k, v in s3_store.items() if "/certificates/" not in k
+            }
+            assert len(non_cert_objects) == 0
+            assert len(s3_store) == 1
+            assert retry_body["certificate"]["certificate_archive_uri"] is not None
 
             ver = await client.post(
                 f"/v1/erasure-requests/{retry_body['request_id']}:verify",

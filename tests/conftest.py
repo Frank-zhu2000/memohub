@@ -315,3 +315,18 @@ class FakeModelRouter:
             cited_indices=[idx for idx, _ in cleaned],
             confidence=0.9,
         )
+
+    async def score_compaction_candidates(
+        self,
+        *,
+        goal: str,
+        next_action: str,
+        candidates: list[tuple[int, str]],
+    ) -> dict[int, float]:
+        goal_terms = {w.lower() for w in re.findall(r"[\w\u4e00-\u9fff]+", f"{goal} {next_action}")}
+        scores: dict[int, float] = {}
+        for idx, text in candidates:
+            terms = {w.lower() for w in re.findall(r"[\w\u4e00-\u9fff]+", text)}
+            overlap = len(goal_terms & terms) / max(1, len(goal_terms)) if goal_terms else 0.0
+            scores[idx] = round(min(1.0, 0.1 + 0.9 * overlap), 4)
+        return scores

@@ -948,3 +948,64 @@ class ModelRouter:
         result = ReflectSynthesisResult.model_validate(normalized)
         _emit_router_usage(body, default_model=self.cfg.llm_model)
         return result
+
+    async def score_compaction_candidates(
+        self,
+        *,
+        goal: str,
+        next_action: str,
+        candidates: list[tuple[int, str]],
+    ) -> dict[int, float]:
+        """Score `[1]..[N]` compaction candidate turns (0.0..1.0) using Decision Model config."""
+        if not candidates:
+            return {}
+        base_url, api_key, model_name, timeout_s = self.resolve_decision_model_config()
+        formatted = "\n".join(f"[{idx}] {text}" for idx, text in candidates)
+        user_prompt = (
+            f"goal: {goal or '(none)'}\n"
+            f"next_action: {next_action or '(none)'}\n\n"
+            f"candidates:\n{formatted}"
+        )
+        url = f"{base_url.rstrip('/')}/chat/completions"
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "temperature": 0.0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You score older conversation turns for goal-aware context compaction. "
+                        "Return strict JSON: {\"scores\": {\"1\": 0.85, \"2\": 0.10}} where keys "
+                        "are integer candidate indices and values are relevance floats in [0, 1]."
+                    ),
+                },
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        async with _create_async_client(
+            url, timeout=timeout_s, transport=self._transport
+        ) as client:
+            resp = await client.post(
+                url,
+                headers={"Authorization": f"Bearer {api_key}"},
+                json=payload,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+
+        parsed = _parse_chat_json_content(body)
+        raw_scores = parsed.get("scores", parsed) if isinstance(parsed, dict) else {}
+        valid_indices = {idx for idx, _ in candidates}
+        out: dict[int, float] = {}
+        if isinstance(raw_scores, dict):
+            for k, v in raw_scores.items():
+                try:
+                    idx_int = int(k)
+                    val_f = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if idx_int in valid_indices and not isinstance(v, bool):
+                    out[idx_int] = max(0.0, min(1.0, val_f))
+        _emit_router_usage(body, default_model=model_name)
+        return out

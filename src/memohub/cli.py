@@ -153,6 +153,7 @@ def _env_fallback_secrets() -> tuple[str, ...]:
         os.getenv("MEMOHUB_ARCHIVE_S3_ACCESS_KEY", ""),
         os.getenv("MEMOHUB_ARCHIVE_S3_SECRET_KEY", ""),
         os.getenv("MEMOHUB_ERASURE_CERT_SIGNING_KEY", ""),
+        os.getenv("MEMOHUB_OTEL_HEADERS_JSON", ""),
         _extract_url_password(os.getenv("MEMOHUB_REDIS_URL", "")),
     )
 
@@ -284,6 +285,9 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
     erasure_cert_signing_configured = bool(
         cfg.erasure_cert_signing_key.strip() or cfg.kms_master_key.strip()
     )
+    otel_enabled = bool(cfg.enable_otel)
+    otel_endpoint_configured = bool(cfg.otel_exporter_otlp_endpoint.strip())
+    otel_headers_configured = bool(cfg.otel_headers_json.strip())
     pg_dsn_ok = bool(cfg.postgres_dsn.strip())
     sqlite_path_ok = bool(cfg.sqlite_path.strip())
 
@@ -335,6 +339,8 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
         missing.append("MEMOHUB_LLM_API_KEY")
     if not emb_ok:
         missing.append("MEMOHUB_EMBEDDING_API_KEY")
+    if otel_enabled and not otel_endpoint_configured:
+        missing.append("MEMOHUB_OTEL_EXPORTER_OTLP_ENDPOINT")
 
     utf8_ok = bool(sys.flags.utf8_mode or os.getenv("PYTHONUTF8") == "1")
     if not utf8_ok:
@@ -373,6 +379,10 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
         "kms_provider": kms_provider,
         "kms_configured": kms_configured,
         "erasure_cert_signing_configured": erasure_cert_signing_configured,
+        "otel_enabled": otel_enabled,
+        "otel_endpoint_configured": otel_endpoint_configured,
+        "otel_headers_configured": otel_headers_configured,
+        "otel_service_name": cfg.otel_service_name,
         "dream_background_enabled": bool(cfg.dream_interval_s > 0.0),
         "dream_interval_s": float(cfg.dream_interval_s),
         "offload_threshold_chars": int(cfg.offload_threshold_chars),

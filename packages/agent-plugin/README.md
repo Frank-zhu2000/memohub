@@ -7,7 +7,7 @@
 - `plugin.json`：Agent Plugins 1.0 清单文件，声明 `skills/memohub-memory` 与默认 `mcp.json`。
 - `mcp.json`：**Personal 模式（`stdio`）** MCP 启动配置，通过 `uv run --directory "../.." python -X utf8 -m memohub.mcp_server.server --transport stdio` 启动，默认连接本地 `http://127.0.0.1:8765`。
 - `mcp.team.json`：**Team / Infra 模式（`streamable-http`）** MCP 模板配置，指向团队统一 MCP 端点 `http://127.0.0.1:8766/mcp`，使用 `Authorization: Bearer ${MEMOHUB_API_KEY}` 鉴权。
-- `skills/memohub-memory/SKILL.md`：便携记忆技能说明（覆盖 12 个 MCP 工具：`memory_profile` / `memory_recall` / `memory_retain` / `memory_browse` / `memory_forget` / `memory_slot_get` / `memory_slot_set` / `memory_review_list` / `memory_review_decide` / `memory_reflect` / `memory_erasure_certificate` / `memory_grep`，含 L0/L1/L2 渐进浏览、四档 ACL、双时间轴 `as_of`、团队审批/撤回、默认只读的 3 跳下钻综合推理问答、`rag_only` 资源与强 ACL/RLS `grep` 精确检索，以及被遗忘权 `dry_run` 预演与 `HMAC-SHA256` 删除证明核验）。
+- `skills/memohub-memory/SKILL.md`：便携记忆技能说明（覆盖 13 个 MCP 工具：`memory_profile` / `memory_recall` / `memory_retain` / `memory_browse` / `memory_forget` / `memory_slot_get` / `memory_slot_set` / `memory_review_list` / `memory_review_decide` / `memory_reflect` / `memory_erasure_certificate` / `memory_grep` / `memory_compact_context`，含 L0/L1/L2 渐进浏览、四档 ACL、双时间轴 `as_of`、团队审批/撤回、默认只读的 3 跳下钻综合推理问答、`rag_only` 资源与强 ACL/RLS `grep` 精确检索、按目标上下文压缩与 `/mcp/{space_id}` 路径挂载，以及被遗忘权 `dry_run` 预演与 `HMAC-SHA256` 删除证明核验）。
 
 ---
 

@@ -273,6 +273,17 @@
       "CertificateVerifyResponse": {
         "description": "Verification result returned by POST /v1/erasure-requests/{request_id}:verify.",
         "properties": {
+          "archive_verified": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archive Verified"
+          },
           "reason": {
             "default": "",
             "title": "Reason",
@@ -312,6 +323,283 @@
           "signing_key_id"
         ],
         "title": "CertificateVerifyResponse",
+        "type": "object"
+      },
+      "CompactContextRequest": {
+        "description": "Request payload for POST /v1/spaces/{space_id}/compact-context.",
+        "properties": {
+          "budget_tokens": {
+            "default": 2048,
+            "maximum": 65536.0,
+            "minimum": 128.0,
+            "title": "Budget Tokens",
+            "type": "integer"
+          },
+          "goal": {
+            "default": "",
+            "maxLength": 2000,
+            "title": "Goal",
+            "type": "string"
+          },
+          "keep_recent_turns": {
+            "default": 4,
+            "maximum": 50.0,
+            "minimum": 0.0,
+            "title": "Keep Recent Turns",
+            "type": "integer"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/CompactionMessage"
+            },
+            "maxItems": 500,
+            "minItems": 1,
+            "title": "Messages",
+            "type": "array"
+          },
+          "next_action": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Next Action",
+            "type": "string"
+          },
+          "offload_min_chars": {
+            "default": 240,
+            "maximum": 100000.0,
+            "minimum": 32.0,
+            "title": "Offload Min Chars",
+            "type": "integer"
+          },
+          "subject_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject Id"
+          },
+          "use_decision_model": {
+            "default": false,
+            "title": "Use Decision Model",
+            "type": "boolean"
+          },
+          "visibility": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Visibility"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "messages"
+        ],
+        "title": "CompactContextRequest",
+        "type": "object"
+      },
+      "CompactContextResponse": {
+        "description": "Response payload for POST /v1/spaces/{space_id}/compact-context.",
+        "properties": {
+          "compacted_tokens_estimate": {
+            "default": 0,
+            "title": "Compacted Tokens Estimate",
+            "type": "integer"
+          },
+          "decision_model_used": {
+            "default": false,
+            "title": "Decision Model Used",
+            "type": "boolean"
+          },
+          "dropped_count": {
+            "default": 0,
+            "title": "Dropped Count",
+            "type": "integer"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/CompactedMessage"
+            },
+            "title": "Messages",
+            "type": "array"
+          },
+          "offloaded_count": {
+            "default": 0,
+            "title": "Offloaded Count",
+            "type": "integer"
+          },
+          "offloaded_refs": {
+            "items": {
+              "$ref": "#/components/schemas/OffloadedRefSummary"
+            },
+            "title": "Offloaded Refs",
+            "type": "array"
+          },
+          "original_tokens_estimate": {
+            "default": 0,
+            "title": "Original Tokens Estimate",
+            "type": "integer"
+          },
+          "protected_count": {
+            "default": 0,
+            "title": "Protected Count",
+            "type": "integer"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "space_id"
+        ],
+        "title": "CompactContextResponse",
+        "type": "object"
+      },
+      "CompactedMessage": {
+        "description": "Output turn after goal-aware compaction.",
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message Id"
+          },
+          "pinned": {
+            "default": false,
+            "title": "Pinned",
+            "type": "boolean"
+          },
+          "ref_uri": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ref Uri"
+          },
+          "role": {
+            "enum": [
+              "system",
+              "user",
+              "assistant",
+              "tool"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "score": {
+            "default": 1.0,
+            "title": "Score",
+            "type": "number"
+          },
+          "source_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Id"
+          },
+          "status": {
+            "default": "kept",
+            "enum": [
+              "kept",
+              "offloaded",
+              "dropped"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "tool_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tool Name"
+          }
+        },
+        "required": [
+          "role",
+          "content"
+        ],
+        "title": "CompactedMessage",
+        "type": "object"
+      },
+      "CompactionMessage": {
+        "description": "Input message turn for goal-aware context compaction.",
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message Id"
+          },
+          "pinned": {
+            "default": false,
+            "title": "Pinned",
+            "type": "boolean"
+          },
+          "role": {
+            "enum": [
+              "system",
+              "user",
+              "assistant",
+              "tool"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "tool_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tool Name"
+          }
+        },
+        "required": [
+          "role",
+          "content"
+        ],
+        "title": "CompactionMessage",
         "type": "object"
       },
       "ConflictErrorResponse": {
@@ -355,6 +643,17 @@
       "DeletionCertificate": {
         "description": "Tamper-evident HMAC-SHA256 signed Right-to-be-Forgotten compliance certificate (zero PII).",
         "properties": {
+          "certificate_archive_uri": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Certificate Archive Uri"
+          },
           "certificate_sha256": {
             "default": "",
             "title": "Certificate Sha256",
@@ -3017,6 +3316,30 @@
         "title": "MemoryRevision",
         "type": "object"
       },
+      "MemoryRollbackRequest": {
+        "description": "Request payload for POST /v1/memories/{memory_id}:rollback.",
+        "properties": {
+          "reason": {
+            "default": "",
+            "maxLength": 500,
+            "title": "Reason",
+            "type": "string"
+          },
+          "revision_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision Id"
+          }
+        },
+        "title": "MemoryRollbackRequest",
+        "type": "object"
+      },
       "MemorySlot": {
         "description": "Deterministic bi-temporal structured key-value slot with CAS versioning.",
         "properties": {
@@ -3278,6 +3601,56 @@
         "title": "MemoryStatus",
         "type": "string"
       },
+      "MemoryUpdateRequest": {
+        "description": "Request payload for PATCH /v1/memories/{memory_id}.",
+        "properties": {
+          "attrs_patch": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attrs Patch"
+          },
+          "reason": {
+            "default": "",
+            "maxLength": 500,
+            "title": "Reason",
+            "type": "string"
+          },
+          "summary_l0": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Summary L0"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "maxLength": 8000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Text"
+          }
+        },
+        "title": "MemoryUpdateRequest",
+        "type": "object"
+      },
       "MentalModelCreateRequest": {
         "description": "Request payload for POST /v1/spaces/{space_id}/mental-models.",
         "properties": {
@@ -3475,6 +3848,42 @@
           "topic_query"
         ],
         "title": "MentalModelRecord",
+        "type": "object"
+      },
+      "OffloadedRefSummary": {
+        "description": "Audit summary of a compacted message offloaded to a recoverable mem://.../refs/*.md.",
+        "properties": {
+          "matched_rules": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Matched Rules",
+            "type": "array"
+          },
+          "original_chars": {
+            "title": "Original Chars",
+            "type": "integer"
+          },
+          "pii_redacted": {
+            "default": false,
+            "title": "Pii Redacted",
+            "type": "boolean"
+          },
+          "source_id": {
+            "title": "Source Id",
+            "type": "string"
+          },
+          "uri_path": {
+            "title": "Uri Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_id",
+          "uri_path",
+          "original_chars"
+        ],
+        "title": "OffloadedRefSummary",
         "type": "object"
       },
       "ParsedTimeWindow": {
@@ -3709,6 +4118,108 @@
           "retry_after_s"
         ],
         "title": "QuotaExceededErrorResponse",
+        "type": "object"
+      },
+      "ReExtractRequest": {
+        "description": "Request payload for POST /v1/spaces/{space_id}/re-extract (dry_run=True default).",
+        "properties": {
+          "dry_run": {
+            "default": true,
+            "title": "Dry Run",
+            "type": "boolean"
+          },
+          "from_prompt_version": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "From Prompt Version",
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 200.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "subject_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject Id"
+          }
+        },
+        "required": [
+          "from_prompt_version"
+        ],
+        "title": "ReExtractRequest",
+        "type": "object"
+      },
+      "ReExtractResponse": {
+        "description": "Response payload for POST /v1/spaces/{space_id}/re-extract.",
+        "properties": {
+          "created_memory_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Created Memory Ids",
+            "type": "array"
+          },
+          "dry_run": {
+            "title": "Dry Run",
+            "type": "boolean"
+          },
+          "from_prompt_version": {
+            "title": "From Prompt Version",
+            "type": "string"
+          },
+          "matched_memory_count": {
+            "default": 0,
+            "title": "Matched Memory Count",
+            "type": "integer"
+          },
+          "matched_source_count": {
+            "default": 0,
+            "title": "Matched Source Count",
+            "type": "integer"
+          },
+          "re_extracted_sources": {
+            "default": 0,
+            "title": "Re Extracted Sources",
+            "type": "integer"
+          },
+          "skipped_count": {
+            "default": 0,
+            "title": "Skipped Count",
+            "type": "integer"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          },
+          "superseded_memory_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Superseded Memory Ids",
+            "type": "array"
+          },
+          "target_prompt_version": {
+            "title": "Target Prompt Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "space_id",
+          "from_prompt_version",
+          "target_prompt_version",
+          "dry_run"
+        ],
+        "title": "ReExtractResponse",
         "type": "object"
       },
       "RecallFilters": {
@@ -4934,6 +5445,190 @@
           "kind"
         ],
         "title": "ReviewSubmitRequest",
+        "type": "object"
+      },
+      "ScopedApiKeyCreateRequest": {
+        "description": "Request payload for POST /v1/spaces/{space_id}/keys.",
+        "properties": {
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "permissions": {
+            "items": {
+              "enum": [
+                "read",
+                "write",
+                "admin"
+              ],
+              "type": "string"
+            },
+            "title": "Permissions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "ScopedApiKeyCreateRequest",
+        "type": "object"
+      },
+      "ScopedApiKeyCreateResponse": {
+        "description": "Response payload for POST /v1/spaces/{space_id}/keys (returns plaintext key ONCE).",
+        "properties": {
+          "api_key": {
+            "title": "Api Key",
+            "type": "string"
+          },
+          "key": {
+            "$ref": "#/components/schemas/ScopedApiKeySummary"
+          }
+        },
+        "required": [
+          "key",
+          "api_key"
+        ],
+        "title": "ScopedApiKeyCreateResponse",
+        "type": "object"
+      },
+      "ScopedApiKeyListResponse": {
+        "description": "Response payload for GET /v1/spaces/{space_id}/keys.",
+        "properties": {
+          "keys": {
+            "items": {
+              "$ref": "#/components/schemas/ScopedApiKeySummary"
+            },
+            "title": "Keys",
+            "type": "array"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "space_id"
+        ],
+        "title": "ScopedApiKeyListResponse",
+        "type": "object"
+      },
+      "ScopedApiKeyRevokeResponse": {
+        "description": "Response payload for DELETE /v1/spaces/{space_id}/keys/{key_id}.",
+        "properties": {
+          "key_id": {
+            "title": "Key Id",
+            "type": "string"
+          },
+          "revoked": {
+            "default": false,
+            "title": "Revoked",
+            "type": "boolean"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "space_id",
+          "key_id"
+        ],
+        "title": "ScopedApiKeyRevokeResponse",
+        "type": "object"
+      },
+      "ScopedApiKeySummary": {
+        "description": "Safe public metadata for a space-scoped API key (never exposes plaintext or key_hash).",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "created_by": {
+            "title": "Created By",
+            "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "key_prefix": {
+            "title": "Key Prefix",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "permissions": {
+            "items": {
+              "enum": [
+                "read",
+                "write",
+                "admin"
+              ],
+              "type": "string"
+            },
+            "title": "Permissions",
+            "type": "array"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revoked At"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          },
+          "tenant_id": {
+            "title": "Tenant Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "tenant_id",
+          "space_id",
+          "name",
+          "key_prefix",
+          "created_by",
+          "created_at"
+        ],
+        "title": "ScopedApiKeySummary",
         "type": "object"
       },
       "SemanticForgetCandidate": {
@@ -8097,6 +8792,148 @@
         "tags": [
           "memory-core"
         ]
+      },
+      "patch": {
+        "description": "Update an active memory's text, L0 abstract, or attrs patch after running WriteGuard (PII redaction / prompt-injection rejection), recomputing embeddings, recording an immutable `memory_revisions` before/after audit entry, and enforcing four-tier write ACL.",
+        "operationId": "patch_memory_endpoint_v1_memories__memory_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "memory_id",
+            "required": true,
+            "schema": {
+              "title": "Memory Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemoryUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryItem"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target memory item not found or invisible under caller ACL."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Manually edit an active memory item",
+        "tags": [
+          "governance"
+        ]
       }
     },
     "/v1/memories/{memory_id}/provenance": {
@@ -8454,6 +9291,157 @@
           }
         ],
         "summary": "Bi-temporally invalidate a memory item",
+        "tags": [
+          "governance"
+        ]
+      }
+    },
+    "/v1/memories/{memory_id}:rollback": {
+      "post": {
+        "description": "Restore an active memory's text and summary from a prior `memory_revisions` snapshot (either explicit `revision_id` or latest prior text snapshot), re-embed, and append an immutable rollback revision while enforcing four-tier write ACL.",
+        "operationId": "rollback_memory_endpoint_v1_memories__memory_id__rollback_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "memory_id",
+            "required": true,
+            "schema": {
+              "title": "Memory Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MemoryRollbackRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Req"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryItem"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target memory item not found or invisible under caller ACL."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Roll back a memory item to a previous revision",
         "tags": [
           "governance"
         ]
@@ -8964,6 +9952,150 @@
         "summary": "Archive eligible L0 sources to encrypted cold storage",
         "tags": [
           "governance"
+        ]
+      }
+    },
+    "/v1/spaces/{space_id}/compact-context": {
+      "post": {
+        "description": "Compact long conversation histories within `budget_tokens` while deterministically preserving `system`, `pinned=true`, and recent `keep_recent_turns` turns losslessly. Low-value bulky or `tool` turns pass through WriteGuard and offload to recoverable `mem://.../refs/{source_id}.md` pointers; optional Decision Model scoring logs usage under `UsageOperation.COMPACT`.",
+        "operationId": "compact_context_endpoint_v1_spaces__space_id__compact_context_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompactContextRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompactContextResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing required cloud LLM, Embedding, Rerank, Redis, KMS, S3, or erasure certificate signing configuration."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Goal-aware context compaction with WriteGuard refs offloading",
+        "tags": [
+          "memory-core"
         ]
       }
     },
@@ -10027,6 +11159,375 @@
         "summary": "Read-only authorized listing of L2 observations and evolved procedures",
         "tags": [
           "dream"
+        ]
+      }
+    },
+    "/v1/spaces/{space_id}/keys": {
+      "get": {
+        "description": "Return space-scoped API key summaries (`id`, `name`, `key_prefix`, `permissions`, `expires_at`, `revoked_at`) without ever exposing plaintext keys or hashes.",
+        "operationId": "list_scoped_api_keys_endpoint_v1_spaces__space_id__keys_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScopedApiKeyListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List space-scoped API key metadata",
+        "tags": [
+          "governance"
+        ]
+      },
+      "post": {
+        "description": "Issue a least-privilege API key bound strictly to `space_id`. Only the SHA-256 hash is persisted in `scoped_api_keys`; the plaintext `mh_sk_...` secret is returned once.",
+        "operationId": "create_scoped_api_key_endpoint_v1_spaces__space_id__keys_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScopedApiKeyCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScopedApiKeyCreateResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Create a space-scoped API key",
+        "tags": [
+          "governance"
+        ]
+      }
+    },
+    "/v1/spaces/{space_id}/keys/{key_id}": {
+      "delete": {
+        "description": "Immediately revoke a space-scoped API key so subsequent requests using it return HTTP 401.",
+        "operationId": "revoke_scoped_api_key_endpoint_v1_spaces__space_id__keys__key_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "key_id",
+            "required": true,
+            "schema": {
+              "title": "Key Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScopedApiKeyRevokeResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target memory item not found or invisible under caller ACL."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Revoke a space-scoped API key",
+        "tags": [
+          "governance"
         ]
       }
     },
@@ -11462,6 +12963,140 @@
         "summary": "Update dual-layer UserProfile",
         "tags": [
           "profile"
+        ]
+      }
+    },
+    "/v1/spaces/{space_id}/re-extract": {
+      "post": {
+        "description": "Find active L1 memories in `space_id` matching `from_prompt_version` under caller ACL. Defaults to `dry_run=true` zero-side-effect preview; when `dry_run=false`, re-extracts linked L0 sources under the current `prompt_version` and supersedes prior items.",
+        "operationId": "re_extract_space_endpoint_v1_spaces__space_id__re_extract_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReExtractRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReExtractResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Preview or batch re-extract active memories by prompt_version",
+        "tags": [
+          "governance"
         ]
       }
     },

@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import re
+import secrets
 import time
 import uuid
 from dataclasses import dataclass
@@ -34,9 +35,11 @@ from memohub.core.cold_archive import (
     decrypt_archive_payload,
     encrypt_archive_payload,
 )
+from memohub.core.compaction_service import ContextCompactionService
 from memohub.core.dream_worker import DreamWorker
 from memohub.core.erasure import (
     build_and_sign_deletion_certificate,
+    canonical_certificate_bytes,
     redact_erasure_audit_space_id,
     resolve_erasure_signing_key,
     sanitize_erasure_reason,
@@ -75,6 +78,7 @@ from memohub.core.slot_service import (
     validate_slot_value,
     verify_webhook_signature,
 )
+from memohub.core.tracing import TracerBackend, build_tracer
 from memohub.core.uri_projector import UriProjector, _is_canonical_personal_space
 from memohub.exceptions import (
     ArchiveIntegrityError,
@@ -94,6 +98,8 @@ from memohub.models import (
     BusinessEventResponse,
     CertificateVerifyResponse,
     ColdArchiveBlob,
+    CompactContextRequest,
+    CompactContextResponse,
     DreamRequest,
     DreamResponse,
     EntityAliasCreateRequest,
@@ -122,9 +128,11 @@ from memohub.models import (
     MemoryLink,
     MemoryResource,
     MemoryRevision,
+    MemoryRollbackRequest,
     MemorySlot,
     MemorySource,
     MemoryStatus,
+    MemoryUpdateRequest,
     MentalModelCreateRequest,
     MentalModelDeleteResponse,
     MentalModelListResponse,
@@ -135,6 +143,8 @@ from memohub.models import (
     RecallFilters,
     RecallRequest,
     RecallResponse,
+    ReExtractRequest,
+    ReExtractResponse,
     ReflectCitation,
     ReflectRequest,
     ReflectResponse,
@@ -148,6 +158,12 @@ from memohub.models import (
     ReviewKind,
     ReviewStatus,
     ReviewSubmitRequest,
+    ScopedApiKeyCreateRequest,
+    ScopedApiKeyCreateResponse,
+    ScopedApiKeyListResponse,
+    ScopedApiKeyRecord,
+    ScopedApiKeyRevokeResponse,
+    ScopedApiKeySummary,
     SemanticForgetCandidate,
     SemanticForgetRequest,
     SemanticForgetResponse,
@@ -338,6 +354,7 @@ class MemoHubEngine:
         kms: KmsProvider | None = None,
         archive: ColdArchiveBackend | None = None,
         metrics: MetricsRegistry | None = None,
+        tracer: TracerBackend | None = None,
     ) -> None:
         self.cfg = cfg
         self.repo = repo
@@ -359,6 +376,14 @@ class MemoHubEngine:
         self.kms: KmsProvider = kms if kms is not None else build_kms_provider(cfg)
         self.archive: ColdArchiveBackend = (
             archive if archive is not None else build_archive_backend(cfg)
+        )
+        self.tracer: TracerBackend = tracer if tracer is not None else build_tracer(cfg)
+        self.compactor = ContextCompactionService(
+            cfg=cfg,
+            repo=repo,
+            guard=guard,
+            router=router,
+            usage_recorder=self.record_model_usage,
         )
         self.worker = ExtractionBufferWorker(
             cfg,
@@ -683,9 +708,9 @@ class MemoHubEngine:
         await self.worker.stop()
 
     async def aclose(self) -> None:
-        """Close pluggable cache, distributed lock, KMS, and cold-archive backends cleanly."""
+        """Close pluggable cache, distributed lock, KMS, archive, and tracer backends cleanly."""
         errors: list[Exception] = []
-        for resource in (self.cache, self.lock, self.kms, self.archive):
+        for resource in (self.cache, self.lock, self.kms, self.archive, self.tracer):
             aclose_fn = getattr(resource, "aclose", None)
             if callable(aclose_fn):
                 try:
@@ -702,13 +727,19 @@ class MemoHubEngine:
         req: DreamRequest | None = None,
     ) -> DreamResponse:
         """Trigger visibility-bucketed Dream consolidation on space_id."""
-        await self.enforce_quota(
-            ctx.tenant_id,
-            check_qps=True,
-            check_monthly_tokens=True,
-            check_write_capacity=True,
-        )
-        return await self.dream_worker.run_space(ctx, space_id, req)
+        async with self.tracer.span(
+            "memohub.dream",
+            {"tenant_id": ctx.tenant_id, "space_id": space_id},
+        ) as span_attrs:
+            await self.enforce_quota(
+                ctx.tenant_id,
+                check_qps=True,
+                check_monthly_tokens=True,
+                check_write_capacity=True,
+            )
+            res = await self.dream_worker.run_space(ctx, space_id, req)
+            span_attrs["item_count"] = res.observations_created
+            return res
 
     @staticmethod
     def _build_resource_uri(resource_id: str, uri_hint: str | None) -> str:
@@ -847,6 +878,15 @@ class MemoHubEngine:
         )
 
     async def retain(
+        self, ctx: RequestContext, space_id: str, req: RetainRequest
+    ) -> RetainResponse:
+        async with self.tracer.span(
+            "memohub.retain",
+            {"tenant_id": ctx.tenant_id, "space_id": space_id},
+        ):
+            return await self._retain_impl(ctx, space_id, req)
+
+    async def _retain_impl(
         self, ctx: RequestContext, space_id: str, req: RetainRequest
     ) -> RetainResponse:
         if not await self.repo.can_write_space(ctx, space_id):
@@ -1989,7 +2029,21 @@ class MemoHubEngine:
             check_qps=True,
             check_monthly_tokens=True,
         )
-        return await self._recall_unchecked(ctx, space_id, req)
+        async with self.tracer.span(
+            "memohub.recall",
+            {
+                "tenant_id": ctx.tenant_id,
+                "space_id": space_id,
+                "search_mode": req.search_mode,
+                "hops": req.graph_hops,
+            },
+        ) as span_attrs:
+            res = await self._recall_unchecked(ctx, space_id, req)
+            span_attrs["degraded"] = res.degraded
+            span_attrs["reranked"] = res.reranked
+            span_attrs["item_count"] = len(res.items) + len(res.resource_chunks)
+            span_attrs["tokens"] = res.used_tokens_estimate
+            return res
 
     async def _recall_unchecked(
         self, ctx: RequestContext, space_id: str, req: RecallRequest
@@ -3284,30 +3338,40 @@ class MemoHubEngine:
         self, ctx: RequestContext, req: GrepRequest
     ) -> GrepResponse:
         """Execute SQL-ACL-enforced exact or regex grep across authorized mem:// items."""
-        await self.enforce_quota(ctx.tenant_id, check_qps=True)
-        norm_prefix = self.projector.normalize_uri(req.uri_prefix)
-        compiled = validate_grep_pattern(
-            req.pattern, regex=req.regex, case_sensitive=req.case_sensitive
-        )
-        normalized_as_of = _normalize_utc(req.as_of) if req.as_of is not None else None
-        raw_candidates = await self.repo.scan_grep_candidates(
-            ctx,
-            req.space_id,
-            uri_prefix=norm_prefix,
-            as_of=normalized_as_of,
-            include_kinds=req.include_kinds,
-            limit=req.max_scan_items + 1,
-        )
-        has_more = len(raw_candidates) > req.max_scan_items
-        bounded = raw_candidates[: req.max_scan_items]
-        grep_timeout_ms = min(max(self.cfg.recall_timeout_ms, 50), 500)
-        return execute_grep(
-            bounded,
-            req,
-            compiled=compiled,
-            has_more_candidates=has_more,
-            timeout_ms=grep_timeout_ms,
-        )
+        async with self.tracer.span(
+            "memohub.grep",
+            {"tenant_id": ctx.tenant_id, "space_id": req.space_id},
+        ) as span_attrs:
+            if ctx.scoped_space_id is not None and ctx.scoped_space_id != req.space_id:
+                raise PermissionError(
+                    f"Scoped API key is restricted to space {ctx.scoped_space_id!r}"
+                )
+            await self.enforce_quota(ctx.tenant_id, check_qps=True)
+            norm_prefix = self.projector.normalize_uri(req.uri_prefix)
+            compiled = validate_grep_pattern(
+                req.pattern, regex=req.regex, case_sensitive=req.case_sensitive
+            )
+            normalized_as_of = _normalize_utc(req.as_of) if req.as_of is not None else None
+            raw_candidates = await self.repo.scan_grep_candidates(
+                ctx,
+                req.space_id,
+                uri_prefix=norm_prefix,
+                as_of=normalized_as_of,
+                include_kinds=req.include_kinds,
+                limit=req.max_scan_items + 1,
+            )
+            has_more = len(raw_candidates) > req.max_scan_items
+            bounded = raw_candidates[: req.max_scan_items]
+            grep_timeout_ms = min(max(self.cfg.recall_timeout_ms, 50), 500)
+            res = execute_grep(
+                bounded,
+                req,
+                compiled=compiled,
+                has_more_candidates=has_more,
+                timeout_ms=grep_timeout_ms,
+            )
+            span_attrs["item_count"] = len(res.matches)
+            return res
 
     async def list_uri(
         self,
@@ -3833,6 +3897,10 @@ class MemoHubEngine:
         target_space_id = (
             req.space_id if (req.space_id is not None and req.space_id != "") else None
         )
+        if ctx.scoped_space_id is not None and target_space_id != ctx.scoped_space_id:
+            raise PermissionError(
+                f"Scoped API key is restricted to space {ctx.scoped_space_id!r}"
+            )
         space_rec = (
             await self.repo.get_space(ctx, target_space_id)
             if target_space_id is not None
@@ -3952,6 +4020,14 @@ class MemoHubEngine:
                     req.reason, subject_id=validated_subject
                 )
                 issued_at = utc_now()
+                cert_key: str | None = None
+                cert_archive_uri: str | None = None
+                if self.archive.enabled:
+                    cert_key = self.archive.build_certificate_object_key(
+                        tenant_id=ctx.tenant_id,
+                        request_id=request_id,
+                    )
+                    cert_archive_uri = self.archive.build_archive_uri(cert_key)
                 cert, canonical_payload = build_and_sign_deletion_certificate(
                     request_id=request_id,
                     tenant_id=ctx.tenant_id,
@@ -3964,7 +4040,21 @@ class MemoHubEngine:
                     post_scan=post_scan,
                     cfg=self.cfg,
                     issued_at=issued_at,
+                    certificate_archive_uri=cert_archive_uri,
                 )
+                if self.archive.enabled and cert_key is not None:
+                    cert_envelope = {
+                        "certificate": canonical_payload,
+                        "certificate_sha256": cert.certificate_sha256,
+                        "signature_algorithm": cert.signature_algorithm,
+                        "signing_key_id": cert.signing_key_id,
+                        "signature": cert.signature,
+                    }
+                    await self.archive.put_bytes(
+                        cert_key,
+                        canonical_certificate_bytes(cert_envelope),
+                        content_type="application/json",
+                    )
                 record = ErasureRequestRecord(
                     id=cert.request_id,
                     tenant_id=cert.tenant_id,
@@ -4033,15 +4123,66 @@ class MemoHubEngine:
     async def verify_erasure_certificate(
         self, ctx: RequestContext, request_id: str
     ) -> CertificateVerifyResponse | None:
-        """Fetch and verify HMAC-SHA256 integrity of a persisted deletion certificate."""
+        """Fetch and verify HMAC-SHA256 integrity of a persisted (and archived) deletion cert."""
         record = await self.repo.get_erasure_request(ctx, request_id)
         if record is None:
             return None
-        return verify_deletion_certificate(record, self.cfg)
+        result = verify_deletion_certificate(record, self.cfg)
+        archived_uri = (
+            record.certificate.get("certificate_archive_uri")
+            if isinstance(record.certificate, dict)
+            else None
+        )
+        if not result.valid or not isinstance(archived_uri, str) or not archived_uri.strip():
+            return result
+        if not self.archive.enabled:
+            return result
+
+        cert_key = self.archive.build_certificate_object_key(
+            tenant_id=record.tenant_id,
+            request_id=record.id,
+        )
+        try:
+            raw_bytes = await self.archive.get_bytes(cert_key)
+            archived_env = json.loads(raw_bytes.decode("utf-8"))
+        except (ArchiveIntegrityError, ValueError, UnicodeDecodeError):
+            return result.model_copy(
+                update={
+                    "valid": False,
+                    "tampered": True,
+                    "archive_verified": False,
+                    "reason": (
+                        "Archived deletion certificate is missing or unreadable in object storage."
+                    ),
+                }
+            )
+        if (
+            not isinstance(archived_env, dict)
+            or archived_env.get("certificate_sha256") != record.certificate_sha256
+            or archived_env.get("signature") != record.signature
+            or not isinstance(archived_env.get("certificate"), dict)
+            or canonical_certificate_bytes(archived_env["certificate"])
+            != canonical_certificate_bytes(record.certificate)
+        ):
+            return result.model_copy(
+                update={
+                    "valid": False,
+                    "tampered": True,
+                    "archive_verified": False,
+                    "reason": (
+                        "Archived deletion certificate does not match signed database record."
+                    ),
+                }
+            )
+        return result.model_copy(update={"archive_verified": True})
 
     async def erase_subject(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
+        if ctx.scoped_space_id is not None and space_id != ctx.scoped_space_id:
+            raise PermissionError(
+                f"Scoped API key is restricted to space {ctx.scoped_space_id!r}"
+            )
         space_rec = await self.repo.get_space(ctx, space_id) if space_id is not None else None
         space_row = (
             {"kind": space_rec.kind.value, "owner_id": space_rec.owner_id}
@@ -4931,3 +5072,539 @@ class MemoHubEngine:
     ) -> EntityAliasListResponse:
         aliases = await self.repo.list_entity_aliases(ctx, space_id, entity_id=entity_id)
         return EntityAliasListResponse(space_id=space_id, aliases=aliases)
+
+    # ------------------------------------------------------------------
+    # v1.1-M3: Space-Scoped API Keys, Goal-Aware Compaction, Governance Ops
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _assert_scoped_space_access(
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        require_permission: Literal["read", "write", "admin"] | None = None,
+    ) -> None:
+        if ctx.scoped_space_id is None:
+            return
+        if ctx.scoped_space_id != space_id:
+            raise PermissionError(
+                f"Scoped API key is restricted to space {ctx.scoped_space_id!r}, "
+                f"cannot access {space_id!r}"
+            )
+        if require_permission is None:
+            return
+        perms = set(ctx.scoped_permissions)
+        if "admin" in perms:
+            return
+        if require_permission == "read" and ("read" in perms or "write" in perms):
+            return
+        if require_permission == "write" and "write" in perms:
+            return
+        raise PermissionError(
+            f"Scoped API key lacks required permission {require_permission!r} for {space_id!r}"
+        )
+
+    async def create_scoped_api_key(
+        self, ctx: RequestContext, space_id: str, req: ScopedApiKeyCreateRequest
+    ) -> ScopedApiKeyCreateResponse:
+        """Issue a new space-scoped API key (SHA-256 hash stored; plaintext returned once)."""
+        self._assert_scoped_space_access(ctx, space_id, require_permission="admin")
+        cleaned_name = req.name.strip()
+        if not cleaned_name:
+            raise InvalidInputError("Scoped API key name must not be empty")
+        perms = list(dict.fromkeys(req.permissions)) or ["read", "write"]
+        raw_key = f"mh_sk_{secrets.token_urlsafe(32)}"
+        key_prefix = raw_key[:14]
+        key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+        expires_at = _normalize_utc(req.expires_at) if req.expires_at is not None else None
+        record = ScopedApiKeyRecord(
+            tenant_id=ctx.tenant_id,
+            space_id=space_id,
+            name=cleaned_name,
+            key_prefix=key_prefix,
+            key_hash=key_hash,
+            permissions=perms,
+            created_by=ctx.user_id,
+            expires_at=expires_at,
+        )
+        saved = await self.repo.create_scoped_api_key(ctx, record)
+        return ScopedApiKeyCreateResponse(
+            key=ScopedApiKeySummary.from_record(saved),
+            api_key=raw_key,
+        )
+
+    async def list_scoped_api_keys(
+        self, ctx: RequestContext, space_id: str
+    ) -> ScopedApiKeyListResponse:
+        """List space-scoped API key summaries (zero plaintext or hash)."""
+        self._assert_scoped_space_access(ctx, space_id, require_permission="admin")
+        records = await self.repo.list_scoped_api_keys(ctx, space_id)
+        return ScopedApiKeyListResponse(
+            space_id=space_id,
+            keys=[ScopedApiKeySummary.from_record(r) for r in records],
+        )
+
+    async def revoke_scoped_api_key(
+        self, ctx: RequestContext, space_id: str, key_id: str
+    ) -> ScopedApiKeyRevokeResponse:
+        """Revoke a space-scoped API key."""
+        self._assert_scoped_space_access(ctx, space_id, require_permission="admin")
+        revoked = await self.repo.revoke_scoped_api_key(ctx, space_id, key_id)
+        return ScopedApiKeyRevokeResponse(
+            space_id=space_id,
+            key_id=key_id,
+            revoked=revoked,
+        )
+
+    async def authenticate_scoped_api_key(
+        self, tenant_id: str, raw_key: str
+    ) -> ScopedApiKeyRecord | None:
+        """Validate a raw mh_sk_... Bearer token against hashed scoped_api_keys."""
+        cleaned = raw_key.strip()
+        if not cleaned.startswith("mh_sk_"):
+            return None
+        key_hash = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+        rec = await self.repo.get_scoped_api_key_by_hash(tenant_id, key_hash)
+        if rec is None:
+            return None
+        if rec.revoked_at is not None:
+            return None
+        if rec.expires_at is not None and _normalize_utc(rec.expires_at) <= utc_now():
+            return None
+        return rec
+
+    async def compact_context(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        req: CompactContextRequest,
+    ) -> CompactContextResponse:
+        """Goal-aware context compaction with WriteGuard offloading to mem://.../refs/*.md."""
+        self._assert_scoped_space_access(ctx, space_id, require_permission="write")
+        async with self.tracer.span(
+            "memohub.compact_context",
+            {"tenant_id": ctx.tenant_id, "space_id": space_id},
+        ) as span_attrs:
+            if not await self.repo.can_write_space(ctx, space_id):
+                raise PermissionError(f"Write access denied for space {space_id!r}")
+            subject = _validate_subject_id(req.subject_id) if req.subject_id else ctx.user_id
+            existing_space = await self.repo.get_space(ctx, space_id)
+            space_kind, default_vis = _infer_space_defaults(space_id)
+            effective_kind = existing_space.kind if existing_space is not None else space_kind
+            effective_vis = (
+                req.visibility
+                if req.visibility is not None
+                else (
+                    existing_space.default_visibility
+                    if existing_space is not None
+                    else default_vis
+                )
+            )
+            if effective_kind == SpaceKind.PERSONAL and subject != ctx.user_id:
+                raise PermissionError(
+                    "Personal space compaction requires subject_id == caller user_id"
+                )
+            if effective_vis == Visibility.PRIVATE and subject != ctx.user_id:
+                raise PermissionError("PRIVATE visibility requires subject_id == caller user_id")
+
+            await self.enforce_quota(
+                ctx.tenant_id,
+                check_qps=True,
+                check_monthly_tokens=True,
+            )
+            await self.repo.ensure_space(
+                ctx,
+                SpaceRecord(
+                    id=space_id,
+                    tenant_id=ctx.tenant_id,
+                    kind=space_kind,
+                    owner_id=ctx.user_id,
+                    default_visibility=default_vis,
+                ),
+            )
+            res = await self.compactor.compact(
+                ctx,
+                space_id,
+                req,
+                effective_visibility=effective_vis,
+                subject_id=subject,
+            )
+            if res.offloaded_count > 0:
+                await self.cache.invalidate_space(ctx.tenant_id, space_id)
+                await self._refresh_personal_projection_if_needed(ctx, space_id, subject)
+            span_attrs["offloaded_count"] = res.offloaded_count
+            span_attrs["dropped_count"] = res.dropped_count
+            span_attrs["tokens"] = res.compacted_tokens_estimate
+            span_attrs["decision_model_used"] = res.decision_model_used
+            return res
+
+    async def update_memory(
+        self,
+        ctx: RequestContext,
+        memory_id: str,
+        req: MemoryUpdateRequest,
+    ) -> MemoryItem | None:
+        """Manually edit an active memory with WriteGuard, re-embedding, and revision audit."""
+        existing = await self.repo.get_memory(ctx, memory_id)
+        if existing is None:
+            return None
+        self._assert_scoped_space_access(ctx, existing.space_id, require_permission="write")
+        if req.text is None and req.summary_l0 is None and not req.attrs_patch:
+            raise InvalidInputError(
+                "At least one of text, summary_l0, or attrs_patch must be provided"
+            )
+        await self.enforce_quota(
+            ctx.tenant_id,
+            check_qps=True,
+            check_monthly_tokens=(req.text is not None),
+        )
+        new_text: str | None = None
+        new_summary: str | None = None
+        new_embedding: list[float] | None = None
+        if req.text is not None:
+            guarded_text = self.guard.inspect_and_redact(req.text.strip())
+            if guarded_text.trust_level == "untrusted":
+                raise WriteBlockedError(
+                    "Untrusted prompt-injection content is forbidden in manual memory edit",
+                    matched_rules=guarded_text.matched_rules,
+                )
+            new_text = guarded_text.sanitized_text.strip()
+            if not new_text:
+                raise InvalidInputError("Edited memory text must not be empty")
+            t_emb = time.perf_counter()
+            with capture_model_usage() as emb_cap:
+                new_embedding = (await self.router.embed([new_text]))[0]
+            await self.record_model_usage(
+                tenant_id=ctx.tenant_id,
+                space_id=existing.space_id,
+                operation=UsageOperation.EMBED,
+                captured=list(emb_cap),
+                default_model=self.cfg.embedding_model,
+                fallback_prompt=new_text,
+                latency_ms=(time.perf_counter() - t_emb) * 1000.0,
+            )
+            if req.summary_l0 is None:
+                new_summary = new_text[:80]
+        if req.summary_l0 is not None:
+            guarded_sum = self.guard.inspect_and_redact(req.summary_l0.strip())
+            if guarded_sum.trust_level == "untrusted":
+                raise WriteBlockedError(
+                    "Untrusted prompt-injection content is forbidden in summary_l0",
+                    matched_rules=guarded_sum.matched_rules,
+                )
+            new_summary = guarded_sum.sanitized_text.strip()
+
+        updated = await self.repo.update_memory_attrs_and_text(
+            ctx,
+            memory_id,
+            text=new_text,
+            summary_l0=new_summary,
+            embedding=new_embedding,
+            attrs_patch=req.attrs_patch,
+            reason=req.reason.strip() or "manual_edit",
+            actor_id=ctx.user_id,
+            action="manual_edit",
+        )
+        if updated is None:
+            raise PermissionError(f"Write access denied for memory {memory_id!r}")
+        await self.cache.invalidate_space(ctx.tenant_id, existing.space_id)
+        await self.cache.invalidate_space_mental_models(ctx.tenant_id, existing.space_id)
+        await self._refresh_personal_projection_if_needed(ctx, existing.space_id, existing.user_id)
+        return updated
+
+    async def rollback_memory(
+        self,
+        ctx: RequestContext,
+        memory_id: str,
+        req: MemoryRollbackRequest | None = None,
+    ) -> MemoryItem | None:
+        """Roll back an active memory to a prior memory_revisions snapshot (immutable audit)."""
+        effective = req or MemoryRollbackRequest()
+        existing = await self.repo.get_memory(ctx, memory_id)
+        if existing is None:
+            return None
+        self._assert_scoped_space_access(ctx, existing.space_id, require_permission="write")
+        revisions = await self.repo.get_revisions(ctx, memory_id)
+        target_rev: MemoryRevision | None = None
+        if effective.revision_id and effective.revision_id.strip():
+            target_id = effective.revision_id.strip()
+            target_rev = next((r for r in revisions if r.id == target_id), None)
+            if target_rev is None:
+                raise InvalidInputError(f"Revision {target_id!r} not found for memory {memory_id}")
+        else:
+            for rev in reversed(revisions):
+                prior_txt = rev.before_json.get("text")
+                if isinstance(prior_txt, str) and prior_txt.strip():
+                    target_rev = rev
+                    break
+            if target_rev is None:
+                raise InvalidInputError(
+                    f"No revision with prior text snapshot available to roll back {memory_id}"
+                )
+
+        prior_text_raw = target_rev.before_json.get("text")
+        if not isinstance(prior_text_raw, str) or not prior_text_raw.strip():
+            raise InvalidInputError(
+                f"Revision {target_rev.id!r} has no restorable prior text snapshot"
+            )
+        prior_summary_raw = target_rev.before_json.get("summary_l0")
+        guarded_text = self.guard.inspect_and_redact(prior_text_raw.strip())
+        restored_text = guarded_text.sanitized_text.strip()
+        restored_summary = (
+            self.guard.inspect_and_redact(str(prior_summary_raw).strip()).sanitized_text.strip()
+            if isinstance(prior_summary_raw, str) and prior_summary_raw.strip()
+            else restored_text[:80]
+        )
+
+        await self.enforce_quota(ctx.tenant_id, check_qps=True, check_monthly_tokens=True)
+        t_emb = time.perf_counter()
+        with capture_model_usage() as emb_cap:
+            vec = (await self.router.embed([restored_text]))[0]
+        await self.record_model_usage(
+            tenant_id=ctx.tenant_id,
+            space_id=existing.space_id,
+            operation=UsageOperation.EMBED,
+            captured=list(emb_cap),
+            default_model=self.cfg.embedding_model,
+            fallback_prompt=restored_text,
+            latency_ms=(time.perf_counter() - t_emb) * 1000.0,
+        )
+
+        updated = await self.repo.update_memory_attrs_and_text(
+            ctx,
+            memory_id,
+            text=restored_text,
+            summary_l0=restored_summary,
+            embedding=vec,
+            reason=effective.reason.strip() or f"rollback:{target_rev.id}",
+            actor_id=ctx.user_id,
+            action="rollback",
+        )
+        if updated is None:
+            raise PermissionError(f"Write access denied for memory {memory_id!r}")
+        await self.cache.invalidate_space(ctx.tenant_id, existing.space_id)
+        await self.cache.invalidate_space_mental_models(ctx.tenant_id, existing.space_id)
+        await self._refresh_personal_projection_if_needed(ctx, existing.space_id, existing.user_id)
+        return updated
+
+    async def re_extract_space(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        req: ReExtractRequest,
+    ) -> ReExtractResponse:
+        """Preview (dry_run=True) or batch re-extract active L1 memories by prompt_version."""
+        self._assert_scoped_space_access(
+            ctx,
+            space_id,
+            require_permission="read" if req.dry_run else "write",
+        )
+        from_ver = req.from_prompt_version.strip()
+        if not from_ver:
+            raise InvalidInputError("from_prompt_version must not be empty")
+        if req.subject_id is not None:
+            _validate_subject_id(req.subject_id)
+
+        all_items = await self.repo.list_by_uri(ctx, space_id, "mem://")
+        matched_memories: list[MemoryItem] = []
+        for item in all_items:
+            if item.layer != MemoryLayer.L1_FACT or item.status != MemoryStatus.ACTIVE:
+                continue
+            if item.attrs.get("offloaded"):
+                continue
+            if item.prompt_version != from_ver:
+                continue
+            if req.subject_id is not None and item.user_id != req.subject_id:
+                continue
+            matched_memories.append(item)
+            if len(matched_memories) >= req.limit:
+                break
+
+        sources_by_id: dict[str, MemorySource] = {}
+        memories_by_subject: dict[str, list[MemoryItem]] = {}
+        sources_by_subject: dict[str, list[MemorySource]] = {}
+        for mem in matched_memories:
+            memories_by_subject.setdefault(mem.user_id, []).append(mem)
+            prov = await self.get_provenance(ctx, mem.id)
+            for src in prov:
+                if src.id in sources_by_id:
+                    continue
+                if src.kind in {"manual_md", "compaction_offload", "tool_log"} or src.metadata.get(
+                    "offloaded"
+                ):
+                    continue
+                if src.trust_level == "untrusted":
+                    continue
+                sources_by_id[src.id] = src
+                sources_by_subject.setdefault(src.subject_id, []).append(src)
+
+        if req.dry_run:
+            return ReExtractResponse(
+                space_id=space_id,
+                from_prompt_version=from_ver,
+                target_prompt_version=self.cfg.prompt_version,
+                dry_run=True,
+                matched_memory_count=len(matched_memories),
+                matched_source_count=len(sources_by_id),
+                re_extracted_sources=0,
+                superseded_memory_ids=[m.id for m in matched_memories],
+                created_memory_ids=[],
+                skipped_count=0,
+            )
+
+        if not await self.repo.can_write_space(ctx, space_id):
+            raise PermissionError(f"Write access denied for space {space_id!r}")
+        await self.enforce_quota(
+            ctx.tenant_id,
+            check_qps=True,
+            check_monthly_tokens=True,
+            check_write_capacity=True,
+        )
+
+        space = await self.repo.get_space(ctx, space_id)
+        space_cfg = space.config if space is not None else {}
+        extraction_guide = (
+            str(space_cfg.get("extraction_guide")).strip()
+            if isinstance(space_cfg.get("extraction_guide"), str)
+            else None
+        )
+        ontology = (
+            space_cfg.get("ontology") if isinstance(space_cfg.get("ontology"), dict) else None
+        )
+
+        re_extracted_sources = 0
+        superseded_ids: list[str] = []
+        created_ids: list[str] = []
+        skipped_count = 0
+        now = utc_now()
+
+        for subj, subj_sources in sources_by_subject.items():
+            subj_old_memories = memories_by_subject.get(subj, [])
+            old_id_set = {m.id for m in subj_old_memories}
+            conversation_text = "\n".join(
+                f"[{s.occurred_at.isoformat()}] {s.content}" for s in subj_sources
+            )
+            all_active = await self.repo.list_active_memories_for_subject(
+                ctx, space_id, subj, limit=200
+            )
+            kept_existing = [m for m in all_active if m.id not in old_id_set]
+            indexed_existing = [(idx, m.text) for idx, m in enumerate(kept_existing, start=1)]
+
+            t_ext = time.perf_counter()
+            with capture_model_usage() as ext_cap:
+                ext_result = await self.router.extract_facts_and_profile(
+                    conversation_text,
+                    indexed_existing,
+                    reference_time=now,
+                    extraction_guide=extraction_guide,
+                    ontology=ontology,
+                )
+            await self.record_model_usage(
+                tenant_id=ctx.tenant_id,
+                space_id=space_id,
+                operation=UsageOperation.EXTRACT,
+                captured=list(ext_cap),
+                default_model=self.cfg.llm_model,
+                fallback_prompt=conversation_text,
+                latency_ms=(time.perf_counter() - t_ext) * 1000.0,
+            )
+            re_extracted_sources += len(subj_sources)
+
+            guarded_facts: list[tuple[Any, str]] = []
+            for fact in ext_result.add:
+                try:
+                    g = self.guard.inspect_and_redact(fact.text.strip())
+                except WriteBlockedError:
+                    skipped_count += 1
+                    continue
+                if g.trust_level == "untrusted" or not g.sanitized_text.strip():
+                    skipped_count += 1
+                    continue
+                guarded_facts.append((fact, g.sanitized_text.strip()))
+
+            vectors: list[list[float]] = []
+            if guarded_facts:
+                texts_to_embed = [txt for _, txt in guarded_facts]
+                t_emb = time.perf_counter()
+                with capture_model_usage() as emb_cap:
+                    vectors = await self.router.embed(texts_to_embed)
+                await self.record_model_usage(
+                    tenant_id=ctx.tenant_id,
+                    space_id=space_id,
+                    operation=UsageOperation.EMBED,
+                    captured=list(emb_cap),
+                    default_model=self.cfg.embedding_model,
+                    fallback_prompt="\n".join(texts_to_embed),
+                    latency_ms=(time.perf_counter() - t_emb) * 1000.0,
+                )
+
+            # Invalidate old-prompt memories ONLY after extraction & embedding succeeded
+            for old_mem in subj_old_memories:
+                did_inv = await self.repo.invalidate_memory(
+                    ctx,
+                    old_mem.id,
+                    valid_to=now,
+                    reason=f"re_extract:{from_ver}->{self.cfg.prompt_version}",
+                )
+                if did_inv:
+                    superseded_ids.append(old_mem.id)
+
+            target_vis = (
+                subj_old_memories[0].visibility if subj_old_memories else Visibility.PRIVATE
+            )
+            src_ids = [s.id for s in subj_sources]
+            for (fact, clean_text), vec in zip(guarded_facts, vectors, strict=True):
+                new_id = f"mem_{uuid.uuid4().hex[:12]}"
+                subpath = fact.uri_subpath.strip().strip("/") or "experiences"
+                if space_id == "personal" or space_id.startswith("personal:"):
+                    uri_path = f"mem://personal/{subj}/memories/{subpath}/{new_id}.md"
+                else:
+                    slug = space_id.split(":", 1)[1] if ":" in space_id else space_id
+                    uri_path = f"mem://team/{slug.strip('/') or 'default'}/{subpath}/{new_id}.md"
+                new_item = MemoryItem(
+                    id=new_id,
+                    tenant_id=ctx.tenant_id,
+                    space_id=space_id,
+                    user_id=subj,
+                    agent_id=ctx.agent_id,
+                    visibility=target_vis,
+                    uri_path=uri_path,
+                    layer=MemoryLayer.L1_FACT,
+                    fact_type=fact.fact_type,
+                    text=clean_text,
+                    summary_l0=(fact.summary_l0.strip() or clean_text[:80])[:120],
+                    content_hash=_fact_md5(clean_text),
+                    attrs={"re_extracted_from": from_ver},
+                    valid_from=fact.valid_from or now,
+                    valid_to=fact.valid_to,
+                    recorded_at=now,
+                    mentioned_at=fact.valid_from or now,
+                    confidence=fact.confidence,
+                    proof_count=1,
+                    status=MemoryStatus.ACTIVE,
+                    source_ids=src_ids,
+                    extractor_model=getattr(self.router, "model_name", self.cfg.llm_model),
+                    prompt_version=self.cfg.prompt_version,
+                    version=1,
+                )
+                await self.repo.upsert_memory(ctx, new_item, vec)
+                created_ids.append(new_id)
+
+            await self._refresh_personal_projection_if_needed(ctx, space_id, subj)
+
+        if superseded_ids or created_ids:
+            await self.cache.invalidate_space(ctx.tenant_id, space_id)
+            await self.cache.invalidate_space_mental_models(ctx.tenant_id, space_id)
+
+        return ReExtractResponse(
+            space_id=space_id,
+            from_prompt_version=from_ver,
+            target_prompt_version=self.cfg.prompt_version,
+            dry_run=False,
+            matched_memory_count=len(matched_memories),
+            matched_source_count=len(sources_by_id),
+            re_extracted_sources=re_extracted_sources,
+            superseded_memory_ids=superseded_ids,
+            created_memory_ids=created_ids,
+            skipped_count=skipped_count,
+        )

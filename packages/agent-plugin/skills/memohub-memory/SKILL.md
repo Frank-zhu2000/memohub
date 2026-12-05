@@ -142,6 +142,18 @@ description: Use MemoHub MCP tools for persistent personal and team memory: fast
 - `include_kinds` (`list[str] | None`): 限定搜索对象类型，可选 `memory`、`resource`、`ref`、`slot` 子集。
 - `limit` (`int`, 默认 `50`): 最大返回命中条数（1–500）。
 
+### 2.13 `memory_compact_context` — 按目标上下文压缩与可恢复卸载
+按当前 `goal` 与 `next_action` 将超长会话历史压缩至 `budget_tokens` 内，确定性无损保留全部 `system` 消息、`pinned=true` 消息与最近 `keep_recent_turns` 轮；低价值的历史超长消息或 `tool` 输出统一经 `WriteGuard` 脱敏后卸载为 `mem://.../refs/{source_id}.md` 可恢复指针（可通过 `memory_browse(..., tier="L2")` 按需回读），支持启用可选 Decision Model 计费打分（`UsageOperation.COMPACT`）。
+- `messages` (`list[dict]`, 必填): 会话消息数组（`role`、`content`、可选 `pinned` / `tool_name` / `message_id`）。
+- `goal` (`str`, 默认 `""`): 当前任务目标。
+- `next_action` (`str`, 默认 `""`): 下一步拟执行动作。
+- `budget_tokens` (`int`, 默认 `2048`): 压缩后目标 Token 上限。
+- `keep_recent_turns` (`int`, 默认 `4`): 必保的最近消息条数。
+- `space_id` (`str | None`): 目标空间 ID（通过 `/mcp/{space_id}` 挂载时自动绑定路径中的空间）。
+- `subject_id` (`str | None`): 目标主体 ID。
+- `visibility` (`str | None`): 卸载指针可见性档位。
+- `use_decision_model` (`bool`, 默认 `false`): 是否启用 Decision Model 评估历史消息价值并计入 `usage_ledger`。
+
 ---
 
 ## 3. 核心工作流最佳实践

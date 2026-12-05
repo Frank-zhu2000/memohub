@@ -41,6 +41,8 @@ from memohub.models import (
     BusinessEventRequest,
     BusinessEventResponse,
     CertificateVerifyResponse,
+    CompactContextRequest,
+    CompactContextResponse,
     DreamRequest,
     DreamResponse,
     EntityAliasCreateRequest,
@@ -63,8 +65,10 @@ from memohub.models import (
     MemoryItem,
     MemoryResource,
     MemoryRevision,
+    MemoryRollbackRequest,
     MemorySlot,
     MemorySource,
+    MemoryUpdateRequest,
     MentalModelCreateRequest,
     MentalModelDeleteResponse,
     MentalModelListResponse,
@@ -72,6 +76,8 @@ from memohub.models import (
     ProfileUpdateRequest,
     RecallRequest,
     RecallResponse,
+    ReExtractRequest,
+    ReExtractResponse,
     ReflectRequest,
     ReflectResponse,
     RequestContext,
@@ -85,6 +91,10 @@ from memohub.models import (
     ReviewListResponse,
     ReviewStatus,
     ReviewSubmitRequest,
+    ScopedApiKeyCreateRequest,
+    ScopedApiKeyCreateResponse,
+    ScopedApiKeyListResponse,
+    ScopedApiKeyRevokeResponse,
     SemanticForgetRequest,
     SemanticForgetResponse,
     SlotInvalidateRequest,
@@ -230,17 +240,73 @@ def get_engine() -> MemoHubEngine:
     return _engine
 
 
-def get_request_context(
+async def get_request_context(
     request: Request,
+    engine: Annotated[MemoHubEngine, Depends(get_engine)],
     authorization: str | None = Header(default=None, include_in_schema=False),
     x_tenant_id: str = Header(default="local"),
     x_user_id: str = Header(default="owner"),
     x_agent_id: str = Header(default="default"),
     x_roles: str | None = Header(default=None),
 ) -> RequestContext:
-    """Zero-trust identity extraction: team mode requires valid Bearer (or mem0 Token) API key."""
+    """Zero-trust identity extraction supporting global API key & space-scoped mh_sk_ keys."""
     configured_key = settings.api_key.strip()
-    if settings.mode == "team":
+    scoped_space_id: str | None = None
+    scoped_permissions: list[str] = []
+
+    raw_token: str | None = None
+    if authorization:
+        if authorization.startswith("Bearer "):
+            raw_token = authorization[len("Bearer ") :]
+        elif request.url.path.startswith("/compat/mem0/") and authorization.startswith("Token "):
+            raw_token = authorization[len("Token ") :]
+
+    is_scoped_candidate = bool(raw_token and raw_token.startswith("mh_sk_"))
+    if is_scoped_candidate:
+        assert raw_token is not None
+        auth_fn = getattr(engine, "authenticate_scoped_api_key", None)
+        scoped_rec = await auth_fn(x_tenant_id, raw_token) if callable(auth_fn) else None
+        if scoped_rec is None:
+            raise HTTPException(
+                status_code=401, detail="Invalid, expired, or revoked scoped API key"
+            )
+        scoped_space_id = scoped_rec.space_id
+        scoped_permissions = list(scoped_rec.permissions)
+
+        path = request.url.path
+        if (
+            path == "/metrics"
+            or path.startswith("/v1/tenants/")
+            or path.startswith("/v1/erasure-requests")
+            or path.startswith("/v1/personal/md/sync")
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Space-scoped API key cannot access tenant-wide or global endpoints",
+            )
+        req_space_id = request.path_params.get("space_id") or request.query_params.get("space_id")
+        if req_space_id and req_space_id != scoped_space_id:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Scoped API key is restricted to space {scoped_space_id!r}",
+            )
+        if request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
+            read_only_posts = (
+                path.endswith("/recall")
+                or path.endswith("/reflect")
+                or path == "/v1/uri/grep"
+                or path.endswith("/re-extract")
+            )
+            if (
+                not read_only_posts
+                and "write" not in scoped_permissions
+                and "admin" not in scoped_permissions
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Scoped API key lacks write permission",
+                )
+    elif settings.mode == "team":
         if request.url.path == "/metrics" and not configured_key:
             raise HTTPException(
                 status_code=401,
@@ -261,6 +327,8 @@ def get_request_context(
         user_id=x_user_id,
         agent_id=x_agent_id,
         roles=roles,
+        scoped_space_id=scoped_space_id,
+        scoped_permissions=scoped_permissions,
     )
 
 
@@ -1468,7 +1536,72 @@ async def get_memory(
     item = await engine.get_memory(ctx, memory_id)
     if item is None:
         raise HTTPException(status_code=404, detail="Memory not found")
+    if ctx.scoped_space_id is not None and item.space_id != ctx.scoped_space_id:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Scoped API key is restricted to space {ctx.scoped_space_id!r}",
+        )
     return item
+
+
+@app.patch(
+    "/v1/memories/{memory_id}",
+    tags=["governance"],
+    response_model=MemoryItem,
+    summary="Manually edit an active memory item",
+    description=(
+        "Update an active memory's text, L0 abstract, or attrs patch after running WriteGuard "
+        "(PII redaction / prompt-injection rejection), recomputing embeddings, recording an "
+        "immutable `memory_revisions` before/after audit entry, and enforcing four-tier write ACL."
+    ),
+    responses={
+        401: _ERR_401,
+        403: _ERR_403,
+        404: _ERR_404,
+        422: _ERR_422,
+        429: _ERR_429,
+    },
+)
+async def patch_memory_endpoint(
+    memory_id: str,
+    req: MemoryUpdateRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> MemoryItem:
+    updated = await engine.update_memory(ctx, memory_id, req)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return updated
+
+
+@app.post(
+    "/v1/memories/{memory_id}:rollback",
+    tags=["governance"],
+    response_model=MemoryItem,
+    summary="Roll back a memory item to a previous revision",
+    description=(
+        "Restore an active memory's text and summary from a prior `memory_revisions` snapshot "
+        "(either explicit `revision_id` or latest prior text snapshot), re-embed, and append an "
+        "immutable rollback revision while enforcing four-tier write ACL."
+    ),
+    responses={
+        401: _ERR_401,
+        403: _ERR_403,
+        404: _ERR_404,
+        422: _ERR_422,
+        429: _ERR_429,
+    },
+)
+async def rollback_memory_endpoint(
+    memory_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    req: Annotated[MemoryRollbackRequest | None, Body()] = None,
+) -> MemoryItem:
+    restored = await engine.rollback_memory(ctx, memory_id, req)
+    if restored is None:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return restored
 
 
 @app.get(
@@ -1484,6 +1617,13 @@ async def get_memory_provenance(
     engine: EngineDep,
     ctx: ContextDep,
 ) -> list[MemorySource]:
+    if ctx.scoped_space_id is not None:
+        item = await engine.get_memory(ctx, memory_id)
+        if item is not None and item.space_id != ctx.scoped_space_id:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Scoped API key is restricted to space {ctx.scoped_space_id!r}",
+            )
     return await engine.get_provenance(ctx, memory_id)
 
 
@@ -1500,6 +1640,13 @@ async def get_memory_revisions(
     engine: EngineDep,
     ctx: ContextDep,
 ) -> list[MemoryRevision]:
+    if ctx.scoped_space_id is not None:
+        item = await engine.get_memory(ctx, memory_id)
+        if item is not None and item.space_id != ctx.scoped_space_id:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Scoped API key is restricted to space {ctx.scoped_space_id!r}",
+            )
     return await engine.get_revisions(ctx, memory_id)
 
 
@@ -1520,6 +1667,13 @@ async def invalidate_memory(
     engine: EngineDep,
     ctx: ContextDep,
 ) -> InvalidateResponse:
+    if ctx.scoped_space_id is not None:
+        item = await engine.get_memory(ctx, memory_id)
+        if item is not None and item.space_id != ctx.scoped_space_id:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Scoped API key is restricted to space {ctx.scoped_space_id!r}",
+            )
     ts = payload.valid_to or datetime.now(UTC)
     ok = await engine.invalidate(ctx, memory_id, ts, payload.reason)
     if not ok:
@@ -2022,6 +2176,122 @@ async def list_entity_aliases_endpoint(
     entity_id: Annotated[str | None, Query()] = None,
 ) -> EntityAliasListResponse:
     return await engine.list_entity_aliases(ctx, space_id, entity_id=entity_id)
+
+
+@app.post(
+    "/v1/spaces/{space_id}/compact-context",
+    tags=["memory-core"],
+    response_model=CompactContextResponse,
+    summary="Goal-aware context compaction with WriteGuard refs offloading",
+    description=(
+        "Compact long conversation histories within `budget_tokens` while deterministically "
+        "preserving `system`, `pinned=true`, and recent `keep_recent_turns` turns losslessly. "
+        "Low-value bulky or `tool` turns pass through WriteGuard and offload to recoverable "
+        "`mem://.../refs/{source_id}.md` pointers; optional Decision Model scoring logs usage "
+        "under `UsageOperation.COMPACT`."
+    ),
+    responses={
+        401: _ERR_401,
+        403: _ERR_403,
+        422: _ERR_422,
+        429: _ERR_429,
+        503: _ERR_503,
+    },
+)
+async def compact_context_endpoint(
+    space_id: str,
+    req: CompactContextRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> CompactContextResponse:
+    return await engine.compact_context(ctx, space_id, req)
+
+
+@app.post(
+    "/v1/spaces/{space_id}/re-extract",
+    tags=["governance"],
+    response_model=ReExtractResponse,
+    summary="Preview or batch re-extract active memories by prompt_version",
+    description=(
+        "Find active L1 memories in `space_id` matching `from_prompt_version` under caller ACL. "
+        "Defaults to `dry_run=true` zero-side-effect preview; when `dry_run=false`, re-extracts "
+        "linked L0 sources under the current `prompt_version` and supersedes prior items."
+    ),
+    responses={
+        401: _ERR_401,
+        403: _ERR_403,
+        422: _ERR_422,
+        429: _ERR_429,
+    },
+)
+async def re_extract_space_endpoint(
+    space_id: str,
+    req: ReExtractRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> ReExtractResponse:
+    return await engine.re_extract_space(ctx, space_id, req)
+
+
+@app.post(
+    "/v1/spaces/{space_id}/keys",
+    tags=["governance"],
+    response_model=ScopedApiKeyCreateResponse,
+    summary="Create a space-scoped API key",
+    description=(
+        "Issue a least-privilege API key bound strictly to `space_id`. Only the SHA-256 hash is "
+        "persisted in `scoped_api_keys`; the plaintext `mh_sk_...` secret is returned once."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422},
+)
+async def create_scoped_api_key_endpoint(
+    space_id: str,
+    req: ScopedApiKeyCreateRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> ScopedApiKeyCreateResponse:
+    return await engine.create_scoped_api_key(ctx, space_id, req)
+
+
+@app.get(
+    "/v1/spaces/{space_id}/keys",
+    tags=["governance"],
+    response_model=ScopedApiKeyListResponse,
+    summary="List space-scoped API key metadata",
+    description=(
+        "Return space-scoped API key summaries (`id`, `name`, `key_prefix`, `permissions`, "
+        "`expires_at`, `revoked_at`) without ever exposing plaintext keys or hashes."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403},
+)
+async def list_scoped_api_keys_endpoint(
+    space_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> ScopedApiKeyListResponse:
+    return await engine.list_scoped_api_keys(ctx, space_id)
+
+
+@app.delete(
+    "/v1/spaces/{space_id}/keys/{key_id}",
+    tags=["governance"],
+    response_model=ScopedApiKeyRevokeResponse,
+    summary="Revoke a space-scoped API key",
+    description=(
+        "Immediately revoke a space-scoped API key so subsequent requests using it return HTTP 401."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 404: _ERR_404},
+)
+async def revoke_scoped_api_key_endpoint(
+    space_id: str,
+    key_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> ScopedApiKeyRevokeResponse:
+    res = await engine.revoke_scoped_api_key(ctx, space_id, key_id)
+    if not res.revoked:
+        raise HTTPException(status_code=404, detail="Scoped API key not found or already revoked")
+    return res
 
 
 def _custom_openapi() -> dict[str, Any]:

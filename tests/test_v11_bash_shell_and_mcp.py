@@ -257,7 +257,7 @@ async def test_mcp_12th_tool_memory_grep_and_extended_recall_retain_forwarding()
 
     async with _open_mcp_client(mcp_srv) as session:
         listed = await session.list_tools()
-        assert len(listed.tools) == 12
+        assert len(listed.tools) == 13
         assert "memory_grep" in {t.name for t in listed.tools}
 
         # 1. memory_grep forwards to POST /v1/uri/grep

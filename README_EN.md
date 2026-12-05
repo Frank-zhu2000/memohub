@@ -143,7 +143,7 @@ Built-in service endpoints once started:
 | Surface | Default URL | Notes |
 | :--- | :--- | :--- |
 | **Web Governance Console** | `http://127.0.0.1:8765/console` | Zero Node/Vite build, zero external CDNs; supports `?embed=1&theme=dark` iframe embedding |
-| **REST API & Swagger** | `http://127.0.0.1:8765/docs` | OpenAPI 3.1 (54 paths / 67 ops / 13 tags); checked-in snapshot at [`docs/openapi.json`](./docs/openapi.json) |
+| **REST API & Swagger** | `http://127.0.0.1:8765/docs` | OpenAPI 3.1 (59 paths / 74 ops / 13 tags); checked-in snapshot at [`docs/openapi.json`](./docs/openapi.json) |
 | **Mem0 Compatibility Base** | `http://127.0.0.1:8765/compat/mem0` | Supports `/v1/ping`, `/v1/memories`, `/v3/memories/*` for drop-in client migration |
 | **Streamable HTTP MCP** | `http://127.0.0.1:8766/mcp` | Enabled via `--with-mcp`; exposes 12 pure-HTTP thin-shell MCP tools |
 | **Zero-Code LLM Proxy** | `http://127.0.0.1:8767` | Launched via `memohub proxy`; transparent OpenAI & Anthropic SSE proxy (Fail-Open) |

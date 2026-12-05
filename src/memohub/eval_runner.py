@@ -3462,14 +3462,15 @@ async def _execute_v10_enterprise_step(
                 )
                 if erase_res.post_scan is not None:
                     erasure_residue += erase_res.post_scan.total_residue
-        if step.get("expect_s3_empty") and inmem_archive.objects:
+        stranded_blobs = [k for k in inmem_archive.objects if "/certificates/" not in k]
+        if step.get("expect_s3_empty") and stranded_blobs:
             failures.append(
                 f"Step {step_idx} stranded S3 objects after concurrent archive+erase: "
-                f"{list(inmem_archive.objects.keys())}"
+                f"{stranded_blobs}"
             )
-            erasure_residue += len(inmem_archive.objects)
+            erasure_residue += len(stranded_blobs)
         observations.append(
-            f"concurrent_archive_and_erase order={order} remaining_s3={len(inmem_archive.objects)}"
+            f"concurrent_archive_and_erase order={order} remaining_s3={len(stranded_blobs)}"
         )
         return acl_leaks, erasure_residue
 

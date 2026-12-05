@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextvars
 import hmac
 import json
 import os
@@ -10,7 +11,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 import uvicorn
@@ -69,6 +70,18 @@ class McpServerConfig:
         )
 
 
+_REQUEST_SPACE_OVERRIDE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "memohub_mcp_request_space", default=None
+)
+_REQUEST_AUTH_OVERRIDE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "memohub_mcp_request_auth", default=None
+)
+
+
+def _resolve_space(space_id: str | None, config: McpServerConfig) -> str:
+    return space_id or _REQUEST_SPACE_OVERRIDE.get() or config.default_space
+
+
 def _encode_segment(val: str) -> str:
     return quote(val, safe="")
 
@@ -79,15 +92,28 @@ def _build_headers(config: McpServerConfig) -> dict[str, str]:
         "X-User-Id": config.default_user,
         "X-Agent-Id": config.agent_id,
     }
-    if config.api_key:
+    override_auth = _REQUEST_AUTH_OVERRIDE.get()
+    if override_auth:
+        headers["Authorization"] = override_auth
+    elif config.api_key:
         headers["Authorization"] = f"Bearer {config.api_key}"
     return headers
 
 
 def _redact_secret(text: str, secret: str) -> str:
-    if not secret:
-        return text
-    return text.replace(secret, "[REDACTED]")
+    out = text
+    if secret:
+        out = out.replace(secret, "[REDACTED]")
+    override_auth = _REQUEST_AUTH_OVERRIDE.get()
+    if override_auth:
+        raw_tok = (
+            override_auth[len("Bearer ") :]
+            if override_auth.startswith("Bearer ")
+            else override_auth
+        )
+        if raw_tok:
+            out = out.replace(raw_tok, "[REDACTED]")
+    return out
 
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -177,7 +203,7 @@ def create_mcp_server(
     *,
     client_factory: Callable[[float], httpx.AsyncClient] | None = None,
 ) -> MCPServer:
-    """Create the thin MCPServer registering MemoHub's 12 memory, grep & governance tools."""
+    """Create thin MCPServer registering MemoHub's 13 memory, grep & governance tools."""
     cfg = config or McpServerConfig.from_env()
     server = MCPServer("memohub")
 
@@ -187,7 +213,7 @@ def create_mcp_server(
         subject_id: str | None = None,
     ) -> dict[str, Any]:
         """Fast-path (~50ms) read of static & dynamic user/project profile."""
-        target_space = space_id or cfg.default_space
+        target_space = _resolve_space(space_id, cfg)
         target_subject = subject_id or cfg.default_user
         path = (
             f"/v1/spaces/{_encode_segment(target_space)}"
@@ -214,7 +240,7 @@ def create_mcp_server(
         max_per_source: int | None = None,
     ) -> dict[str, Any]:
         """Hybrid Vector + BM25 recall across memories/resources with ACL & session dedup."""
-        target_space = space_id or cfg.default_space
+        target_space = _resolve_space(space_id, cfg)
         payload: dict[str, Any] = {
             "query": query,
             "budget_tokens": budget_tokens,
@@ -262,7 +288,7 @@ def create_mcp_server(
         external_ref: str | None = None,
     ) -> dict[str, Any]:
         """Persist durable memories or rag_only documents (sync WriteGuard + controlled tags)."""
-        target_space = space_id or cfg.default_space
+        target_space = _resolve_space(space_id, cfg)
         payload: dict[str, Any] = {
             "content": content,
             "visibility": visibility,
@@ -292,7 +318,7 @@ def create_mcp_server(
         list_children: bool = False,
     ) -> dict[str, Any]:
         """Browse mem:// virtual directory progressively: list children or read L0/L1/L2."""
-        target_space = space_id or cfg.default_space
+        target_space = _resolve_space(space_id, cfg)
         params: dict[str, Any] = {"space_id": target_space, "uri": uri}
         if as_of is not None:
             params["as_of"] = as_of
@@ -352,7 +378,7 @@ def create_mcp_server(
         as_of: str | None = None,
     ) -> dict[str, Any]:
         """Read one structured slot by slot_key, or list slots by prefix/subject/as_of."""
-        target_space = space_id or cfg.default_space
+        target_space = _resolve_space(space_id, cfg)
         params: dict[str, Any] = {}
         if subject_id is not None:
             params["subject_id"] = subject_id
@@ -384,7 +410,7 @@ def create_mcp_server(
         """Write or CAS-update a structured memory_slot (pass expected_version for locking)."""
         if not slot_key or not slot_key.strip():
             raise MemoHubToolError("memory_slot_set requires a non-empty 'slot_key'.")
-        target_space = space_id or cfg.default_space
+        target_space = _resolve_space(space_id, cfg)
         payload: dict[str, Any] = {"value": value, "reason": reason}
         if subject_id is not None:
             payload["subject_id"] = subject_id
@@ -407,7 +433,7 @@ def create_mcp_server(
         limit: int = 50,
     ) -> dict[str, Any]:
         """List caller-visible review_queue proposals in a space (SQL ACL isolated)."""
-        target_space = space_id or cfg.default_space
+        target_space = _resolve_space(space_id, cfg)
         params: dict[str, Any] = {"limit": limit}
         if status is not None and status.strip():
             params["status"] = status.strip()
@@ -433,7 +459,7 @@ def create_mcp_server(
             raise MemoHubToolError(
                 "memory_review_decide 'action' must be one of: approve, reject, retract, cancel."
             )
-        target_space = space_id or cfg.default_space
+        target_space = _resolve_space(space_id, cfg)
         path = (
             f"/v1/spaces/{_encode_segment(target_space)}"
             f"/reviews/{_encode_segment(review_id)}:{normalized_action}"
@@ -464,7 +490,7 @@ def create_mcp_server(
             raise MemoHubToolError(
                 "memory_reflect 'max_hops' must be an integer between 0 and 3."
             )
-        target_space = space_id or cfg.default_space
+        target_space = _resolve_space(space_id, cfg)
         payload: dict[str, Any] = {
             "query": query,
             "budget_tokens": budget_tokens,
@@ -529,7 +555,7 @@ def create_mcp_server(
         """Exact or regex grep across ACL/RLS-authorized memories, resources, refs, and slots."""
         if not pattern or not pattern.strip():
             raise MemoHubToolError("memory_grep requires a non-empty 'pattern'.")
-        target_space = space_id or cfg.default_space
+        target_space = _resolve_space(space_id, cfg)
         payload: dict[str, Any] = {
             "space_id": target_space,
             "pattern": pattern,
@@ -544,26 +570,125 @@ def create_mcp_server(
             payload["include_kinds"] = include_kinds
         return await _request_json(client_factory, cfg, "POST", "/v1/uri/grep", json_body=payload)
 
+    @server.tool()
+    async def memory_compact_context(
+        messages: list[dict[str, Any]],
+        goal: str = "",
+        next_action: str = "",
+        budget_tokens: int = 2048,
+        keep_recent_turns: int = 4,
+        space_id: str | None = None,
+        subject_id: str | None = None,
+        visibility: str | None = None,
+        use_decision_model: bool = False,
+    ) -> dict[str, Any]:
+        """Goal-aware context compaction preserving protected turns and offloading tool logs."""
+        if not messages:
+            raise MemoHubToolError("memory_compact_context requires non-empty 'messages'.")
+        target_space = _resolve_space(space_id, cfg)
+        payload: dict[str, Any] = {
+            "messages": messages,
+            "goal": goal,
+            "next_action": next_action,
+            "budget_tokens": budget_tokens,
+            "keep_recent_turns": keep_recent_turns,
+            "use_decision_model": use_decision_model,
+        }
+        if subject_id is not None:
+            payload["subject_id"] = subject_id
+        if visibility is not None:
+            payload["visibility"] = visibility
+        path = f"/v1/spaces/{_encode_segment(target_space)}/compact-context"
+        return await _request_json(client_factory, cfg, "POST", path, json_body=payload)
+
     return server
 
 
+async def _send_json_error(
+    send: Any,
+    status: int,
+    detail: str,
+    *,
+    www_authenticate: bool = False,
+) -> None:
+    body = json.dumps({"detail": detail}).encode("utf-8")
+    headers: list[tuple[bytes, bytes]] = [
+        (b"content-type", b"application/json"),
+        (b"content-length", str(len(body)).encode("ascii")),
+    ]
+    if www_authenticate:
+        headers.append((b"www-authenticate", b"Bearer"))
+    await send({"type": "http.response.start", "status": status, "headers": headers})
+    await send({"type": "http.response.body", "body": body, "more_body": False})
+
+
 class _BearerAuthASGIApp:
-    """Minimal stdlib-only ASGI middleware enforcing Bearer auth on HTTP scopes."""
+    """Thin ASGI wrapper supporting /mcp/{space_id} path mounting & Bearer/Scoped-Key auth."""
 
-    _UNAUTHORIZED_BODY = json.dumps({"detail": "Invalid or missing API key"}).encode()
-
-    def __init__(self, app: Starlette, api_key: str) -> None:
+    def __init__(
+        self,
+        app: Starlette,
+        api_key: str,
+        *,
+        cfg: McpServerConfig | None = None,
+        client_factory: Callable[[float], httpx.AsyncClient] | None = None,
+    ) -> None:
         self.app = app
-        self._expected_auth = f"Bearer {api_key}".encode()
+        self._api_key = api_key
+        self._expected_auth = f"Bearer {api_key}".encode() if api_key else b""
+        self._cfg = cfg or McpServerConfig(api_key=api_key)
+        self._client_factory = client_factory
+        self._base_path = self._cfg.path.rstrip("/") or "/mcp"
 
     @property
     def router(self) -> Any:
         return self.app.router
 
+    async def _verify_scoped_key(self, auth_str: str, target_space: str) -> int:
+        """Delegate mh_sk_ validation to Core REST API (zero core/storage imports)."""
+        factory = self._client_factory or (
+            lambda t: _default_async_client(self._cfg.base_url, t)
+        )
+        headers = {
+            "X-Tenant-Id": self._cfg.tenant_id,
+            "X-User-Id": self._cfg.default_user,
+            "X-Agent-Id": self._cfg.agent_id,
+            "Authorization": auth_str,
+        }
+        url = f"{self._cfg.base_url}/v1/uri/ls"
+        try:
+            async with factory(self._cfg.timeout_s) as client:
+                resp = await client.get(
+                    url,
+                    headers=headers,
+                    params={"space_id": target_space, "uri": "mem://"},
+                )
+            return resp.status_code
+        except httpx.HTTPError:
+            return 502
+
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
+
+        req_path = str(scope.get("path") or "")
+        bound_space: str | None = None
+        forwarded_scope = scope
+        if req_path.startswith(f"{self._base_path}/"):
+            raw_seg = req_path[len(self._base_path) + 1 :]
+            if not raw_seg or "/" in raw_seg:
+                await _send_json_error(send, 404, "Invalid MCP space mount path")
+                return
+            decoded = unquote(raw_seg).strip()
+            if not decoded or "/" in decoded:
+                await _send_json_error(send, 404, "Invalid MCP space mount path")
+                return
+            bound_space = decoded
+            forwarded_scope = dict(scope)
+            forwarded_scope["path"] = self._base_path
+            if "raw_path" in forwarded_scope:
+                forwarded_scope["raw_path"] = self._base_path.encode("utf-8")
 
         auth_header: bytes | None = None
         for name, value in scope.get("headers", ()):
@@ -571,31 +696,54 @@ class _BearerAuthASGIApp:
                 auth_header = value
                 break
 
-        if auth_header is None or not hmac.compare_digest(auth_header, self._expected_auth):
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": 401,
-                    "headers": [
-                        (b"content-type", b"application/json"),
-                        (
-                            b"content-length",
-                            str(len(self._UNAUTHORIZED_BODY)).encode("ascii"),
-                        ),
-                        (b"www-authenticate", b"Bearer"),
-                    ],
-                }
-            )
-            await send(
-                {
-                    "type": "http.response.body",
-                    "body": self._UNAUTHORIZED_BODY,
-                    "more_body": False,
-                }
-            )
-            return
+        scoped_auth_str: str | None = None
+        if auth_header is not None and auth_header.startswith(b"Bearer mh_sk_"):
+            candidate_auth = auth_header.decode("utf-8", errors="ignore").strip()
+            target_space = bound_space or self._cfg.default_space
+            status_code = await self._verify_scoped_key(candidate_auth, target_space)
+            if status_code == 401:
+                await _send_json_error(
+                    send,
+                    401,
+                    "Invalid, expired, or revoked scoped API key",
+                    www_authenticate=True,
+                )
+                return
+            if status_code == 403:
+                await _send_json_error(
+                    send,
+                    403,
+                    f"Scoped API key is not authorized for space {target_space!r}",
+                )
+                return
+            if status_code >= 400:
+                await _send_json_error(
+                    send,
+                    status_code,
+                    "Scoped API key verification failed against MemoHub Core",
+                )
+                return
+            scoped_auth_str = candidate_auth
+        elif self._api_key:
+            if auth_header is None or not hmac.compare_digest(auth_header, self._expected_auth):
+                await _send_json_error(
+                    send, 401, "Invalid or missing API key", www_authenticate=True
+                )
+                return
 
-        await self.app(scope, receive, send)
+        space_token = (
+            _REQUEST_SPACE_OVERRIDE.set(bound_space) if bound_space is not None else None
+        )
+        auth_token = (
+            _REQUEST_AUTH_OVERRIDE.set(scoped_auth_str) if scoped_auth_str is not None else None
+        )
+        try:
+            await self.app(forwarded_scope, receive, send)
+        finally:
+            if auth_token is not None:
+                _REQUEST_AUTH_OVERRIDE.reset(auth_token)
+            if space_token is not None:
+                _REQUEST_SPACE_OVERRIDE.reset(space_token)
 
 
 def build_streamable_http_app(
@@ -605,7 +753,7 @@ def build_streamable_http_app(
     stateless_http: bool = True,
     json_response: bool = True,
 ) -> Starlette | _BearerAuthASGIApp:
-    """Build the Starlette Streamable HTTP ASGI app, enforcing Bearer auth when keyed."""
+    """Build Streamable HTTP ASGI app with /mcp/{space_id} mounting & Bearer/Scoped-Key auth."""
     cfg = config or McpServerConfig.from_env()
     server = create_mcp_server(cfg, client_factory=client_factory)
     starlette_app = server.streamable_http_app(
@@ -614,9 +762,12 @@ def build_streamable_http_app(
         stateless_http=stateless_http,
         host=cfg.host,
     )
-    if cfg.api_key:
-        return _BearerAuthASGIApp(starlette_app, cfg.api_key)
-    return starlette_app
+    return _BearerAuthASGIApp(
+        starlette_app,
+        cfg.api_key,
+        cfg=cfg,
+        client_factory=client_factory,
+    )
 
 
 _DEFAULT_CONFIG = McpServerConfig.from_env()

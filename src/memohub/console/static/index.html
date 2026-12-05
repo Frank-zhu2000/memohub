@@ -264,6 +264,78 @@
               <div id="archive-summary" class="kpi-row"></div>
             </article>
           </div>
+
+          <div class="card-grid">
+            <article class="card">
+              <div class="card-head">
+                <h3>记忆编辑与回滚</h3>
+              </div>
+              <div class="form-row align-end">
+                <label class="field grow">
+                  <span>记忆 ID</span>
+                  <input id="edit-memory-id" type="text" placeholder="mem_..." spellcheck="false">
+                </label>
+                <button id="btn-load-memory" type="button" class="btn btn-secondary">读取详情</button>
+              </div>
+              <div class="form-row">
+                <label class="field grow">
+                  <span>记忆正文</span>
+                  <input id="edit-memory-text" type="text" placeholder="编辑后的正文">
+                </label>
+              </div>
+              <div class="form-row align-end">
+                <label class="field grow">
+                  <span>变更原因</span>
+                  <input id="edit-memory-reason" type="text" placeholder="可选说明">
+                </label>
+                <label class="field">
+                  <span>回滚版本 ID</span>
+                  <input id="rollback-revision-id" type="text" placeholder="留空回滚上一版" spellcheck="false">
+                </label>
+              </div>
+              <div class="btn-row">
+                <button id="btn-save-memory" type="button" class="btn btn-primary">保存编辑</button>
+                <button id="btn-rollback-memory" type="button" class="btn btn-secondary">一键回滚</button>
+              </div>
+              <div id="edit-memory-meta" class="meta-strip"></div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>修订 ID</th>
+                      <th>动作</th>
+                      <th>操作人</th>
+                      <th>原因</th>
+                    </tr>
+                  </thead>
+                  <tbody id="revisions-table-body">
+                    <tr><td colspan="4" class="empty-cell">暂无修订史</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <h3>按版本批量重抽</h3>
+              </div>
+              <div class="form-row">
+                <label class="field">
+                  <span>旧 Prompt 版本</span>
+                  <input id="reextract-from-version" type="text" value="v1" spellcheck="false">
+                </label>
+                <label class="field compact">
+                  <span>上限</span>
+                  <input id="reextract-limit" type="number" min="1" max="200" value="50">
+                </label>
+              </div>
+              <div class="btn-row">
+                <button id="btn-reextract-dry" type="button" class="btn btn-secondary">预演影响</button>
+                <button id="btn-reextract-run" type="button" class="btn btn-primary">执行重抽</button>
+              </div>
+              <div id="reextract-summary" class="kpi-row"></div>
+            </article>
+          </div>
         </section>
 
         <!-- Panel 2: Reviews & Space Policy -->
@@ -485,6 +557,45 @@
                 </thead>
                 <tbody id="slots-table-body">
                   <tr><td colspan="6" class="empty-cell">暂无槽位</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <h3>空间作用域密钥</h3>
+            </div>
+            <div class="form-row align-end">
+              <label class="field grow">
+                <span>密钥名称</span>
+                <input id="scoped-key-name" type="text" placeholder="mcp-agent">
+              </label>
+              <label class="field compact">
+                <span>权限范围</span>
+                <select id="scoped-key-perms">
+                  <option value="read">read</option>
+                  <option value="read,write" selected>read + write</option>
+                  <option value="read,write,admin">read + write + admin</option>
+                </select>
+              </label>
+              <button id="btn-create-scoped-key" type="button" class="btn btn-primary">签发密钥</button>
+              <button id="btn-load-scoped-keys" type="button" class="btn btn-secondary">刷新密钥</button>
+            </div>
+            <div id="scoped-key-created" class="meta-strip"></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>名称</th>
+                    <th>前缀</th>
+                    <th>权限</th>
+                    <th>状态</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="scoped-keys-table-body">
+                  <tr><td colspan="5" class="empty-cell">暂无空间密钥</td></tr>
                 </tbody>
               </table>
             </div>

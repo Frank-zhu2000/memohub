@@ -107,5 +107,12 @@ class Settings(BaseSettings):
     # Enterprise Tenant Quotas & Model Pricing (v1.0-M3)
     model_pricing_json: str = ""
 
+    # Optional Zero-Overhead OTLP / Langfuse Tracing (v1.1-M3; disabled by default)
+    enable_otel: bool = False
+    otel_exporter_otlp_endpoint: str = ""
+    otel_service_name: str = "memohub"
+    otel_headers_json: str = ""
+    otel_timeout_s: float = Field(default=3.0, gt=0.0)
+
 
 settings = Settings()

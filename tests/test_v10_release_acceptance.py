@@ -30,6 +30,7 @@ V10_NON_FIXTURE_DELIVERABLES: tuple[Path, ...] = (
     REPO_ROOT / ".env.example",
     REPO_ROOT / "docker-compose.yml",
     REPO_ROOT / "README.md",
+    REPO_ROOT / "docs" / "reports" / "v1.0-eval-and-release-report.md",
     REPO_ROOT / "src" / "memohub" / "console" / "router.py",
     REPO_ROOT / "src" / "memohub" / "console" / "static" / "index.html",
     REPO_ROOT / "src" / "memohub" / "console" / "static" / "console.css",
@@ -317,3 +318,62 @@ def test_v10_deliverables_utf8_hygiene_zero_secrets_zero_public_ips_zero_drive_p
 
         public_ips = _find_public_ipv4_addresses(content)
         assert not public_ips, f"Real public IPv4 address leaked into {path}: {public_ips}"
+
+
+def test_v10_eval_and_release_report_has_complete_verified_evidence() -> None:
+    """v1.0.0 report cites PRs #19-#25, 128/96/64/40 evals, 16 PG FORCE RLS tables & cloud E2E."""
+    report_path = REPO_ROOT / "docs" / "reports" / "v1.0-eval-and-release-report.md"
+    assert report_path.is_file(), f"Missing {report_path}"
+    report = report_path.read_text(encoding="utf-8")
+
+    for required in (
+        "1.0.0",
+        "50d76dd",
+        "PR #19",
+        "150ef05",
+        "PR #20",
+        "cd1e471",
+        "PR #21",
+        "4555afc",
+        "PR #22",
+        "910f3cf",
+        "PR #23",
+        "4e1ec48",
+        "PR #24",
+        "e12611b",
+        "PR #25",
+        "128 / 128",
+        "96 / 96",
+        "64 / 64",
+        "40 / 40",
+        "0.267",
+        "0.489",
+        "2.593",
+        "3.493",
+        "evals/q1_q16_benchmark.json",
+        "Q13_cold_archive_rehydration",
+        "Q14_rtbf_crypto_erasure_cert",
+        "Q15_quotas_and_cost_ledger",
+        "Q16_distributed_cache_and_lock",
+        "005_v10_enterprise_tiering.sql",
+        "006_v10_erasure_requests.sql",
+        "007_v10_quotas_and_ledger.sql",
+        "subject_keys",
+        "cold_archive_blobs",
+        "erasure_requests",
+        "tenant_quotas",
+        "usage_ledger",
+        "FORCE RLS",
+        "42 路径 / 51 操作 / 13 标签",
+        "charts/memohub/Chart.yaml",
+        "memohub-cloud",
+        "CLOUD_V100_FULL_STACK_PG16_REDIS7_MINIO_CONSOLE_OK",
+        "CLOUD_V100_DOCKER_TEAM_BOOT_AND_CONSOLE_OK",
+        "/console",
+        "?embed=1",
+    ):
+        assert required in report, f"v1.0.0 report missing verified evidence: {required!r}"
+    for invalid_policy in ("slots_only", "team_shared"):
+        assert invalid_policy not in report, (
+            f"v1.0.0 report contains invalid ReviewPolicy enum value: {invalid_policy!r}"
+        )

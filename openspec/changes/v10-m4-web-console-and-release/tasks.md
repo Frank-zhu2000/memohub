@@ -13,4 +13,4 @@
 ## 3. 应用挂载、`v1.0.0` 版本对齐、云端全栈验收与发版门禁（TDD）
 
 - [x] 3.1 在 `src/memohub/api/app.py` 挂载 `build_console_router()`，统一升级版本至 `1.0.0`（`pyproject.toml`、`uv.lock`、`src/memohub/__init__.py`、`charts/memohub/Chart.yaml`、`docs/openapi.json`、`README.md`），更新 `.github/workflows/ci.yml` 执行 128/96/64/40 评测与 Helm 门禁，升级 `tests/test_v03_release_acceptance.py` 并新增 `tests/test_v10_release_acceptance.py`。
-- [ ] 3.2 运行全量本地门禁（`openspec validate --all --strict`、`ruff`、`pytest -v -W error`、`memohub eval` 128/96/64/40）与 `memohub-cloud` 全栈真机验收（PG 16 16 表 `FORCE RLS` + Redis 7.0.10 + MinIO + `/console` + Team Docker），沉淀 `docs/reports/v1.0-eval-and-release-report.md`，经独立审查 Worker 审校清零后提交 PR 并推进 `v1.0.0` 发版。
+- [x] 3.2 运行全量本地门禁（`openspec validate --all --strict`、`ruff`、`pytest -v -W error`、`memohub eval` 128/96/64/40）与 `memohub-cloud` 全栈真机验收（PG 16 16 表 `FORCE RLS` + Redis 7.0.10 + MinIO + `/console` + Team Docker），沉淀 `docs/reports/v1.0-eval-and-release-report.md`，经独立审查 Worker 审校清零后提交 PR 并推进 `v1.0.0` 发版。

@@ -51,6 +51,12 @@ from memohub.models import (
     SpaceRecord,
     SubjectKeyRecord,
     SubjectKeyStatus,
+    TenantQuotaRecord,
+    TenantResourceUsage,
+    TenantUsageSummaryResponse,
+    UsageBreakdownItem,
+    UsageLedgerEntry,
+    UsageOperation,
     UserProfile,
     Visibility,
     compute_subject_key_hash,
@@ -857,6 +863,53 @@ def _row_to_erasure_request(row: dict[str, Any]) -> ErasureRequestRecord:
     )
 
 
+def _row_to_tenant_quota(row: dict[str, Any]) -> TenantQuotaRecord:
+    return TenantQuotaRecord(
+        tenant_id=row["tenant_id"],
+        max_qps=int(row["max_qps"]) if row["max_qps"] is not None else None,
+        monthly_token_budget=(
+            int(row["monthly_token_budget"]) if row["monthly_token_budget"] is not None else None
+        ),
+        max_active_memories=(
+            int(row["max_active_memories"]) if row["max_active_memories"] is not None else None
+        ),
+        max_storage_bytes=(
+            int(row["max_storage_bytes"]) if row["max_storage_bytes"] is not None else None
+        ),
+        updated_by=row["updated_by"] or "",
+        updated_at=_parse_dt(row["updated_at"]) or utc_now(),
+    )
+
+
+def _row_to_usage_entry(row: dict[str, Any]) -> UsageLedgerEntry:
+    return UsageLedgerEntry(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        space_id=row["space_id"] or "",
+        operation=UsageOperation(row["operation"]),
+        model=row["model"] or "",
+        prompt_tokens=int(row["prompt_tokens"]),
+        completion_tokens=int(row["completion_tokens"]),
+        total_tokens=int(row["total_tokens"]),
+        cost_usd=float(row["cost_usd"]),
+        estimated=bool(row["estimated"]),
+        latency_ms=float(row["latency_ms"]),
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
+    )
+
+
+def _row_to_usage_breakdown(row: dict[str, Any]) -> UsageBreakdownItem:
+    return UsageBreakdownItem(
+        key=str(row["bucket_key"]),
+        call_count=int(row["call_count"]),
+        prompt_tokens=int(row["prompt_tokens"]),
+        completion_tokens=int(row["completion_tokens"]),
+        total_tokens=int(row["total_tokens"]),
+        cost_usd=round(float(row["cost_usd"]), 8),
+        estimated_calls=int(row["estimated_calls"]),
+    )
+
+
 class PostgresRepository(StorageRepository):
     """Single-stack PostgreSQL repository enforcing tenant RLS & 4-tier memory ACL."""
 
@@ -875,6 +928,8 @@ class PostgresRepository(StorageRepository):
         "subject_keys",
         "cold_archive_blobs",
         "erasure_requests",
+        "tenant_quotas",
+        "usage_ledger",
     )
 
     def __init__(
@@ -6082,3 +6137,242 @@ class PostgresRepository(StorageRepository):
             )
             rows = await cur.fetchall()
             return [_row_to_erasure_request(r) for r in rows]
+
+    async def get_tenant_quota(self, tenant_id: str) -> TenantQuotaRecord | None:
+        async with self._tenant_tx(tenant_id) as cur:
+            await cur.execute(
+                "SELECT * FROM tenant_quotas WHERE tenant_id = %s LIMIT 1",
+                (tenant_id,),
+            )
+            row = await cur.fetchone()
+            return _row_to_tenant_quota(row) if row is not None else None
+
+    async def upsert_tenant_quota(self, quota: TenantQuotaRecord) -> TenantQuotaRecord:
+        async with self._tenant_tx(quota.tenant_id) as cur:
+            await cur.execute(
+                """
+                INSERT INTO tenant_quotas (
+                    tenant_id, max_qps, monthly_token_budget,
+                    max_active_memories, max_storage_bytes,
+                    updated_by, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_id) DO UPDATE SET
+                    max_qps = EXCLUDED.max_qps,
+                    monthly_token_budget = EXCLUDED.monthly_token_budget,
+                    max_active_memories = EXCLUDED.max_active_memories,
+                    max_storage_bytes = EXCLUDED.max_storage_bytes,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = EXCLUDED.updated_at
+                RETURNING *
+                """,
+                (
+                    quota.tenant_id,
+                    quota.max_qps,
+                    quota.monthly_token_budget,
+                    quota.max_active_memories,
+                    quota.max_storage_bytes,
+                    quota.updated_by,
+                    _ensure_utc(quota.updated_at),
+                ),
+            )
+            row = await cur.fetchone()
+            assert row is not None
+            return _row_to_tenant_quota(row)
+
+    async def record_usage_entry(self, entry: UsageLedgerEntry) -> UsageLedgerEntry:
+        async with self._tenant_tx(entry.tenant_id) as cur:
+            try:
+                await cur.execute(
+                    """
+                    INSERT INTO usage_ledger (
+                        id, tenant_id, space_id, operation, model,
+                        prompt_tokens, completion_tokens, total_tokens,
+                        cost_usd, estimated, latency_ms, created_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING *
+                    """,
+                    (
+                        entry.id,
+                        entry.tenant_id,
+                        entry.space_id,
+                        entry.operation.value,
+                        entry.model,
+                        int(entry.prompt_tokens),
+                        int(entry.completion_tokens),
+                        int(entry.total_tokens),
+                        float(entry.cost_usd),
+                        bool(entry.estimated),
+                        float(entry.latency_ms),
+                        _ensure_utc(entry.created_at),
+                    ),
+                )
+            except psycopg.errors.InsufficientPrivilege as exc:
+                raise PermissionError("Cross-tenant usage ledger write denied") from exc
+            except psycopg.errors.UniqueViolation as exc:
+                raise ConflictError(f"Usage ledger entry {entry.id!r} already exists") from exc
+            stored = await cur.fetchone()
+            assert stored is not None
+            return _row_to_usage_entry(stored)
+
+    async def query_usage_summary(
+        self,
+        tenant_id: str,
+        *,
+        from_ts: datetime | None = None,
+        to_ts: datetime | None = None,
+        space_id: str | None = None,
+        operation: UsageOperation | None = None,
+    ) -> TenantUsageSummaryResponse:
+        norm_from = _ensure_utc(from_ts)
+        norm_to = _ensure_utc(to_ts)
+        op_enum = UsageOperation(operation) if operation is not None else None
+        clauses = ["tenant_id = %s"]
+        params: list[Any] = [tenant_id]
+        if norm_from is not None:
+            clauses.append("created_at >= %s")
+            params.append(norm_from)
+        if norm_to is not None:
+            clauses.append("created_at <= %s")
+            params.append(norm_to)
+        if space_id is not None:
+            clauses.append("space_id = %s")
+            params.append(space_id)
+        if op_enum is not None:
+            clauses.append("operation = %s")
+            params.append(op_enum.value)
+        where_sql = " AND ".join(clauses)
+
+        async with self._tenant_tx(tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS total_calls,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                    COALESCE(SUM(cost_usd), 0.0) AS total_cost_usd,
+                    COALESCE(SUM(CASE WHEN estimated THEN 1 ELSE 0 END), 0) AS estimated_calls
+                FROM usage_ledger
+                WHERE {where_sql}
+                """,
+                params,
+            )
+            totals_row = await cur.fetchone()
+
+            async def _fetch_breakdown(key_expr: str) -> list[UsageBreakdownItem]:
+                await cur.execute(
+                    f"""
+                    SELECT
+                        {key_expr} AS bucket_key,
+                        COUNT(*) AS call_count,
+                        COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                        COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                        COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                        COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
+                        COALESCE(
+                            SUM(CASE WHEN estimated THEN 1 ELSE 0 END), 0
+                        ) AS estimated_calls
+                    FROM usage_ledger
+                    WHERE {where_sql}
+                    GROUP BY {key_expr}
+                    ORDER BY bucket_key ASC
+                    """,
+                    params,
+                )
+                rows = await cur.fetchall()
+                return [_row_to_usage_breakdown(r) for r in rows]
+
+            by_operation = await _fetch_breakdown("operation")
+            by_model = await _fetch_breakdown("model")
+            by_space = await _fetch_breakdown("space_id")
+            by_day = await _fetch_breakdown("TO_CHAR(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')")
+
+        return TenantUsageSummaryResponse(
+            tenant_id=tenant_id,
+            from_ts=norm_from,
+            to_ts=norm_to,
+            space_id=space_id,
+            operation=op_enum,
+            total_calls=int(totals_row["total_calls"]) if totals_row is not None else 0,
+            prompt_tokens=int(totals_row["prompt_tokens"]) if totals_row is not None else 0,
+            completion_tokens=(
+                int(totals_row["completion_tokens"]) if totals_row is not None else 0
+            ),
+            total_tokens=int(totals_row["total_tokens"]) if totals_row is not None else 0,
+            total_cost_usd=(
+                round(float(totals_row["total_cost_usd"]), 8) if totals_row is not None else 0.0
+            ),
+            estimated_calls=int(totals_row["estimated_calls"]) if totals_row is not None else 0,
+            by_operation=by_operation,
+            by_model=by_model,
+            by_space=by_space,
+            by_day=by_day,
+        )
+
+    async def get_tenant_resource_usage(
+        self,
+        tenant_id: str,
+        *,
+        month_start: datetime,
+    ) -> TenantResourceUsage:
+        month_utc = _ensure_utc(month_start)
+        async with self._tenant_tx(tenant_id) as cur:
+            await cur.execute(
+                """
+                SELECT
+                    COALESCE(
+                        SUM(CASE WHEN status = 'active' AND valid_to IS NULL THEN 1 ELSE 0 END),
+                        0
+                    ) AS active_memories,
+                    COALESCE(SUM(OCTET_LENGTH(text)), 0) AS items_bytes
+                FROM memory_items
+                WHERE tenant_id = %s AND status != 'deleted'
+                """,
+                (tenant_id,),
+            )
+            items_row = await cur.fetchone()
+
+            await cur.execute(
+                """
+                SELECT COALESCE(SUM(OCTET_LENGTH(content)), 0) AS sources_bytes
+                FROM memory_sources
+                WHERE tenant_id = %s AND deleted_at IS NULL
+                """,
+                (tenant_id,),
+            )
+            sources_row = await cur.fetchone()
+
+            await cur.execute(
+                """
+                SELECT COALESCE(SUM(plaintext_bytes), 0) AS archive_bytes
+                FROM cold_archive_blobs
+                WHERE tenant_id = %s
+                """,
+                (tenant_id,),
+            )
+            archive_row = await cur.fetchone()
+
+            await cur.execute(
+                """
+                SELECT
+                    COALESCE(SUM(total_tokens), 0) AS current_month_tokens,
+                    COALESCE(SUM(cost_usd), 0.0) AS current_month_cost_usd
+                FROM usage_ledger
+                WHERE tenant_id = %s AND created_at >= %s
+                """,
+                (tenant_id, month_utc),
+            )
+            usage_row = await cur.fetchone()
+
+        active_memories = int(items_row["active_memories"]) if items_row is not None else 0
+        items_bytes = int(items_row["items_bytes"]) if items_row is not None else 0
+        sources_bytes = int(sources_row["sources_bytes"]) if sources_row is not None else 0
+        archive_bytes = int(archive_row["archive_bytes"]) if archive_row is not None else 0
+        month_tokens = int(usage_row["current_month_tokens"]) if usage_row is not None else 0
+        month_cost = float(usage_row["current_month_cost_usd"]) if usage_row is not None else 0.0
+        return TenantResourceUsage(
+            active_memories=active_memories,
+            storage_bytes=items_bytes + sources_bytes + archive_bytes,
+            current_month_tokens=month_tokens,
+            current_month_cost_usd=round(month_cost, 8),
+        )

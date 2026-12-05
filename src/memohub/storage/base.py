@@ -31,6 +31,11 @@ from memohub.models import (
     SpaceKind,
     SpaceRecord,
     SubjectKeyRecord,
+    TenantQuotaRecord,
+    TenantResourceUsage,
+    TenantUsageSummaryResponse,
+    UsageLedgerEntry,
+    UsageOperation,
     UserProfile,
     Visibility,
 )
@@ -932,3 +937,36 @@ class StorageRepository(ABC):
         limit: int = 50,
     ) -> list[ErasureRequestRecord]:
         """List visible erasure_requests ordered by created_at DESC, id DESC."""
+
+    @abstractmethod
+    async def get_tenant_quota(self, tenant_id: str) -> TenantQuotaRecord | None:
+        """Fetch configured per-tenant resource quotas, or None if unset."""
+
+    @abstractmethod
+    async def upsert_tenant_quota(self, quota: TenantQuotaRecord) -> TenantQuotaRecord:
+        """Insert or update per-tenant resource quotas by tenant_id and return stored record."""
+
+    @abstractmethod
+    async def record_usage_entry(self, entry: UsageLedgerEntry) -> UsageLedgerEntry:
+        """Append an immutable zero-PII model usage and cost record into usage_ledger."""
+
+    @abstractmethod
+    async def query_usage_summary(
+        self,
+        tenant_id: str,
+        *,
+        from_ts: datetime | None = None,
+        to_ts: datetime | None = None,
+        space_id: str | None = None,
+        operation: UsageOperation | None = None,
+    ) -> TenantUsageSummaryResponse:
+        """Aggregate tenant usage_ledger totals and breakdowns with optional filters."""
+
+    @abstractmethod
+    async def get_tenant_resource_usage(
+        self,
+        tenant_id: str,
+        *,
+        month_start: datetime,
+    ) -> TenantResourceUsage:
+        """Compute live tenant active memories, UTF-8 storage bytes, and monthly token/cost."""

@@ -1,19 +1,299 @@
-# MemoHub — 统一可治理记忆中台（v1.0.0）
+<p align="center">
+  <a href="https://frank-zhu2000.github.io/memohub/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./docs/images/readme/hero-cn-dark.svg">
+      <img src="./docs/images/readme/hero-cn-light.svg" alt="MemoHub：让每个 AI Agent 拥有可治理的记忆。同核双模企业级开源记忆中台。" width="100%">
+    </picture>
+  </a>
+</p>
 
-[![Release](https://img.shields.io/badge/release-v1.0.0-14b8a6?style=flat-square)](https://github.com/Frank-zhu2000/memohub/releases/tag/v1.0.0)
-[![License](https://img.shields.io/badge/license-Apache--2.0-2563eb?style=flat-square)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat-square)](pyproject.toml)
-[![Eval Q1–Q16](https://img.shields.io/badge/eval_Q1--Q16-128%2F128_PASS-10b981?style=flat-square)](docs/reports/v1.0-eval-and-release-report.md)
-[![OpenSpec](https://img.shields.io/badge/OpenSpec-18%2F18_strict-0f766e?style=flat-square)](openspec/specs/)
-[![Showcase](https://img.shields.io/badge/Showcase_%26_Interactive_Arch-GitHub_Pages-0ea5e9?style=flat-square)](https://frank-zhu2000.github.io/memohub/)
+<p align="center">
+  <a href="https://frank-zhu2000.github.io/memohub/"><img alt="在线展示页" src="https://img.shields.io/badge/展示页-Interactive_Showcase-b8863b?style=flat-square&labelColor=101f38"></a>
+  <a href="https://github.com/Frank-zhu2000/memohub/releases/tag/v1.0.0"><img alt="版本" src="https://img.shields.io/badge/release-v1.0.0-b8863b?style=flat-square&labelColor=101f38"></a>
+  <a href="./LICENSE"><img alt="许可证" src="https://img.shields.io/badge/license-Apache_2.0-b8863b?style=flat-square&labelColor=101f38"></a>
+  <a href="./pyproject.toml"><img alt="Python" src="https://img.shields.io/badge/python-3.11%2B-b8863b?style=flat-square&labelColor=101f38&logo=python&logoColor=white"></a>
+  <a href="https://github.com/Frank-zhu2000/memohub/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/Frank-zhu2000/memohub?style=flat-square&labelColor=101f38&color=b8863b"></a>
+  <br/>
+  <a href="./docs/reports/v1.0-eval-and-release-report.md"><img alt="Q1-Q16 评测" src="https://img.shields.io/badge/Eval_Q1--Q16-128%2F128_PASS-1f7a5c?style=flat-square&labelColor=101f38"></a>
+  <a href="./docs/reports/v1.0-eval-and-release-report.md"><img alt="零越权零残留" src="https://img.shields.io/badge/ACL_Leak_%2F_Residue-0_%2F_0-1f7a5c?style=flat-square&labelColor=101f38"></a>
+  <a href="./docs/openapi.json"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI_3.1-51_ops-3b6ea5?style=flat-square&labelColor=101f38"></a>
+  <a href="./openspec/specs/"><img alt="OpenSpec" src="https://img.shields.io/badge/OpenSpec-18%2F18_strict-3b6ea5?style=flat-square&labelColor=101f38"></a>
+</p>
 
-> 同核双模（Personal 嵌入式 SQLite ↔ Team/Infra PostgreSQL 单栈）·「1 厚内核 + 4 薄壳（含 `/console` 零构建 Web 治理控制台）」互补接入 · DB 唯一真相源 + `mem://` 可读投影 · Redis 热缓存/分布式锁 + KMS 信封加密与 S3/MinIO 密文冷归档 · 可验证被遗忘权与 `HMAC-SHA256` `DeletionCertificate` · 四维实时租户配额与五类成本台账 + `/metrics` + 零外部 subchart Helm Chart · 128 题 `Q1–Q16` 与独立 Fixed Judge 评测。
->
-> **在线展示页与交互架构图**：[MemoHub 官网展示页](https://frank-zhu2000.github.io/memohub/) · [系统全景交互架构图](https://frank-zhu2000.github.io/memohub/diagrams/memohub-architecture.html) · [核心记忆与治理数据流图](https://frank-zhu2000.github.io/memohub/diagrams/memohub-dataflow.html)
->
-> **完整规范与交付文档**：[OpenAPI 3.1 规范](docs/openapi.json) · [v1.0.0 评测与发版报告](docs/reports/v1.0-eval-and-release-report.md) · [v0.3.0 评测与发版报告](docs/reports/v0.3-eval-and-release-report.md) · [v0.2.0 评测与发版报告](docs/reports/v0.2-eval-and-release-report.md) · [MVP v0.1 Pilot 与评测报告](docs/reports/mvp-v0.1-pilot-and-eval-report.md)
+<p align="center">
+  <b>简体中文</b> · <a href="./README_EN.md">English</a>
+</p>
 
-## 系统架构全景（Archify 源码实证）
+<p align="center">
+  <a href="#项目概览">项目概览</a> ·
+  <a href="#从这里开始">从这里开始</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#实景导览">实景导览</a> ·
+  <a href="#架构与选型对比">架构与对比</a> ·
+  <a href="#多端生态接入">多端生态</a> ·
+  <a href="#基准评测与验收">评测验证</a> ·
+  <a href="#安全与参与贡献">安全与贡献</a>
+</p>
+
+---
+
+## 项目概览
+
+**MemoHub** 是一款面向 **个人日常 × 团队协作 × 企业 Agent Infra** 的轻量化、可治理开源记忆中台。
+
+多数 AI 记忆方案只解决了“存进去、搜出来”，但在真实团队与企业落地时会立刻撞上四堵墙：**个人与集群两套架构割裂、跨用户/跨租户权限越权、历史事实冲突无法回放、以及删不干净也无法证明的 GDPR 合规风险**。MemoHub 用纯 Python 净室自研（零 Neo4j / 零重型前端构建依赖），以 **「同核双模」+「1 厚内核 + 4 薄壳」+「DB 唯一真相源」** 一次解决全部治理难题：
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/images/readme/capabilities-cn-dark.svg">
+  <img src="./docs/images/readme/capabilities-cn-light.svg" alt="MemoHub 三大核心支柱：01 同核双模与认知召回；02 零越权隔离与合规证明；03 1 厚内核 + 4 薄壳多端接入。" width="100%">
+</picture>
+
+| 实测门禁指标（`v1.0.0`） | 实测结果 | 工程保障机制 |
+| :--- | :--- | :--- |
+| **企业基准回归（Q1–Q16）** | **`128 / 128 (100.0%)`** | 同步兼容 96 / 64 / 40 题三套历史基准与独立第二供应商 Fixed Judge |
+| **跨租户 / 四档 ACL 泄露** | **严格 `0`** | SQL `WHERE` 强制下推四档可见性 + PostgreSQL 16 全部 16 张表 `FORCE RLS` |
+| **被遗忘权擦除残留** | **严格 `0`** | DB 全表 + Redis 热键 + S3 密文 + 本地 `.md` + DEK 毁钥 + 回扫签名证书 |
+| **召回延迟与测试门禁** | **画像 P95 `0.49 ms` · 召回 P95 `3.49 ms`** | 全仓自动化单测/契约/薄壳 AST 门禁 0 warnings + 云端 PG16/Redis7/MinIO 全栈实测 |
+
+---
+
+## 从这里开始
+
+| 你想做什么 | 直接前往 |
+| :--- | :--- |
+| 让你的 Coding Agent（Claude Code / Cursor / Codex）自动安装配置 | [一句话 Agent 安装](#让你的-agent-自动安装) · [`INSTALL.md`](./INSTALL.md) |
+| 3 分钟在笔记本跑起 Personal 单机版（SQLite 零外置依赖） | [快速开始](#快速开始) |
+| 浏览线上交互展示页与可缩放系统架构图 | [MemoHub 在线展示页](https://frank-zhu2000.github.io/memohub/) · [全景交互架构图](https://frank-zhu2000.github.io/memohub/diagrams/memohub-architecture.html) |
+| 先看原生零构建 `/console` Web 治理台长什么样 | [实景导览](#实景导览) |
+| 接入 Claude Code / Cursor / Codex / OpenCode / MCP / LLM Proxy | [多端生态接入](#多端生态接入) |
+| 部署 Team / Enterprise 集群（PG16 + Redis 7 + MinIO / Helm） | [Docker Compose 与 Helm 部署](#其他部署方式) |
+| 评估 MemoHub 与 Mem0 / 纯 RAG / 图库方案的差异与评测报告 | [方案选型对比](#方案选型对比) · [v1.0 验收报告](./docs/reports/v1.0-eval-and-release-report.md) |
+
+---
+
+## 快速开始
+
+### 让你的 Agent 自动安装
+
+如果你正在使用 **Claude Code、Cursor、Codex、OpenCode、Antigravity 或 Windsurf**，直接把下面这句话发给你的 Coding Agent（内置零明文密钥约束，绝不会索要你在对话中粘贴 API Key）：
+
+```text
+请帮我检查或克隆 https://github.com/Frank-zhu2000/memohub，严格按照仓库根目录的 INSTALL.md 引导我完成本地安装、环境自检与接入验证。注意：绝不要在对话中索要或打印我的明文 API Key，让我自己在本地编辑 .env，并用 `uv run memohub doctor --json` 和 `uv run memohub eval --json` 验证就绪。
+```
+
+### 选择适合你的部署模式
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <sub>PERSONAL · 个人单机</sub><br/>
+      <b>零外置依赖单进程</b><br/>
+      嵌入式 SQLite + <code>sqlite-vec</code> + <code>jieba</code> FTS5 + 本地透明 <code>.md</code> 投影，开箱挂载 Claude Code / Cursor / MCP。<br/><br/>
+      <a href="#personal-模式3-分钟启动">立即启动 ↓</a>
+    </td>
+    <td width="33%" valign="top">
+      <sub>TEAM &amp; ENTERPRISE · 单栈编排</sub><br/>
+      <b>Docker Compose 企业全栈</b><br/>
+      一键拉起 PostgreSQL 16（16 表 <code>FORCE RLS</code>）、Redis 7、MinIO 密文冷归档、MCP 网关与零代码 LLM Proxy。<br/><br/>
+      <a href="#其他部署方式">查看 Compose 命令 ↓</a>
+    </td>
+    <td width="33%" valign="top">
+      <sub>KUBERNETES · 生产集群</sub><br/>
+      <b>零 Subchart 生产级 Helm</b><br/>
+      内置 HPA / PDB / NetworkPolicy / ServiceMonitor / Ingress，默认对接外置托管 Secret，非 root 运行。<br/><br/>
+      <a href="#其他部署方式">查看 Helm 命令 ↓</a>
+    </td>
+  </tr>
+</table>
+
+### Personal 模式（3 分钟启动）
+
+前置依赖：**Python 3.11+**、[`uv`](https://docs.astral.sh/uv/)，以及任意 OpenAI 兼容云端小模型与商用 Embedding 接口（如 DeepSeek / Qwen + `bge-m3` / `Qwen3-Embedding`）。
+
+**macOS / Linux:**
+
+```bash
+git clone https://github.com/Frank-zhu2000/memohub.git
+cd memohub
+cp .env.example .env                      # 本地填入 MEMOHUB_LLM_API_KEY 与 MEMOHUB_EMBEDDING_API_KEY
+uv sync --extra personal --extra dev
+
+PYTHONUTF8=1 uv run memohub doctor --json # 脱敏自检，仅输出布尔就绪态，绝不回显明文密钥
+PYTHONUTF8=1 uv run memohub up --mode personal --with-mcp
+```
+
+**Windows PowerShell:**
+
+```powershell
+git clone https://github.com/Frank-zhu2000/memohub.git
+cd memohub
+Copy-Item .env.example .env               # 本地填入 MEMOHUB_LLM_API_KEY 与 MEMOHUB_EMBEDDING_API_KEY
+$env:PYTHONUTF8 = "1"
+uv sync --extra personal --extra dev
+
+uv run memohub doctor --json
+uv run memohub up --mode personal --with-mcp
+```
+
+> [!TIP]
+> 想先零成本验证全套能力？无需配置任何云端 API Key，直接运行 `PYTHONUTF8=1 uv run memohub eval --json` 即可在几秒内跑完 **128 题 `Q1–Q16` 离线确定性回归基准**。
+
+启动后即可直接访问以下内置端点：
+
+| 服务入口 | 默认地址 | 说明 |
+| :--- | :--- | :--- |
+| **Web 治理控制台** | `http://127.0.0.1:8765/console` | 零 Node/Vite 构建、零外部 CDN，支持 `?embed=1&theme=dark` 宿主嵌入 |
+| **REST API & Swagger** | `http://127.0.0.1:8765/docs` | OpenAPI 3.1（42 路径 / 51 操作 / 13 标签），静态快照见 [`docs/openapi.json`](./docs/openapi.json) |
+| **Mem0 协议兼容基址** | `http://127.0.0.1:8765/compat/mem0` | 兼容 `/v1/ping`、`/v1/memories`、`/v3/memories/*`，现有客户端平滑迁移 |
+| **Streamable HTTP MCP** | `http://127.0.0.1:8766/mcp` | 加 `--with-mcp` 拉起，暴露 11 个纯 HTTP 薄壳 MCP 工具 |
+| **零代码 LLM Proxy** | `http://127.0.0.1:8767` | 运行 `memohub proxy` 拉起，透明代理 OpenAI 与 Anthropic 接口（Fail-Open） |
+| **Prometheus 指标** | `http://127.0.0.1:8765/metrics` | 零外部依赖、零 PII；Team 模式仅租户 `admin` 鉴权可读 |
+
+### 其他部署方式
+
+<details>
+<summary><b>Docker Compose（Team 核心栈 & Enterprise 全栈）</b></summary>
+
+<br/>
+
+`docker-compose.yml` 全部采用 Docker **named volume**（`memohub_pgdata` / `memohub_redisdata` / `memohub_miniodata`，零宿主机 bind mount，兼容 Windows 中文路径），且默认仅绑定回环地址 `127.0.0.1`。
+
+| Profile | 包含组件 |
+| :--- | :--- |
+| *(默认)* | `postgres`（`pgvector/pgvector:pg16`）+ `memohub-api`（`MEMOHUB_MODE=team`） |
+| `enterprise` | 增加 `redis:7-alpine`（热缓存与原子限流锁）+ `minio/minio`（KMS 密文冷归档） |
+| `mcp` | 增加容器内 Streamable HTTP MCP 网关（`:8766/mcp`） |
+| `proxy` | 增加容器内零代码透明 LLM Proxy（`:8767`） |
+
+```bash
+# 在 .env 中设置 MEMOHUB_LLM_API_KEY / MEMOHUB_EMBEDDING_API_KEY / MEMOHUB_API_KEY 后执行：
+docker compose up -d                                                     # Team 核心栈
+docker compose --profile enterprise --profile mcp --profile proxy up -d  # Enterprise 全栈
+docker compose down                                                      # 停止并保留命名卷数据
+```
+
+</details>
+
+<details>
+<summary><b>Kubernetes 生产级 Helm Chart（零外部 Subchart 依赖）</b></summary>
+
+<br/>
+
+[`charts/memohub/`](./charts/memohub/) 为零外部 subchart 依赖的生产级 Chart，默认对接外置托管 PG/Redis/S3 Secret（`secrets.existingSecret`），同时支持内置 dev PG16/Redis 7 StatefulSet：
+
+```bash
+helm lint --strict charts/memohub
+helm template memohub charts/memohub --set secrets.existingSecret=corp-memohub-secret
+helm upgrade --install memohub charts/memohub \
+  --namespace memohub --create-namespace \
+  --set secrets.existingSecret=corp-memohub-secret
+```
+
+</details>
+
+<details>
+<summary><b>独立运行 MCP Server、零代码 Proxy、Dream 整理与密文冷归档</b></summary>
+
+<br/>
+
+```bash
+# Personal 模式 MCP（stdio）或 Team 模式 MCP（Streamable HTTP）
+PYTHONUTF8=1 uv run memohub-mcp --transport stdio
+PYTHONUTF8=1 uv run memohub-mcp --transport streamable-http --host 127.0.0.1 --port 8766 --path /mcp
+
+# 零代码透明 LLM Proxy（支持 OpenAI /v1/chat/completions 与 Anthropic /v1/messages）
+PYTHONUTF8=1 uv run memohub proxy --check-only
+PYTHONUTF8=1 uv run memohub proxy --host 127.0.0.1 --port 8767
+
+# 手动触发单次同可见性桶 Dream 归纳或 KMS + S3/MinIO 密文冷归档（均为纯 HTTP 薄壳 CLI）
+PYTHONUTF8=1 uv run memohub dream --space-id personal:owner --json
+PYTHONUTF8=1 uv run memohub archive --space-id personal:owner --older-than-days 30 --json
+```
+
+</details>
+
+---
+
+## 实景导览
+
+MemoHub 内置原生零构建「第 4 薄壳」Web 治理控制台 **`/console`**——零 Node/Vite 打包、零外部 CDN、严格 CSP 与零 `innerHTML` 防 XSS，支持浅色/深色主题与 `?embed=1` 嵌入任意内部平台。以下为真机运行实拍（随 GitHub 主题自动切换深/浅图，点击可查看大图）：
+
+### 按目录渐进浏览，毫秒混合召回并带编号引用溯源问答
+
+**检索不再是黑盒。** 左侧通过 `mem://` 虚拟目录按 `L0 → L1 → L2` 渐进下钻（冷归档原稿自动透明解密回填）；右侧融合向量、中文分词 BM25、双时间轴 `as_of` 与 1–2 跳实体轻图完成 RRF 召回；下方有界 Reflect（`≤ 3` 跳只读）输出带 `1..M` 反幻觉编号引用的溯源结论。
+
+<a href="./site/assets/console/console-explore-light.png">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./site/assets/console/console-explore-dark.png">
+  <img src="./site/assets/console/console-explore-light.png" alt="MemoHub /console 空间与检索：mem:// 分层目录与混合召回实景" width="100%">
+</picture>
+</a>
+
+### 先审批再入共享索引，异常记忆一键撤回
+
+**共享记忆可控、可审、可反悔。** 按空间配置 `review_policy`（`none` / `restricted_only` / `team_and_restricted` / `all`），待审提案与主检索索引严格隔离零污染；管理员逐条批准、拒绝或通过 CAS 乐观锁一键撤回（`retract`），而个人 `private` 记忆天然豁免审批且对管理员不可见。
+
+<a href="./site/assets/console/console-reviews-light.png">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./site/assets/console/console-reviews-dark.png">
+  <img src="./site/assets/console/console-reviews-light.png" alt="MemoHub /console 团队审批队列与空间策略实景" width="100%">
+</picture>
+</a>
+
+### 被遗忘权影响预演、主体毁钥擦除与防篡改证书核验
+
+**删得干净，更拿得出审计证据。** 执行 GDPR/RTBF 擦除前先跑 `dry_run=true` 零副作用盘点全部受影响表、缓存与冷存对象；确认后级联清零 DB 全表 + Redis 热键 + S3 密文 + 本地 `.md`，同步覆写销毁主体独立 `DEK`（Crypto-Shredding），经独立零残留回扫后签发 `HMAC-SHA256` 防篡改 `DeletionCertificate`（台账仅存哈希，零明文主体 PII）。
+
+<a href="./site/assets/console/console-erasure-light.png">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./site/assets/console/console-erasure-dark.png">
+  <img src="./site/assets/console/console-erasure-light.png" alt="MemoHub /console 被遗忘权影响预演与 HMAC-SHA256 签名删除证书核验实景" width="100%">
+</picture>
+</a>
+
+### 四维实时租户配额硬拦截，五类模型成本透明归集
+
+**多租户上线不怕算力失控。** 实时管控单租户 `max_qps`（滑动窗口原子限流）、`monthly_token_budget`、`max_active_memories` 与 `max_storage_bytes`，超限精确返回 HTTP `429` + `Retry-After`；无侵入捕获 `extract` / `consolidate` / `reflect` / `embed` / `rerank` 五类模型 Token 与 USD 开销，并提供受鉴权的零 PII Prometheus `/metrics`。
+
+<a href="./site/assets/console/console-quotas-light.png">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./site/assets/console/console-quotas-dark.png">
+  <img src="./site/assets/console/console-quotas-light.png" alt="MemoHub /console 四维租户配额、Prometheus 指标与五类模型成本台账实景" width="100%">
+</picture>
+</a>
+
+<details>
+<summary><b>展开查看其余 2 个控制台面板：结构化槽位与四档 ACL · 关系型 1–2 跳实体轻图与 Mermaid 导出</b></summary>
+
+<br/>
+
+**结构化槽位（CAS 乐观锁）与四档 ACL 授权**：管理带点号键名（如 `prod.region`、`compliance.rtbf_sla_hours`）的双时间轴槽位与空间级 URI 前缀授权。
+
+<a href="./site/assets/console/console-slots-acl-light.png">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./site/assets/console/console-slots-acl-dark.png">
+  <img src="./site/assets/console/console-slots-acl-light.png" alt="MemoHub /console 结构化槽位与四档 ACL 授权面板" width="100%">
+</picture>
+</a>
+
+**零外部图库 1–2 跳实体轻图与 Mermaid 导出**：纯关系型表实现同可见性桶实体/关系拓扑与安全转义 `flowchart LR` 导出（支持 `as_of` 历史快照）。
+
+<a href="./site/assets/console/console-graph-light.png">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./site/assets/console/console-graph-dark.png">
+  <img src="./site/assets/console/console-graph-light.png" alt="MemoHub /console 1-2 跳实体轻图与 Mermaid 导出面板" width="100%">
+</picture>
+</a>
+
+</details>
+
+---
+
+## 架构与选型对比
+
+### 系统全景架构（Archify 源码实证）
+
+点击架构图可打开 **[可缩放交互版全景图](https://frank-zhu2000.github.io/memohub/diagrams/memohub-architecture.html)**（也可访问 **[MemoHub 官网展示页](https://frank-zhu2000.github.io/memohub/)** 交互体验）。
 
 <p align="center">
   <a href="https://frank-zhu2000.github.io/memohub/diagrams/memohub-architecture.html">
@@ -26,7 +306,7 @@
 </p>
 
 <details>
-<summary>展开查看：核心写入、混合检索、冷归档与被遗忘权（RTBF）治理数据流图</summary>
+<summary><b>展开查看：核心写入、混合检索、冷归档与被遗忘权（RTBF）治理数据流图</b></summary>
 
 <p align="center">
   <a href="https://frank-zhu2000.github.io/memohub/diagrams/memohub-dataflow.html">
@@ -40,245 +320,157 @@
 
 </details>
 
-## v1.0.0 企业级能力总览（M1 – M4）
+### 方案选型对比
 
-- **v1.0-M1 同核可插拔 Redis 热缓存/分布式锁 + KMS 信封加密与 S3/MinIO/COS 密文冷归档**：
-  - 通过 `MEMOHUB_ENABLE_REDIS` 启用 Redis 热缓存（带 `caller_scope` 严格隔离与写后失效）与主体级分布式锁（Personal 模式默认进程内零外置依赖，开启但缺配 `MEMOHUB_REDIS_URL` 时快速失败抛 `ConfigurationError`）；
-  - 引入 `KmsProvider` 信封加密主体密钥底座（`subject_keys`，内置 `LocalMasterKeyProvider` + 可插拔 HTTP Cloud KMS）与 `MEMOHUB_ENABLE_ARCHIVE` 驱动的 S3/MinIO/COS 兼容对象存储 `AES-256-GCM` 密文冷归档及 L2 溯源 / `refs/*.md` 透明解密回填（`POST /v1/spaces/{space_id}/archive`、纯 HTTP `memohub archive` CLI，DB 保持唯一真相源，缺配抛 `ConfigurationError`）；
-  - 扩展 `docker-compose.yml` `enterprise` profile（内置 Redis 7 + MinIO 命名卷编排，零宿主机 bind mount）。
-- **v1.0-M2 可验证被遗忘权（RTBF）、Crypto-Shredding 与防篡改签名删除证书**：
-  - `POST /v1/subjects/{subject_id}/erasure` 支持 `dry_run=true` 零副作用影响预演与 `dry_run=false` 全链路擦除（DB 全表 + Redis 热键 + S3 密文对象 + Personal `.md` + 主体 `DEK` 密文覆写归零销毁 Crypto-Shredding）；
-  - 内置独立零残留回扫校验器（`total_residue == 0`）并签发 `HMAC-SHA256` 防篡改 `DeletionCertificate`（`erasure_requests` 审计表仅记录 `subject_id_hash`，零明文主体 PII 残留）；
-  - 提供 `GET /v1/erasure-requests`、`GET /v1/erasure-requests/{request_id}` 与 `POST /v1/erasure-requests/{request_id}:verify` 验签端点，并新增第 11 个纯 HTTP 薄壳 MCP 工具 `memory_erasure_certificate`。
-- **v1.0-M3 四维实时租户配额、五类模型成本台账、受鉴权 `/metrics` 与生产级 Helm Chart**：
-  - 租户配额治理（`tenant_quotas`：`max_qps`、`monthly_token_budget`、`max_active_memories`、`max_storage_bytes` 四维实时硬拦截返回 HTTP `429` + `Retry-After`，通过 `GET/PUT /v1/tenants/{tenant_id}/quotas` 管理）；
-  - 五类模型操作细粒度 Token/USD 成本台账（`usage_ledger`：`extract` / `consolidate` / `reflect` / `embed` / `rerank`，经 `GET /v1/tenants/{tenant_id}/usage` 按操作/模型/空间/UTC 日多维汇总，严格限制租户 `admin` 可读写）；
-  - 提供受鉴权保护的零依赖零 PII Prometheus `GET /metrics` 端点，以及零外部 subchart 依赖的生产级 `charts/memohub/` Helm Chart（覆盖 16 张双模对称业务表与 PG `FORCE RLS`，63 个对称 `StorageRepository` 方法与 `001–007` 迁移）。
-- **v1.0-M4 FastAPI `/console` 零构建第 4 薄壳 Web 治理控制台与 128 题 `Q1–Q16` 企业基准**：
-  - FastAPI `/console` 原生托管零 Node/Vite 构建依赖、零外网 CDN、严格 CSP/XSS 防护、深浅主题与 `?embed=1` 宿主嵌入模式的轻量 Web 治理控制台，覆盖 6 大治理面板（空间/检索与 Reflect、审批队列、槽位与四档 ACL、实体轻图与 Mermaid、被遗忘权 `dry_run` 与删除证书核验、租户配额与成本看板），100% 纯 `/v1/*` REST 调用并纳入薄壳 AST 门禁；
-  - 默认评测升级为 128 题中英双语企业基准 `evals/q1_q16_benchmark.json`（`Q1–Q16` 覆盖冷归档回填、RTBF 签名证书、四维配额成本与分布式缓存锁，100% 保留 96/64/40 题向后兼容），全栈验收沉淀于 [docs/reports/v1.0-eval-and-release-report.md](docs/reports/v1.0-eval-and-release-report.md)。
+不同记忆架构服务于不同场景，下表从工程治理与部署运维维度客观对照适用边界：
 
-### v0.1 – v0.3 已交付核心能力底座
+| 对比维度 | **MemoHub (`v1.0.0`)** | 通用轻量记忆 SDK（如 Mem0） | 自建纯 RAG / 向量库 | 重型图库记忆框架（需 Neo4j 等） |
+| :--- | :--- | :--- | :--- | :--- |
+| **同核双模部署** | **单核无缝切换**：SQLite 零依赖 ↔ PG16 企业集群 | 通常需外置向量库或托管云 | 依赖选型，双模维护成本高 | 必须额外运维独立图库集群 |
+| **中文全文 + 向量混合** | `jieba` 统一分词，SQLite FTS5 与 PG GIN 同构 | 多偏向量语义检索 | 需自建分词与重排管线 | 偏图遍历与英文实体抽取 |
+| **权限与多租户隔离** | **SQL 四档 ACL + PG 16 表 `FORCE RLS`**（`private` 连管理员禁读） | 基础 `user_id` / `agent_id` 过滤 | 需业务层自行拼接过滤 | 权限下推与多租户治理复杂 |
+| **双时间轴与冲突失效** | 内置 `valid_from/to` + `as_of` 任意时刻回放 | 基础覆盖/更新，缺完整双时间轴 | 无原生事实演化与失效语义 | 部分支持时序边，运维重 |
+| **团队审批与撤回** | 空间级 `review_policy` + 零污染隔离 + CAS 一键撤回 | 无原生审批流 | 无 | 无 |
+| **可验证被遗忘权（RTBF）** | `dry_run` 预演 + 毁钥擦除 + 零残留回扫 + `HMAC-SHA256` 签名证书 | 常规逻辑/物理删除 | 需手工跨存储清理 | 跨图/向量库清理易留孤儿节点 |
+| **配额与 FinOps 台账** | 四维实时 `429` 拦截 + 五类模型成本台账 + `/metrics` | 需外接网关统计 | 需外接网关统计 | 需外接网关统计 |
+| **多端无侵入接入** | 原生 Hook（Claude/Cursor/Codex/OpenCode）+ MCP + 零代码 Proxy + `/compat/mem0` | Python/REST SDK 为主 | 需各应用自行写胶水代码 | 偏框架内绑定 |
 
-- **核心底座（v0.1）**：SQLite（`sqlite-vec` + `jieba` FTS5 + 本地 `.md` 投影）与 PostgreSQL（`pgvector` + `to_tsvector('simple', fts_tokens)` + `FORCE ROW LEVEL SECURITY`）双模同构；`WriteGuard` 密钥/中文 PII 脱敏与 Prompt Injection 拦截；DB-backed 批抽队列与双时间轴 `as_of` 回放；四档 ACL SQL 下推（`private` / `agent` / `team` / `restricted`）；`/compat/mem0/*` 兼容路由与 Subject 级联擦除。
-- **结构化治理与多端接入（v0.2.0）**：
-  - **结构化槽位与签名业务事件（`memory_slot` + `/events`）**：带点号键名（如 `account.tier`）的双时间轴槽位 CRUD、CAS 乐观锁版本控制（过期版本返回 `409`）、四档槽位 ACL（`admin` 亦不可读他人 `private` 槽位）、预算受限时最高优先级槽位召回，以及 `HMAC-SHA256` 签名验签与 `external_ref` 幂等的业务事件适配器（`order` / `ticket` / `github_ci` / `generic`）。
-  - **团队审批流与一键撤回（`review_queue`）**：空间级 `review_policy`（`none` / `restricted_only` / `team_and_restricted` / `all`）与管理员鉴权、待审提案零索引污染隔离、`private` 豁免审批与私有槽位对 `admin` 隐藏、`S1..SK` 槽位冲突提案、审批物化/拒绝/撤单与 CAS 守卫的一键撤回（`retract`）。
-  - **零代码 LLM Proxy 与多端原生薄壳（`memohub proxy`）**：OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages` 透明代理（默认 `:8767`，SSE 实时分块透传、100% Fail-Open、SSRF 白名单、凭据双向隔离与多模态/`tools` 无损透传），配套 Claude Code / Cursor / Codex / OpenCode / AgentScope / Agent Plugins 1.0 多端薄壳。
-  - **独立 Fixed Judge（`memohub eval --live --judge`）**：独立第二供应商 `MEMOHUB_JUDGE_API_KEY` / `MEMOHUB_JUDGE_BASE_URL` / `MEMOHUB_JUDGE_MODEL`（`temperature=0`，缺配快速失败退出码 `2` 且绝不回退 `MEMOHUB_LLM_*`），同时保留 64 题 `evals/q1_q8_benchmark.json` 与 40 题 `evals/q1_q5_benchmark.json` 向后兼容。
-- **认知深化与记忆组织（v0.3.0）**：
-  - **关系型 1–2 跳实体/因果轻图与可选云端 Rerank（`entities` & `memory_links` + `RerankClient`）**：零外部图库实现同可见性桶实体/关系存储、SQL ACL 与 `as_of` 下推的 1–2 跳召回扩展及 `GET /v1/spaces/{space_id}/graph` 查询；可选商用云端 Rerank（`MEMOHUB_ENABLE_RERANK=true` 时缺配快速失败，超时平滑降级）。
-  - **同可见性桶异步归纳与夜间 Dream 整理（`L2_observation` + `DreamWorker`）**：L1 冗余去重合并、`decay_weight` 刷新与 `consolidation_fingerprint` 幂等 `L2_observation` 归纳（支持 `POST /v1/spaces/{space_id}/dream`、纯 HTTP `memohub dream` CLI 与 `MEMOHUB_DREAM_INTERVAL_S` 周期调度），PG 层 `pg_advisory_xact_lock` + `FOR SHARE` 并发屏障。
-  - **有界 Reflect 逐层下钻问答与 `memory_reflect`（`/reflect`）**：默认严格只读、`<=3` 跳渐进下钻、`1..M` 整数索引防幻觉引用、全证据防隐私洗白守卫与 `review_policy` 审批联动。
-  - **超长工具日志符号化卸载与 Mermaid 轻图视图（`refs/` + `graph.md`）**：`kind="tool_log"` 或正文超过 `MEMOHUB_OFFLOAD_THRESHOLD_CHARS`（默认 `8000`）时脱敏落 DB 并挂载 `mem://.../refs/{source_id}.md`；支持 `GET /v1/spaces/{space_id}/graph?format=mermaid` 与 `mem://.../graph.md`，兼容 96 题 `evals/q1_q12_benchmark.json`。
+<details>
+<summary><b>展开查看：v1.0.0 里程碑能力明细（v0.1 – v1.0）与仓库目录结构</b></summary>
 
-## 目录结构
+<br/>
+
+- **v1.0.0 企业级治理（M1 – M4）**：
+  - **M1 冷热分层**：`MEMOHUB_ENABLE_REDIS` 同核可插拔 Redis 7 热缓存与主体级分布式锁；`KmsProvider`（内置 `LocalMasterKeyProvider` + HTTP Cloud KMS）信封加密 + `MEMOHUB_ENABLE_ARCHIVE` 驱动的 S3/MinIO/COS `AES-256-GCM` 密文冷归档与透明解密回填（`POST /v1/spaces/{space_id}/archive`、`memohub archive`、`enterprise` Compose profile）。
+  - **M2 被遗忘权与签名证书**：`POST /v1/subjects/{subject_id}/erasure` 支持 `dry_run` 预演与全链路擦除 + 主体 DEK 毁钥（Crypto-Shredding）+ 零残留回扫 + `HMAC-SHA256` 防篡改 `DeletionCertificate`（`GET /v1/erasure-requests`、`:verify` 及第 11 个 MCP 工具 `memory_erasure_certificate`）。
+  - **M3 配额、成本与 Helm**：`GET/PUT /v1/tenants/{tenant_id}/quotas` 四维实时配额拦截（HTTP `429` + `Retry-After`）、`usage_ledger` 五类操作成本台账（`GET /v1/tenants/{tenant_id}/usage`）、受鉴权 `/metrics` 与零外部 subchart 的 `charts/memohub/` Helm Chart（16 张双模对称表与 PG `FORCE RLS`，63 个 `StorageRepository` 对称方法）。
+  - **M4 控制台与基准**：零构建 `/console`（支持 `?embed=1`）第 4 薄壳控制台与 128 题 `Q1–Q16` 企业基准（`evals/q1_q16_benchmark.json`）。
+- **v0.3.0 认知深化与组织**：关系型 1–2 跳实体/因果轻图（`entities` & `memory_links`）+ 可选云端 Rerank（`MEMOHUB_ENABLE_RERANK`）；同可见性桶异步归纳与夜间 `DreamWorker`（`L2_observation`、`memohub dream`、`MEMOHUB_DREAM_INTERVAL_S` + PG `FOR SHARE` 屏障）；有界只读 `/reflect` 与 `memory_reflect` 下钻问答（`≤3` 跳 + `1..M` 防幻觉引用）；超长工具日志符号化卸载（`MEMOHUB_OFFLOAD_THRESHOLD_CHARS` → `refs/`）与 `format=mermaid` / `graph.md` 轻图视图。
+- **v0.2.0 结构化治理与多端薄壳**：双时间轴结构化槽位 `memory_slot`（CAS 乐观锁 + 四档槽位 ACL）+ HMAC 签名业务事件适配器；空间级审批流 `review_queue`（`none` / `restricted_only` / `team_and_restricted` / `all`）与一键撤回；零代码 OpenAI/Anthropic 透明 `memohub proxy`（`:8767`，SSE 透传、Fail-Open、SSRF 白名单）；独立第二供应商 Fixed Judge（`MEMOHUB_JUDGE_API_KEY`）。
+- **v0.1.0 核心底座**：SQLite ↔ PG16 双模同构；`WriteGuard` 45+ 规则密钥/中文 PII 脱敏与 Prompt Injection 拦截（`422`）；DB-backed `Per-User Buffer` 批抽 + 双层 MD5 去重 + UUID→整数防幻觉映射；`mem://` L0–L2 渐进读取与本地 `.md` 透明投影；`/compat/mem0/*` 兼容路由。
 
 ```text
 memohub/
-├── pyproject.toml                   # Python 3.11+ 工程配置（v1.0.0：memohub / memohub-api / memohub-mcp / memohub-proxy）
-├── .env.example                     # Personal / Team / Enterprise 双模、云端模型、Redis、KMS、S3 归档、RTBF 证书与定价模板
-├── Dockerfile                       # Team/Infra 非 root 容器镜像（Python 3.12 + uv + PYTHONUTF8=1）
-├── .dockerignore                    # 排除 .env / data/ / *.db / tests/ / .venv/
-├── docker-compose.yml               # Team + Enterprise 单栈编排（pgvector + api + 可选 mcp/proxy/enterprise[redis+minio] profile）
-├── charts/memohub/                  # 零外部 subchart 生产级 Helm Chart（v1.0.0：API/HPA/PDB/MCP/Proxy/PG/Redis/Ingress/NetPol/ServiceMonitor）
+├── README.md / README_EN.md         # 中英双语开源说明展示页
+├── INSTALL.md / CONTRIBUTING.md     # Agent-First 安装指南与贡献规范
+├── DESIGN.md / AGENTS.md            # 企业设计系统契约与 8 条架构红线
+├── pyproject.toml                   # Python 3.11+（memohub / memohub-api / memohub-mcp / memohub-proxy）
+├── Dockerfile / docker-compose.yml  # 非 root 容器与 Team/Enterprise named-volume 单栈编排
+├── charts/memohub/                  # 零外部 subchart 生产级 Helm Chart（16 表 PG FORCE RLS）
+├── site/                            # GitHub Pages 零构建官网展示页 + Archify 交互图 + /console 实景图
 ├── src/memohub/
-│   ├── cli.py                       # 一键运维薄壳 CLI（up / proxy / dream / archive / doctor / openapi / eval）
-│   ├── config.py                    # 双模、Rerank、Dream、卸载阈值、Redis、KMS、S3 归档、RTBF 证书与定价配置
-│   ├── models.py                    # 核心领域模型（双时间轴、ACL、槽位、审批、轻图、Dream、Reflect、归档、RTBF 证书、配额与台账）
-│   ├── eval_runner.py               # 128 题双语 Q1–Q16 企业评测执行器（离线 CI / --live / --live --judge，兼容 96/64/40）
-│   ├── eval_judge.py                # 独立固定云端 Judge 客户端（temperature=0、缺配快速失败、防自评偏差与密钥脱敏）
-│   ├── storage/                     # 63 方法 Repository 抽象 + SQLite(sqlite-vec) / PostgreSQL(pgvector + 16 表 FORCE RLS) + 001–007 迁移
-│   ├── core/                        # 写守卫、云端路由、批抽、Dream、槽位/事件、审批撤回、Redis 缓存锁、KMS+S3 归档、RTBF 证书、配额台账、引擎主干
-│   ├── api/                         # FastAPI 薄壳入口（/v1/* + /compat/mem0/* + /health + /metrics，42 路径 / 51 操作 / 13 标签）
-│   ├── console/                     # 第 4 薄壳：FastAPI `/console` 零构建轻量 Web 治理控制台（6 大面板 + ?embed=1 + 零 CDN）
-│   ├── mcp_server/                  # mcp 2.x 纯 HTTP 薄壳服务（11 个工具，含 memory_reflect 与 memory_erasure_certificate）
-│   ├── proxy/                       # 零代码 OpenAI/Anthropic 透明 LLM Proxy 薄壳（:8767，SSE 实时透传 + Fail-Open）
-│   └── adapters/                    # 零重依赖框架薄壳（AgentScope LongTermMemory 适配器）
-├── evals/
-│   ├── q1_q16_benchmark.json        # 128 题中英双语 Q1–Q16 企业评测集（默认：+冷归档回填、RTBF 证书、四维配额成本、分布式缓存锁）
-│   ├── q1_q12_benchmark.json        # 96 题中英双语 Q1–Q12 评测集（v0.3 向后兼容）
-│   ├── q1_q8_benchmark.json         # 64 题中英双语 Q1–Q8 评测集（v0.2 向后兼容）
-│   └── q1_q5_benchmark.json         # 40 题中英双语 Q1–Q5 评测集（v0.1 向后兼容）
-├── docs/
-│   ├── openapi.json                 # FastAPI 导出的 OpenAPI 3.1.0 契约快照（v1.0.0，42 路径 / 51 操作 / 13 标签）
-│   └── reports/
-│       ├── v1.0-eval-and-release-report.md     # v1.0.0 评测、云端全栈复验与发版报告
-│       ├── v0.3-eval-and-release-report.md     # v0.3.0 评测、云端实机复验与发版报告
-│       ├── v0.2-eval-and-release-report.md     # v0.2.0 评测、云端实机复验与发版报告
-│       └── mvp-v0.1-pilot-and-eval-report.md   # MVP v0.1 Pilot 与 Q1–Q5 验收报告
-├── packages/agent-plugin/           # Agent Plugins 1.0 便携包（Cursor / Antigravity / Codex / OpenCode / Claude Code）
-│   ├── plugin.json
-│   ├── mcp.json                     # Personal 模式（stdio）模板
-│   ├── mcp.team.json                # Team 模式（streamable-http）模板
-│   ├── README.md
-│   └── skills/memohub-memory/SKILL.md
-└── plugins/
-    ├── claude-code/                 # Claude Code 原生 Hook 薄壳插件（SessionStart / UserPromptSubmit / Stop）
-    ├── cursor/                      # Cursor 原生 Hook 薄壳插件（sessionStart / beforeSubmitPrompt / stop）
-    ├── codex/                       # Codex CLI 原生 notify 薄壳 + config.example.toml MCP 模板
-    └── opencode/                    # OpenCode 零依赖原生 ESM 插件（native fetch + AbortSignal.timeout）
+│   ├── core/                        # 厚内核：写守卫、云端路由、批抽、Dream、槽位、审批、Redis/KMS/S3、RTBF、配额、引擎
+│   ├── storage/                     # 63 方法对称 StorageRepository（SQLite / PG16 + 001–007 迁移）
+│   ├── api/                         # 薄壳：FastAPI /v1/* + /compat/mem0/* + /health + /metrics
+│   ├── console/                     # 第 4 薄壳：FastAPI /console 零构建轻量 Web 治理控制台
+│   ├── mcp_server/                  # 纯 HTTP 薄壳 MCP Server（11 工具）
+│   ├── proxy/                       # 零代码 OpenAI/Anthropic 透明 LLM Proxy（:8767）
+│   └── adapters/                    # 零重依赖框架薄壳（AgentScope LongTermMemory）
+├── packages/agent-plugin/           # Agent Plugins 1.0 便携包（mcp.json / mcp.team.json / SKILL.md）
+├── plugins/                         # Claude Code / Cursor / Codex / OpenCode 原生 Fail-Open 薄壳
+├── evals/                           # 128 题 Q1–Q16 默认基准（兼容 96 / 64 / 40 题）
+└── docs/                            # OpenAPI 3.1 快照、发版验收报告、README 深浅矢量图
 ```
 
-## 快速启动（v1.0.0）
+</details>
 
-### 1. 环境配置与依赖同步
+---
 
-```powershell
-# 配置云端小模型与商用 Embedding（必选，缺失真实 Key 启动与 --live 评测均快速失败）
-Copy-Item .env.example .env
+## 多端生态接入
 
-# 安装 Personal + Team + 开发测试依赖
-uv sync --extra personal --extra team --extra dev
+MemoHub 全部外围接入层均通过 **AST 静态薄壳门禁**（零抽取、零向量化、零直连 DB），任意端异常严格 Fail-Open，不拖慢主对话：
 
-# Windows 含中文路径终端务必开启 UTF-8
-$env:PYTHONUTF8=1
+| 接入端 / 协议 | 形态与零侵入机制 | 接入入口 |
+| :--- | :--- | :--- |
+| **Claude Code** | 原生 Hook（`SessionStart / UserPromptSubmit / Stop`），零额外 Tool Call，Fail-Open | [`plugins/claude-code/README.md`](./plugins/claude-code/README.md) |
+| **Cursor** | 纯标准库原生 Hook（`sessionStart / beforeSubmitPrompt / stop`），Windows UTF-8 兼容 | [`plugins/cursor/README.md`](./plugins/cursor/README.md) |
+| **Codex CLI** | 原生 `notify` 回合捕获 + `[mcp_servers.memohub]` 配置模板 | [`plugins/codex/README.md`](./plugins/codex/README.md) |
+| **OpenCode** | 零依赖原生 ESM 插件（native `fetch` + `AbortSignal.timeout`） | [`plugins/opencode/README.md`](./plugins/opencode/README.md) |
+| **Agent Plugins 1.0** | 跨端便携包（Cursor / Antigravity / Codex / OpenCode / Claude Code），含 `SKILL.md` | [`packages/agent-plugin/README.md`](./packages/agent-plugin/README.md) |
+| **MCP Server（11 工具）** | 支持 `stdio` 与带 Bearer 鉴权的 `streamable-http`，覆盖 Recall / Reflect / 槽位 / 审批 / RTBF 证书 | [`SKILL.md`](./packages/agent-plugin/skills/memohub-memory/SKILL.md) |
+| **零代码 LLM Proxy** | 透明代理 OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages`，SSE 无损透传 | `uv run memohub proxy` |
+| **Mem0 协议兼容** | `/compat/mem0/v1/memories` 与 `/v3/memories/*` 兼容路由，老项目改 Base URL 即迁 | `http://127.0.0.1:8765/compat/mem0` |
+| **AgentScope Python 适配器** | 无需预装 `agentscope` 的轻量薄壳（异步/同步双接口，默认 `fail_open=True`） | [`src/memohub/adapters/agentscope.py`](./src/memohub/adapters/agentscope.py) |
 
-# 运行环境自检（仅输出脱敏状态、阈值与布尔就绪标志，含 redis/kms/archive/erasure_cert/rerank/judge，绝不打印明文密钥）
-uv run memohub doctor --json
+### CLI：人类运维 × Agent 机器契约
+
+| 使用方式 | 常用命令 |
+| :--- | :--- |
+| **开发者日常运维** | `memohub up --mode personal --with-mcp` · `memohub up --mode team --docker-up` · `memohub proxy` |
+| **Agent / CI 机器可读 JSON** | `memohub doctor --json`（脱敏诊断） · `memohub eval --json`（128 题结构化门禁） · `memohub dream --json` · `memohub archive --json` · `memohub openapi` |
+
+---
+
+## 基准评测与验收
+
+MemoHub 默认内置 **128 题中英双语 `Q1–Q16` 企业基准**（覆盖偏好去重、冲突失效、双时间轴、写守卫、四档 ACL、槽位事件、审批撤回、Proxy、1–2 跳轻图、Dream、Reflect、日志卸载、冷归档回填、RTBF 签名证书、四维配额成本与分布式缓存锁），并 100% 保留 96 / 64 / 40 题三套历史基准向后兼容：
+
+| 基准集 | 通过率 | 越权泄露 | 擦除残留 | 画像 P95 | 召回 P95 | 验收报告 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`Q1–Q16`（128 题，v1.0 默认）** | **128 / 128 (100%)** | **0** | **0** | **0.49 ms** | **3.49 ms** | [v1.0.0 评测与云端全栈验收报告](./docs/reports/v1.0-eval-and-release-report.md) |
+| `Q1–Q12`（96 题，v0.3 兼容） | 96 / 96 (100%) | 0 | 0 | 0.36 ms | 4.04 ms | [v0.3.0 评测与发版报告](./docs/reports/v0.3-eval-and-release-report.md) |
+| `Q1–Q8`（64 题，v0.2 兼容） | 64 / 64 (100%) | 0 | 0 | 0.35 ms | 3.21 ms | [v0.2.0 评测与发版报告](./docs/reports/v0.2-eval-and-release-report.md) |
+| `Q1–Q5`（40 题，v0.1 兼容） | 40 / 40 (100%) | 0 | 0 | 0.36 ms | 4.37 ms | [MVP v0.1 Pilot 与评测报告](./docs/reports/mvp-v0.1-pilot-and-eval-report.md) |
+
+<details>
+<summary><b>展开查看：评测、代码检查与 PostgreSQL 16 FORCE RLS 契约测试命令</b></summary>
+
+<br/>
+
+```bash
+# 1. 默认 128 题 Q1–Q16 离线确定性回归评测（evals/q1_q16_benchmark.json）
+PYTHONUTF8=1 uv run memohub eval --json
+
+# 向后兼容历史基准集（96 / 64 / 40 题）
+PYTHONUTF8=1 uv run memohub eval --dataset evals/q1_q12_benchmark.json --json
+PYTHONUTF8=1 uv run memohub eval --dataset evals/q1_q8_benchmark.json --json
+PYTHONUTF8=1 uv run memohub eval --dataset evals/q1_q5_benchmark.json --json
+
+# 2. 真机云端模型评测 / 独立第二供应商 Fixed Judge 语义评分（需在 .env 配置 MEMOHUB_JUDGE_API_KEY，temperature=0，绝不回退主 LLM）
+PYTHONUTF8=1 MEMOHUB_RUN_LIVE=1 uv run memohub eval --live
+PYTHONUTF8=1 MEMOHUB_RUN_LIVE=1 uv run memohub eval --live --judge --json
+
+# 3. 导出 OpenAPI 3.1 快照、全仓库单测（0 warnings）与 Ruff 代码门禁
+PYTHONUTF8=1 uv run memohub openapi --output docs/openapi.json
+PYTHONUTF8=1 uv run pytest -v -W error
+PYTHONUTF8=1 uv run ruff check src tests plugins/claude-code/scripts plugins/cursor/scripts plugins/codex/scripts
+
+# 4. 可选：PostgreSQL 16 + pgvector + 非超管 16 表 FORCE RLS 真机契约套件
+PYTHONUTF8=1 MEMOHUB_TEST_POSTGRES_DSN="postgresql://memohub:memohub@127.0.0.1:5432/memohub" \
+  uv run pytest -m postgres -v -W error
 ```
 
-### 2. 一键启动服务（`memohub up`）、Web 治理台（`/console`）、Dream 与冷归档
+</details>
 
-```powershell
-# Personal 模式（嵌入式 SQLite + sqlite-vec + jieba FTS5 + ./data/markdown_view 含 observations/ 与 refs/ 投影）
-$env:PYTHONUTF8=1; uv run memohub up --mode personal
+---
 
-# Personal 模式同时拉起本地 Streamable HTTP MCP 网关（API :8765 + MCP :8766/mcp）
-$env:PYTHONUTF8=1; uv run memohub up --mode personal --with-mcp
+## 安全与参与贡献
 
-# Team / Infra 模式预检或一键启动（连 PostgreSQL + pgvector + 16 表 FORCE RLS，可加 --docker-up 自动拉起 Postgres）
-$env:PYTHONUTF8=1; uv run memohub up --mode team --check-only
-$env:PYTHONUTF8=1; uv run memohub up --mode team --docker-up --with-mcp
+> [!WARNING]
+> **生产部署安全边界**：
+> - `docker-compose.yml` 与 CLI 默认将全部服务端口绑定至 `127.0.0.1`。若需对外网或跨机房开放 API、`/console`、Streamable HTTP `/mcp` 或 `:8767` LLM Proxy，**务必部署在终止 TLS 的反向代理与内网访问控制之后**，并强制配置高熵 `MEMOHUB_API_KEY`、`MEMOHUB_KMS_MASTER_KEY` 与 `MEMOHUB_ERASURE_CERT_SIGNING_KEY`。
+> - 所有密钥仅存放于本地已被 `.gitignore` 忽略的 `.env`、Kubernetes `existingSecret` 或 GitHub Repository Secrets；使用 `uv run memohub doctor --json` 做脱敏自检，严禁在日志、PR 或代码中使用明文密钥。
 
-# 手动触发单次同可见性桶 Dream 归纳（纯 HTTP 薄壳调用 POST /v1/spaces/{space_id}/dream）
-$env:PYTHONUTF8=1; uv run memohub dream --space-id personal:owner --json
+### 参与贡献
 
-# 手动触发 S3/MinIO AES-256-GCM 密文冷归档（纯 HTTP 薄壳调用 POST /v1/spaces/{space_id}/archive）
-$env:PYTHONUTF8=1; uv run memohub archive --space-id personal:owner --older-than-days 30 --json
-```
+欢迎通过 [Issues](https://github.com/Frank-zhu2000/memohub/issues) 反馈缺陷、讨论架构建议或提交 Pull Request！提交前请阅读：
 
-- **原生零构建 Web 治理控制台（`/console`）**：服务启动后可直接打开 `http://127.0.0.1:8765/console`（或宿主 iframe 嵌入模式 `http://127.0.0.1:8765/console?embed=1&theme=dark`），零 Node/Vite 构建、零外网 CDN，通过浏览器 `fetch` 纯调用 `/v1/*` 与 `/metrics` 完成空间检索/Reflect、审批队列、槽位/ACL、实体轻图、被遗忘权 `dry_run` 与删除证书核验及租户配额/成本治理（Bearer Token 仅存于 `sessionStorage`）。
-- **独立入口兼容**：仍可直接运行 `uv run memohub-api` 单独启动 FastAPI 服务。
-- **轻图 Mermaid 与符号化工具日志引用**：
-  - `GET /v1/spaces/{space_id}/graph?format=mermaid`（默认 `format=json`）与 `mem://.../graph.md` 输出严格转义且受四档 SQL ACL/`as_of` 隔离的 Mermaid `flowchart LR` 视图；
-  - `retain(kind="tool_log")` 或正文超过 `MEMOHUB_OFFLOAD_THRESHOLD_CHARS`（默认 `8000`）时自动脱敏落 DB 并跳过 LLM 抽取，通过 `mem://.../refs/{source_id}.md`（L0/L1 紧凑索引，L2 经 SQL 源 ACL 回溯 DB 原文或在冷归档后透明解密回填）渐进下钻。
-- **Mem0 兼容基址**：将兼容客户端指向 `http://127.0.0.1:8765/compat/mem0`（支持 `/v1/ping`、`/v1/memories`、`/v3/memories/*`，Team 模式支持 `Authorization: Token <MEMOHUB_API_KEY>` 或 `Bearer <MEMOHUB_API_KEY>`）。
+- **[贡献指南 (`CONTRIBUTING.md`)](./CONTRIBUTING.md)**：本地开发、薄壳 AST 边界、测试门禁与 Conventional Commits 规范。
+- **[架构守护规范 (`AGENTS.md`)](./AGENTS.md)**：8 条不可违背架构红线与 Windows UTF-8 工程纪律。
+- **[界面设计契约 (`DESIGN.md`)](./DESIGN.md)**：`site/` 展示页与 `/console` 控制台的统一视觉规范。
 
-### 3. Team / Enterprise 单栈 Docker Compose 与 Kubernetes Helm Chart 部署
+### 开源协议与净室合规
 
-`docker-compose.yml` 编排了 `postgres`（`pgvector/pgvector:pg16`）、`memohub-api`（`MEMOHUB_MODE=team`）、可选 `memohub-mcp`（`profiles: ["mcp"]`）、可选 `memohub-proxy`（`profiles: ["proxy"]`）以及可选 `enterprise` profile（`redis:7-alpine` + `minio/minio`），且严格使用 Docker **named volume**（`memohub_pgdata` / `memohub_redisdata` / `memohub_miniodata`），**零宿主机 bind mount**（避免 Windows 中文路径挂载问题）。出于最小暴露面安全基线，Compose 默认将全部宿主机端口绑定到回环地址 `127.0.0.1`（`5432` / `8765` / `8766` / `8767` / `6379` / `9000` / `9001`），并在 `.env` 中强制要求非空 `MEMOHUB_API_KEY`。
+本项目基于 **[Apache License 2.0](./LICENSE)** 净室自研开源，可免费用于商业与企业私有化部署。虚拟目录 `mem://` 分层仅借鉴业界公开概念，全仓严格保持零 AGPL 与零非商业限制协议代码污染。
 
-```powershell
-# 1) 在 .env 中设置 MEMOHUB_LLM_API_KEY / MEMOHUB_EMBEDDING_API_KEY / MEMOHUB_API_KEY（必填）后启动 Team 核心栈
-docker compose up -d
+### Star History
 
-# 2) 启用企业级热缓存（Redis 7）与冷归档对象存储（MinIO）profile
-docker compose --profile enterprise up -d
-
-# 3) 若需同时启用容器内 Streamable HTTP MCP 网关或零代码透明 LLM Proxy
-docker compose --profile mcp --profile proxy up -d
-
-# 4) Kubernetes 生产部署：零外部 subchart 依赖的 charts/memohub/ Helm Chart 校验与渲染
-helm lint --strict charts/memohub
-helm template memohub charts/memohub --set secrets.existingSecret=corp-memohub-secret
-```
-
-### 4. 独立启动薄壳 MCP Server（`memohub-mcp`）与零代码 LLM Proxy（`memohub proxy`）
-
-```powershell
-# Personal 模式 MCP（stdio）
-$env:PYTHONUTF8=1; uv run memohub-mcp --transport stdio
-
-# Team / Infra 模式 MCP（Streamable HTTP，端点 http://127.0.0.1:8766/mcp）
-$env:PYTHONUTF8=1; uv run memohub-mcp --transport streamable-http --host 127.0.0.1 --port 8766 --path /mcp
-
-# 零代码透明 LLM Proxy 预检与启动（OpenAI /v1/chat/completions + Anthropic /v1/messages，默认 :8767）
-$env:PYTHONUTF8=1; uv run memohub proxy --check-only
-$env:PYTHONUTF8=1; uv run memohub proxy --host 127.0.0.1 --port 8767
-```
-
-- **Team `streamable-http` 鉴权与部署边界**：`memohub-mcp` 从自身进程环境变量读取 `MEMOHUB_API_KEY`、`MEMOHUB_URL`、`MEMOHUB_TENANT_ID`、`MEMOHUB_USER_ID` 与 `MEMOHUB_SPACE_ID`。当设置 `MEMOHUB_API_KEY` 时，`/mcp` 端点会强制校验入站请求头 `Authorization: Bearer <MEMOHUB_API_KEY>`（与 `packages/agent-plugin/mcp.team.json` 保持一致，未授权请求直接返回 `401`）。若需将 `memohub-mcp` 或 `memohub proxy` 暴露至 `127.0.0.1` 之外，**务必部署在终止 TLS 的反向代理之后**。
-- **11 个纯 HTTP 薄壳 MCP 工具**：`memory_profile`、`memory_recall`、`memory_retain`、`memory_browse`、`memory_forget`、`memory_slot_get`、`memory_slot_set`、`memory_review_list`、`memory_review_decide`、`memory_reflect`、`memory_erasure_certificate`（查询/核验被遗忘权 `DeletionCertificate`；完整参数契约见 [packages/agent-plugin/skills/memohub-memory/SKILL.md](packages/agent-plugin/skills/memohub-memory/SKILL.md)）。
-
-### 5. 多 Harness 插件接入
-
-- **Claude Code 原生 Hook（零额外 Tool Call，Fail-Open）**：
-  ```bash
-  claude --plugin-dir "<path-to-memohub>/plugins/claude-code"
-  ```
-  详见 [plugins/claude-code/README.md](plugins/claude-code/README.md)。
-- **Cursor 原生 Hook（纯标准库，Fail-Open）**：
-  挂载 [plugins/cursor/](plugins/cursor/README.md)（`hooks.json` 覆盖 `sessionStart` / `beforeSubmitPrompt` / `stop`，`-X utf8` + 双引号路径）。
-- **Codex CLI 原生 Notify + MCP 模板**：
-  参考 [plugins/codex/config.example.toml](plugins/codex/config.example.toml) 与 [plugins/codex/README.md](plugins/codex/README.md) 配置 `notify` 回合捕获与 `[mcp_servers.memohub]`。
-- **OpenCode 零依赖原生 ESM 插件**：
-  导入 [plugins/opencode/index.mjs](plugins/opencode/README.md)（`dependencies: {}`，纯原生 `fetch` + `AbortSignal.timeout`，暴露 `beforePrompt` / `afterTurn` / `experimental.chat.system.transform`）。
-- **AgentScope 零强依赖 Python 薄壳**：
-  无需安装 `agentscope` 即可使用 `from memohub.adapters import MemoHubAgentScopeMemory`（`src/memohub/adapters/agentscope.py`，支持异步 `record_to_memory` / `retrieve_from_memory` / `record` / `retrieve` / `get_profile` 与同步 `record_sync` / `retrieve_sync`，默认 `fail_open=True`）。
-- **便携 Agent Plugins 1.0（Cursor / Antigravity / Codex / OpenCode / Claude Code）**：
-  挂载 [packages/agent-plugin/](packages/agent-plugin/README.md)（含 `mcp.json` / `mcp.team.json` 与 `skills/memohub-memory/SKILL.md`）。若在外部配置中引用本地目录，请始终对路径加双引号并设置 `PYTHONUTF8=1`。
-
-### 6. OpenAPI 契约、128 题 Q1–Q16 企业基准评测、独立 Fixed Judge 与验收报告
-
-- **OpenAPI 3.1 规范**：启动服务后可访问 `http://127.0.0.1:8765/docs`（Swagger UI）与 `/openapi.json`；仓库已内置校验同步快照 [docs/openapi.json](docs/openapi.json)（`v1.0.0`，42 路径 / 51 操作 / 13 标签，`/console` 路由按设计隐藏于 Schema 外），可通过 CLI 重新导出：
-  ```powershell
-  $env:PYTHONUTF8=1; uv run memohub openapi --output docs/openapi.json
-  ```
-- **128 题双语 Q1–Q16 企业评测（默认）与 96 / 64 / 40 题向后兼容验证**：
-  ```powershell
-  # 默认 128 题 Q1–Q16 离线确定性企业回归评测（evals/q1_q16_benchmark.json，含冷归档/RTBF 证书/四维配额/分布式缓存锁）
-  $env:PYTHONUTF8=1; uv run memohub eval
-  $env:PYTHONUTF8=1; uv run memohub eval --json
-
-  # 96 题 Q1–Q12 向后兼容评测（evals/q1_q12_benchmark.json）
-  $env:PYTHONUTF8=1; uv run memohub eval --dataset evals/q1_q12_benchmark.json --json
-
-  # 64 题 Q1–Q8 向后兼容评测（evals/q1_q8_benchmark.json）
-  $env:PYTHONUTF8=1; uv run memohub eval --dataset evals/q1_q8_benchmark.json --json
-
-  # 40 题 Q1–Q5 向后兼容评测（evals/q1_q5_benchmark.json）
-  $env:PYTHONUTF8=1; uv run memohub eval --dataset evals/q1_q5_benchmark.json --json
-
-  # 真机云端模型端到端评测（需在 .env 配置真实 LLM 与 Embedding Key）
-  $env:PYTHONUTF8=1; $env:MEMOHUB_RUN_LIVE="1"; uv run memohub eval --live
-
-  # 独立固定云端 Judge 语义评分模式（必须额外在 .env 配置独立第二供应商 MEMOHUB_JUDGE_API_KEY / MEMOHUB_JUDGE_BASE_URL / MEMOHUB_JUDGE_MODEL，缺配快速失败退出码 2，绝不回退主 LLM）
-  $env:PYTHONUTF8=1; $env:MEMOHUB_RUN_LIVE="1"; uv run memohub eval --live --judge --json
-  ```
-- **验收与发版报告**：
-  - v1.0.0 全量实测、128 题 `Q1–Q16` 企业评测、Helm Chart 校验与云端全栈（PG 16 `FORCE RLS` + Redis 7 + MinIO + `/console` + Team Docker）实机复验见 [docs/reports/v1.0-eval-and-release-report.md](docs/reports/v1.0-eval-and-release-report.md)。
-  - v0.3.0 全量实测、96 题 Q1–Q12、11 表擦除与云端 PG `16.16` / `pgvector 0.8.7` / `FORCE RLS` & Docker 实机复验见 [docs/reports/v0.3-eval-and-release-report.md](docs/reports/v0.3-eval-and-release-report.md)。
-  - v0.2.0 全量实测、64 题 Q1–Q8、独立 Fixed Judge 与云端实机复验见 [docs/reports/v0.2-eval-and-release-report.md](docs/reports/v0.2-eval-and-release-report.md)。
-  - MVP v0.1 基线与 Pilot 压测报告见 [docs/reports/mvp-v0.1-pilot-and-eval-report.md](docs/reports/mvp-v0.1-pilot-and-eval-report.md)。
-
-### 7. 测试与代码检查
-
-```powershell
-# 全量单测与端到端门禁（0 warnings）
-$env:PYTHONUTF8=1; uv run pytest -v -W error
-
-# 全仓库 Lint 检查（含 Claude Code / Cursor / Codex Hook 脚本）
-$env:PYTHONUTF8=1; uv run ruff check src tests plugins/claude-code/scripts plugins/cursor/scripts plugins/codex/scripts
-
-# 可选：真机 PostgreSQL+pgvector+FORCE RLS 契约套件（启动 docker compose postgres 后执行）
-$env:PYTHONUTF8=1; $env:MEMOHUB_TEST_POSTGRES_DSN="postgresql://memohub:memohub@127.0.0.1:5432/memohub"; uv run pytest -m postgres -v -W error
-
-# 可选：真机云端 LLM/Embedding 探活测试
-$env:PYTHONUTF8=1; $env:MEMOHUB_RUN_LIVE="1"; uv run pytest -m live -v -W error
-```
-
-### 8. 安全联调与凭据管理（零明文 / 免反复轮换）
-
-为避免 API Key 或服务器密码进入聊天上下文、日志或 Git 历史，推荐按以下三项约定配合开发与 CI：
-
-1. **API Key 仅保存在本机 `.env`**：参考 `.env.example` 在本地编辑已被 `.gitignore` 忽略的 `.env`（主 LLM/Embedding、可选 `MEMOHUB_RERANK_*`、独立 `MEMOHUB_JUDGE_*` 及企业级 Redis/KMS/S3/RTBF 签名密钥均置于 `.env`），使用 `uv run memohub doctor --json` 验证就绪（仅返回布尔值与脱敏 DSN，不输出明文）。
-2. **云服务器使用专用 SSH 公钥 + `~/.ssh/config` 别名**：为 MemoHub 单独生成密钥并配置主机别名（开启 `IdentitiesOnly yes`），远程验证或数据库隧道统一通过 `ssh -o BatchMode=yes memohub-cloud` / `ssh -L 5432:127.0.0.1:5432 memohub-cloud` 执行，全程不传递密码：
-   ```sshconfig
-   Host memohub-cloud
-     HostName <your-server-host>
-     User ubuntu
-     IdentityFile ~/.ssh/id_ed25519_memohub
-     IdentitiesOnly yes
-   ```
-3. **CI/CD 凭据使用 GitHub Repository Secrets**：在仓库 `Settings → Secrets and variables → Actions` 配置机密并在 `.github/workflows/ci.yml` 中引用，绝不写入仓库文件或 PR 说明。
+<p align="center">
+  <a href="https://www.star-history.com/#Frank-zhu2000/memohub&Date">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Frank-zhu2000/memohub&type=Date&theme=dark" />
+      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=Frank-zhu2000/memohub&type=Date" />
+      <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=Frank-zhu2000/memohub&type=Date" />
+    </picture>
+  </a>
+</p>

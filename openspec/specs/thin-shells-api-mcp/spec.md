@@ -7,7 +7,7 @@
 ## Requirements
 
 ### Requirement: 薄壳 AST 架构边界门禁
-`src/memohub/mcp_server/`、`src/memohub/proxy/`、`src/memohub/adapters/`、`src/memohub/cli.py`、`src/memohub/api/compat_mem0.py` 与 `plugins/*/scripts/` MUST 保持纯薄壳实现：经由 AST 静态检查确认禁止导入 `memohub.core`、`memohub.storage`、`sqlite3`、`sqlite_vec`、`psycopg`、`redis` 或 `jieba`，且禁止直接访问 `.repo` 属性。REST 路由 `src/memohub/api/app.py` MUST 统一委派业务、验签、守卫、缓存、加解密与存储逻辑给 `MemoHubEngine`。
+`src/memohub/mcp_server/`、`src/memohub/proxy/`、`src/memohub/adapters/`、`src/memohub/console/`、`src/memohub/cli.py`、`src/memohub/api/compat_mem0.py` 与 `plugins/*/scripts/` MUST 保持纯薄壳实现：经由 AST 静态检查确认禁止导入 `memohub.core`、`memohub.storage`、`sqlite3`、`sqlite_vec`、`psycopg`、`redis` 或 `jieba`，且禁止直接访问 `.repo` 属性。REST 路由 `src/memohub/api/app.py` MUST 统一委派业务、验签、守卫、缓存、加解密与存储逻辑给 `MemoHubEngine`。
 
 #### Scenario: AST 门禁拦截薄壳直接导入内核或驱动
 - **WHEN** 运行薄壳架构边界测试扫描 `mcp_server/`、`cli.py`、`compat_mem0.py` 与 Hook 脚本
@@ -16,6 +16,10 @@
 #### Scenario: 新增 Proxy 与多端适配器全部受 AST 边界门禁强制校验
 - **WHEN** 运行扩展后的薄壳 AST 架构边界门禁扫描 `src/memohub/proxy/`、`src/memohub/adapters/`、`plugins/cursor/scripts/` 与 `plugins/codex/scripts/`
 - **THEN** 所有新增 Python 薄壳文件 MUST 零命中 `memohub.core`/`memohub.storage`/DB/Redis 驱动导入且零 `.repo` 访问
+
+#### Scenario: 第 4 薄壳 src/memohub/console/ 受 AST 架构边界门禁强制校验
+- **WHEN** 运行薄壳 AST 架构边界门禁扫描 `src/memohub/console/` 下全部 Python 模块
+- **THEN** 所有模块 MUST 零命中 `memohub.core`/`memohub.storage`/DB/Redis/jieba 导入且零 `.repo` 访问
 
 ### Requirement: REST API、Mem0 兼容层与 OpenAPI 快照同步
 系统 SHALL 提供完整类型化的 `/v1/*` REST API（含健康检查、读写、画像、URI、治理/ACL/冷归档/被遗忘权证书/租户配额 `/v1/tenants/{tenant_id}/quotas` 与成本账单 `/v1/tenants/{tenant_id}/usage`、槽位、事件、审批、轻图、Dream 与 Reflect）、受鉴权 `/metrics` 及 `/compat/mem0/*` 端点。`/v1/*` 路由 MUST 声明 `BearerAuth` 与 `401` 响应，所有 2xx 响应具备类型化 Schema，且 `docs/openapi.json` MUST 与实时 `app.openapi()` 字节级一致。

@@ -1,0 +1,100 @@
+{{- if .Values.proxy.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "memohub.fullname" . }}-proxy
+  labels:
+    {{- include "memohub.labels" . | nindent 4 }}
+    app.kubernetes.io/component: proxy
+spec:
+  replicas: {{ .Values.proxy.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "memohub.proxySelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.proxy.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "memohub.labels" . | nindent 8 }}
+        app.kubernetes.io/component: proxy
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: memohub-proxy
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          image: {{ include "memohub.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - memohub-proxy
+            - --host
+            - "0.0.0.0"
+            - --port
+            - {{ .Values.proxy.port | int | toString | quote }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.proxy.port }}
+              protocol: TCP
+          env:
+            - name: PYTHONUTF8
+              value: "1"
+            - name: MEMOHUB_URL
+              value: {{ include "memohub.apiUrl" . | quote }}
+            - name: MEMOHUB_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "memohub.secretName" . }}
+                  key: MEMOHUB_API_KEY
+            - name: MEMOHUB_PROXY_TENANT_ID
+              value: {{ .Values.proxy.tenantId | quote }}
+            - name: MEMOHUB_PROXY_SPACE_ID
+              value: {{ .Values.proxy.spaceId | quote }}
+            - name: MEMOHUB_PROXY_USER_ID
+              value: {{ .Values.proxy.userId | quote }}
+            - name: MEMOHUB_PROXY_AGENT_ID
+              value: {{ .Values.proxy.agentId | quote }}
+            - name: MEMOHUB_PROXY_OPENAI_UPSTREAM
+              value: {{ .Values.proxy.openaiUpstream | quote }}
+            - name: MEMOHUB_PROXY_ANTHROPIC_UPSTREAM
+              value: {{ .Values.proxy.anthropicUpstream | quote }}
+            - name: MEMOHUB_PROXY_ALLOWED_UPSTREAM_HOSTS
+              value: {{ .Values.proxy.allowedUpstreamHosts | quote }}
+            - name: MEMOHUB_PROXY_RECALL_TIMEOUT_MS
+              value: {{ .Values.proxy.recallTimeoutMs | toString | quote }}
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml .Values.proxy.resources | nindent 12 }}
+      {{- with .Values.proxy.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.proxy.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.proxy.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

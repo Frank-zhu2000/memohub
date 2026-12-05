@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from memohub.config import Settings
+from memohub.core.quota_cost import emit_captured_usage, extract_openai_usage
 from memohub.exceptions import ConfigurationError, EmbeddingDimensionError
 from memohub.models import (
     ConsolidationResult,
@@ -497,6 +498,25 @@ def _normalize_extraction_payload(payload: Any) -> dict[str, Any]:
     return normalized
 
 
+def _emit_router_usage(body: Any, *, default_model: str) -> None:
+    """Non-invasively emit real upstream usage into active capture_model_usage() context."""
+    parsed_usage = extract_openai_usage(body)
+    if parsed_usage is None:
+        return
+    prompt_tokens, completion_tokens, total_tokens = parsed_usage
+    raw_model = body.get("model") if isinstance(body, dict) else None
+    model = (
+        raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else default_model
+    )
+    emit_captured_usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        model=model,
+        estimated=False,
+    )
+
+
 class ModelRouter:
     """Unified fail-fast OpenAI-compatible client for cloud small LLM & commercial Embedding."""
 
@@ -572,6 +592,7 @@ class ModelRouter:
                     f"Expected embedding dimension {self.cfg.embedding_dim}, got {len(vec)}"
                 )
             vectors.append(vec)
+        _emit_router_usage(body, default_model=self.cfg.embedding_model)
         return vectors
 
     async def extract_facts_and_profile(
@@ -642,7 +663,9 @@ class ModelRouter:
 
         parsed = _parse_chat_json_content(body)
         normalized = _normalize_extraction_payload(parsed)
-        return ExtractionResult.model_validate(normalized)
+        result = ExtractionResult.model_validate(normalized)
+        _emit_router_usage(body, default_model=self.cfg.llm_model)
+        return result
 
     async def consolidate(
         self,
@@ -697,7 +720,9 @@ class ModelRouter:
 
         parsed = _parse_chat_json_content(body)
         normalized = _normalize_consolidation_payload(parsed)
-        return ConsolidationResult.model_validate(normalized)
+        result = ConsolidationResult.model_validate(normalized)
+        _emit_router_usage(body, default_model=self.cfg.llm_model)
+        return result
 
     async def reflect(
         self,
@@ -749,4 +774,6 @@ class ModelRouter:
 
         parsed = _parse_chat_json_content(body)
         normalized = _normalize_reflect_payload(parsed)
-        return ReflectSynthesisResult.model_validate(normalized)
+        result = ReflectSynthesisResult.model_validate(normalized)
+        _emit_router_usage(body, default_model=self.cfg.llm_model)
+        return result

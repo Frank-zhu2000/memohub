@@ -135,7 +135,11 @@ def test_v02_ci_workflow_enforces_64_case_q1_q8_and_40_case_compat_gates() -> No
     assert {"lint-unit-eval", "postgres-rls-contract", "docker-team-image"}.issubset(jobs.keys())
 
     lint_job = jobs["lint-unit-eval"]
-    assert "Q1-Q8" in lint_job["name"] or "Q1-Q12" in lint_job["name"]
+    assert (
+        "Q1-Q8" in lint_job["name"]
+        or "Q1-Q12" in lint_job["name"]
+        or "Q1-Q16" in lint_job["name"]
+    )
 
     run_commands = [str(step.get("run", "")) for step in lint_job.get("steps", [])]
     joined = "\n".join(run_commands)

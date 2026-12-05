@@ -555,3 +555,118 @@ async def test_console_end_to_end_rest_governance_smoke(tmp_path: Path) -> None:
             memohub_app.dependency_overrides[get_engine] = prev_override
         await engine.aclose()
         await repo.close()
+
+
+@pytest.mark.asyncio
+async def test_real_memohub_app_mounts_console_and_serves_v1_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Directly exercise /console, /console?embed=1, assets, and /v1/* on real memohub_app."""
+    import memohub.api.app as app_module
+
+    # Confirm /console routes are mounted on the real app yet hidden from OpenAPI
+    schema = memohub_app.openapi()
+    assert not any(path.startswith("/console") for path in schema.get("paths", {}))
+
+    cfg = Settings(
+        mode="personal",
+        sqlite_path=str(tmp_path / "real_app_console.db"),
+        md_export_dir=str(tmp_path / "real_md_view"),
+        enable_md_projection=False,
+        embedding_dim=16,
+        erasure_cert_signing_key="test-real-app-console-signing-key-32b",
+    )
+    repo = SqliteRepository(cfg.sqlite_path, embedding_dim=16)
+    await repo.init_schema()
+    engine = MemoHubEngine(
+        cfg=cfg,
+        repo=repo,
+        guard=WriteGuard(block_prompt_injection=True),
+        router=FakeModelRouter(dim=16),
+        projector=UriProjector(export_dir=cfg.md_export_dir, enable_local_md=False),
+    )
+
+    prev_override = memohub_app.dependency_overrides.get(get_engine)
+    memohub_app.dependency_overrides[get_engine] = lambda: engine
+    try:
+        transport = httpx.ASGITransport(app=memohub_app)
+        headers = {
+            "X-Tenant-Id": "local",
+            "X-User-Id": "owner",
+            "X-Agent-Id": "web-console",
+            "X-Roles": "admin,owner",
+        }
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. /console HTML + security headers directly on real memohub_app
+            page = await client.get("/console")
+            assert page.status_code == 200
+            assert "text/html" in page.headers["content-type"]
+            assert page.headers["x-frame-options"] == "DENY"
+            assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
+            assert 'data-embed="0"' in page.text
+
+            # 2. /console?embed=1 switches CSP frame-ancestors to 'self' and omits XFO
+            embed_page = await client.get("/console?embed=1&theme=light")
+            assert embed_page.status_code == 200
+            assert 'data-embed="1"' in embed_page.text
+            assert 'data-theme="light"' in embed_page.text
+            assert "x-frame-options" not in embed_page.headers
+            assert "frame-ancestors 'self'" in embed_page.headers["content-security-policy"]
+
+            # 3. Allowlisted JS/CSS assets & traversal rejection directly on real memohub_app
+            js_resp = await client.get("/console/assets/console.js")
+            assert js_resp.status_code == 200
+            assert "javascript" in js_resp.headers["content-type"].lower()
+            assert "sessionStorage" in js_resp.text
+
+            css_resp = await client.get("/console/assets/console.css")
+            assert css_resp.status_code == 200
+            assert "text/css" in css_resp.headers["content-type"].lower()
+
+            bad_resp = await client.get("/console/assets/..%2Frouter.py")
+            assert bad_resp.status_code == 404
+
+            # 4. /v1/* + /health + /metrics work directly on the same mounted memohub_app
+            health = await client.get("/health")
+            assert health.status_code == 200
+            assert health.json()["status"] == "ok"
+
+            retain_resp = await client.post(
+                "/v1/spaces/personal:owner/retain",
+                json={
+                    "content": "Mounted console E2E fact for MemoHub v1.0.0.",
+                    "subject_id": "owner",
+                    "visibility": "private",
+                },
+                headers=headers,
+            )
+            assert retain_resp.status_code == 202
+
+            quotas_resp = await client.get("/v1/tenants/local/quotas", headers=headers)
+            assert quotas_resp.status_code == 200
+
+            metrics_resp = await client.get("/metrics", headers=headers)
+            assert metrics_resp.status_code == 200
+            assert "memohub_" in metrics_resp.text
+
+            # 5. In team mode, /console static shell still loads (so operator enters Bearer token)
+            # while /v1/* strictly returns 401 without valid Bearer key.
+            monkeypatch.setattr(app_module.settings, "mode", "team")
+            monkeypatch.setattr(app_module.settings, "api_key", "team-console-secret-key")
+            assert (await client.get("/console")).status_code == 200
+            assert (await client.get("/console/assets/console.js")).status_code == 200
+            unauth = await client.get("/v1/tenants/local/quotas", headers=headers)
+            assert unauth.status_code == 401
+            authed = await client.get(
+                "/v1/tenants/local/quotas",
+                headers={**headers, "Authorization": "Bearer team-console-secret-key"},
+            )
+            assert authed.status_code == 200
+    finally:
+        if prev_override is None:
+            memohub_app.dependency_overrides.pop(get_engine, None)
+        else:
+            memohub_app.dependency_overrides[get_engine] = prev_override
+        await engine.aclose()
+        await repo.close()

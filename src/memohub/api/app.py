@@ -17,6 +17,7 @@ from pydantic.json_schema import models_json_schema
 from memohub import __version__
 from memohub.api.compat_mem0 import build_mem0_router
 from memohub.config import settings
+from memohub.console import build_console_router
 from memohub.core.engine import MemoHubEngine
 from memohub.core.guard import WriteGuard
 from memohub.core.llm_router import ModelRouter
@@ -280,6 +281,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.include_router(build_mem0_router(get_engine, get_request_context))
+app.include_router(build_console_router())
 
 
 def _resolve_active_metrics() -> Any | None:

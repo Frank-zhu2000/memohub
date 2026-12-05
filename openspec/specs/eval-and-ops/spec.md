@@ -70,3 +70,18 @@
 #### Scenario: v1.0.0 发版报告、版本号、Helm/CI 门禁与脱敏卫生全绿
 - **WHEN** 运行 `tests/test_v10_release_acceptance.py` 校验 `pyproject.toml`、`uv.lock`、`src/memohub/__init__.py`、`charts/memohub/Chart.yaml`、`docs/openapi.json`、`README.md`、`.github/workflows/ci.yml` 与 `docs/reports/v1.0-eval-and-release-report.md`
 - **THEN** 全仓版本号 MUST 一致为 `1.0.0`，OpenAPI 快照同步，CI 强制校验 128/96/64/40 题与 Helm Chart，验收报告包含 128 题基准与 `memohub-cloud` 全栈复验证据且零明文密钥、零真实公网 IP 与零本机绝对路径泄露
+
+### Requirement: Default 160-Case Bilingual Q1-Q20 Benchmark With Full Backward Compatibility
+MemoHub SHALL promote `evals/q1_q20_benchmark.json` (`version: "5.0.0"`, `160` cases = verbatim 128 `Q1–Q16` + 32 bilingual `Q17–Q20` cases covering RAG/`grep`, memory evolution/Mental Models, compaction/scoped keys, and governance ops/S3 cert/OTLP) as the default `memohub eval` suite while maintaining 100% pass rates on `128`, `96`, `64`, and `40` backward-compatibility suites in CI.
+
+#### Scenario: Default eval passes 160/160 with zero ACL leakage and zero erasure residue
+- **WHEN** `uv run memohub eval --json` executes offline against default `evals/q1_q20_benchmark.json`
+- **THEN** `passed_cases == 160`, `total_cases == 160`, `acl_leakage_count == 0`, `erasure_residue_count == 0`, and `gates_passed == true`
+- **AND** explicit `--dataset` runs on `q1_q16` (128), `q1_q12` (96), `q1_q8` (64), and `q1_q5` (40) MUST all pass 100%.
+
+### Requirement: Synchronized v1.1.0 Release Metadata And OIDC PyPI Publish Workflow
+MemoHub SHALL synchronize release version `1.1.0` across `pyproject.toml`, `src/memohub/__init__.py`, `uv.lock` (canonical PyPI hosts only), `charts/memohub/Chart.yaml`, CLI `--version`, and `docs/openapi.json`, provide a tag-triggered OIDC Trusted Publisher workflow `.github/workflows/publish-pypi.yml`, and publish a verified release report at `docs/reports/v1.1-eval-and-release-report.md`.
+
+#### Scenario: v1.1.0 release acceptance gate validates version alignment, PyPI workflow, and zero secret leakage
+- **WHEN** `tests/test_v11_release_acceptance.py` runs
+- **THEN** all 6 version artifacts MUST match `1.1.0`, `.github/workflows/publish-pypi.yml` MUST use OIDC Trusted Publishing with `uv build`, and all release deliverables MUST contain zero plaintext secrets, public IPs, or local drive paths.

@@ -1204,12 +1204,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     eval_parser = subparsers.add_parser(
         "eval",
-        help="Run the 64-question Q1-Q8 MemoHub benchmark evaluation suite",
+        help="Run the 128-question Q1-Q16 MemoHub enterprise benchmark evaluation suite",
     )
     eval_parser.add_argument(
         "--dataset",
         default=None,
-        help="Path to Q1-Q8 benchmark JSON dataset (default: evals/q1_q8_benchmark.json)",
+        help="Path to Q1-Q16 benchmark JSON dataset (default: evals/q1_q16_benchmark.json)",
     )
     eval_parser.add_argument("--live", action="store_true", default=False)
     eval_parser.add_argument(

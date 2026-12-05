@@ -13,6 +13,7 @@ from memohub.exceptions import InvalidInputError
 from memohub.models import (
     AclEntry,
     ColdArchiveBlob,
+    EntityAliasRecord,
     EntityRecord,
     ErasureRequestRecord,
     ExtractStatus,
@@ -23,6 +24,7 @@ from memohub.models import (
     MemoryRevision,
     MemorySlot,
     MemorySource,
+    MentalModelRecord,
     RecallFilters,
     RequestContext,
     ResourceChunk,
@@ -254,6 +256,40 @@ def build_ref_uri(
     if space_slug == "team" or space_slug.startswith("team/"):
         return f"mem://{space_slug}/refs/{clean_sid}.md"
     return f"mem://team/{space_slug}/refs/{clean_sid}.md"
+
+
+def build_mental_model_uri(
+    space_id: str,
+    visibility: Visibility,
+    *,
+    user_id: str,
+    agent_id: str,
+    uri_prefix: str | None,
+    slug: str,
+) -> str:
+    """Build canonical ``mem://`` URI for a standing Mental Model preserving 4-tier ACL prefix."""
+    clean_slug = _validate_ref_uri_segment(slug, "slug")
+    vis = Visibility(visibility)
+    if space_id == "personal" or space_id.startswith("personal:"):
+        clean_uid = _validate_ref_uri_segment(user_id, "user_id")
+        return f"mem://personal/{clean_uid}/mental-models/{clean_slug}.md"
+    if vis == Visibility.RESTRICTED:
+        bucket = normalize_restricted_uri_bucket(uri_prefix or "mem://")
+        if bucket == "mem://":
+            return f"mem://mental-models/{clean_slug}.md"
+        return f"{bucket.rstrip('/')}/mental-models/{clean_slug}.md"
+    if vis == Visibility.PRIVATE:
+        clean_uid = _validate_ref_uri_segment(user_id, "user_id")
+        return f"mem://private/{clean_uid}/mental-models/{clean_slug}.md"
+    if vis == Visibility.AGENT:
+        clean_aid = _validate_ref_uri_segment(agent_id, "agent_id")
+        return f"mem://agent/{clean_aid}/mental-models/{clean_slug}.md"
+    space_slug = re.sub(r"/+", "/", space_id.replace("\\", "/").replace(":", "/")).strip("/")
+    if not space_slug:
+        return f"mem://team/mental-models/{clean_slug}.md"
+    if space_slug == "team" or space_slug.startswith("team/"):
+        return f"mem://{space_slug}/mental-models/{clean_slug}.md"
+    return f"mem://team/{space_slug}/mental-models/{clean_slug}.md"
 
 
 def validate_slot_write_preconditions(ctx: RequestContext, slot: MemorySlot) -> None:
@@ -1176,3 +1212,94 @@ class StorageRepository(ABC):
         external_ref: str,
     ) -> MemorySource | None:
         """Fetch the latest active L0 source for (tenant, space, subject, external_ref)."""
+
+    @abstractmethod
+    async def upsert_mental_model(
+        self, ctx: RequestContext, model: MentalModelRecord
+    ) -> MentalModelRecord:
+        """Atomically create or update a standing Mental Model inside its visibility bucket."""
+
+    @abstractmethod
+    async def get_mental_model(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        slug: str,
+        *,
+        visibility: Visibility | None = None,
+    ) -> MentalModelRecord | None:
+        """Fetch a Mental Model by slug enforcing tenant isolation and SQL-pushed 4-tier ACL."""
+
+    @abstractmethod
+    async def list_mental_models(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        visibility: Visibility | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[MentalModelRecord]:
+        """List authorized Mental Models in a space enforcing SQL-pushed 4-tier ACL."""
+
+    @abstractmethod
+    async def delete_mental_model(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        slug: str,
+        *,
+        visibility: Visibility | None = None,
+    ) -> bool:
+        """Enforce write ACL and delete a Mental Model by slug."""
+
+    @abstractmethod
+    async def upsert_entity_alias(
+        self, ctx: RequestContext, alias: EntityAliasRecord
+    ) -> EntityAliasRecord:
+        """Idempotently register an alias for an entity inside the same visibility bucket."""
+
+    @abstractmethod
+    async def resolve_entity_alias(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        visibility: Visibility,
+        owner_scope: str,
+        canonical_alias: str,
+    ) -> EntityRecord | None:
+        """Resolve a canonical alias within a single (tenant, space, visibility, owner_scope)."""
+
+    @abstractmethod
+    async def list_entity_aliases(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        entity_id: str | None = None,
+    ) -> list[EntityAliasRecord]:
+        """List authorized EntityAliasRecords in a space enforcing SQL-pushed 4-tier ACL."""
+
+    @abstractmethod
+    async def find_observations_by_parent_memory(
+        self, ctx: RequestContext, space_id: str, parent_memory_id: str
+    ) -> list[MemoryItem]:
+        """Find active L2_observation rows depending on parent_memory_id via provenance/attrs."""
+
+    @abstractmethod
+    async def update_memory_attrs_and_text(
+        self,
+        ctx: RequestContext,
+        memory_id: str,
+        *,
+        text: str | None = None,
+        summary_l0: str | None = None,
+        embedding: list[float] | None = None,
+        attrs_patch: dict[str, Any] | None = None,
+        proof_count: int | None = None,
+        confidence: float | None = None,
+        reason: str = "",
+        actor_id: str = "system",
+        remove_parent_memory_id: str | None = None,
+    ) -> MemoryItem | None:
+        """Atomically update active memory text/attrs/embedding with memory_revisions audit."""

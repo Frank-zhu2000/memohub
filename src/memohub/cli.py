@@ -147,6 +147,7 @@ def _env_fallback_secrets() -> tuple[str, ...]:
         os.getenv("MEMOHUB_EMBEDDING_API_KEY", ""),
         os.getenv("MEMOHUB_JUDGE_API_KEY", ""),
         os.getenv("MEMOHUB_RERANK_API_KEY", ""),
+        os.getenv("MEMOHUB_DECISION_MODEL_API_KEY", ""),
         os.getenv("MEMOHUB_KMS_MASTER_KEY", ""),
         os.getenv("MEMOHUB_KMS_HTTP_TOKEN", ""),
         os.getenv("MEMOHUB_ARCHIVE_S3_ACCESS_KEY", ""),
@@ -253,6 +254,18 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
     rerank_key_ok = bool(cfg.rerank_api_key.strip())
     rerank_model_ok = bool(cfg.rerank_model.strip())
     rerank_url_ok = bool(cfg.rerank_base_url.strip())
+    dec_url_ok = bool(cfg.decision_model_base_url.strip())
+    dec_key_ok = bool(cfg.decision_model_api_key.strip())
+    dec_name_ok = bool(cfg.decision_model_name.strip())
+    if not dec_url_ok and not dec_key_ok and not dec_name_ok:
+        decision_model_mode = "fallback_to_llm"
+        decision_model_configured = llm_ok
+    elif dec_key_ok:
+        decision_model_mode = "dedicated"
+        decision_model_configured = True
+    else:
+        decision_model_mode = "misconfigured"
+        decision_model_configured = False
     redis_enabled = bool(cfg.enable_redis)
     redis_configured = _is_valid_redis_url(cfg.redis_url)
     redis_url_redacted = redact_redis_url(cfg.redis_url) if cfg.redis_url.strip() else ""
@@ -349,6 +362,9 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
         "rerank_api_key_configured": rerank_key_ok,
         "rerank_model_configured": rerank_model_ok,
         "rerank_base_url_configured": rerank_url_ok,
+        "decision_model_mode": decision_model_mode,
+        "decision_model_configured": decision_model_configured,
+        "decision_model_api_key_configured": dec_key_ok,
         "redis_enabled": redis_enabled,
         "redis_configured": redis_configured,
         "redis_url_redacted": redis_url_redacted,
@@ -457,6 +473,7 @@ def _sanitize_error_text(text: str, cfg: Settings) -> str:
         cfg.embedding_api_key,
         cfg.judge_api_key,
         cfg.rerank_api_key,
+        cfg.decision_model_api_key,
         cfg.kms_master_key,
         cfg.kms_http_token,
         cfg.archive_s3_access_key,
@@ -779,6 +796,7 @@ def _cmd_dream(args: argparse.Namespace) -> int:
         cfg.embedding_api_key,
         cfg.judge_api_key,
         cfg.rerank_api_key,
+        cfg.decision_model_api_key,
         cfg.kms_master_key,
         cfg.kms_http_token,
         cfg.archive_s3_access_key,

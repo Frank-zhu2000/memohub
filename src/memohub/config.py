@@ -54,6 +54,12 @@ class Settings(BaseSettings):
     rerank_model: str = ""
     rerank_timeout_s: float = Field(default=15.0, gt=0.0)
 
+    # Optional Decision Small Model (v1.1-M2; reuses llm_* when unset, fail-fast on missing key)
+    decision_model_base_url: str = ""
+    decision_model_api_key: str = ""
+    decision_model_name: str = ""
+    decision_model_timeout_s: float = Field(default=30.0, gt=0.0)
+
     # Pipeline tuning
     buffer_turns: int = 5
     buffer_flush_interval_s: float = 30.0

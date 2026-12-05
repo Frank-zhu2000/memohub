@@ -22,6 +22,7 @@ from memohub.models import (
     AclEntry,
     AclPermission,
     ColdArchiveBlob,
+    EntityAliasRecord,
     EntityRecord,
     ErasureRequestRecord,
     ErasureStatus,
@@ -37,6 +38,7 @@ from memohub.models import (
     MemorySlot,
     MemorySource,
     MemoryStatus,
+    MentalModelRecord,
     PostScanVerificationResult,
     RecallFilters,
     RequestContext,
@@ -263,11 +265,55 @@ def _source_acl_clause(ctx: RequestContext) -> tuple[str, list[Any]]:
 
 def _temporal_clause(as_of: datetime | None) -> tuple[str, list[Any]]:
     if as_of is None:
-        return "m.status = 'active' AND m.valid_to IS NULL", []
+        return "m.status = 'active' AND (m.valid_to IS NULL OR m.valid_to > ?)", [_iso(utc_now())]
     as_of_iso = _iso(as_of)
     return (
         "m.status != 'deleted' AND m.valid_from <= ? AND (m.valid_to IS NULL OR m.valid_to > ?)",
         [as_of_iso, as_of_iso],
+    )
+
+
+def _row_to_mental_model(row: sqlite3.Row) -> MentalModelRecord:
+    raw_ids = json.loads(row["source_memory_ids_json"] or "[]")
+    source_ids = (
+        [str(x) for x in raw_ids if isinstance(x, str)] if isinstance(raw_ids, list) else []
+    )
+    return MentalModelRecord(
+        id=str(row["id"]),
+        tenant_id=str(row["tenant_id"]),
+        space_id=str(row["space_id"]),
+        slug=str(row["slug"]),
+        title=str(row["title"]),
+        topic_query=str(row["topic_query"]),
+        visibility=Visibility(row["visibility"]),
+        owner_scope=str(row["owner_scope"] or ""),
+        user_id=str(row["user_id"] or ""),
+        agent_id=str(row["agent_id"] or "default"),
+        uri_path=str(row["uri_path"] or "mem://"),
+        summary_md=str(row["summary_md"] or ""),
+        source_memory_ids=source_ids,
+        evidence_count=int(row["evidence_count"] or 0),
+        version=int(row["version"] or 1),
+        refreshed_at=_parse_dt(row["refreshed_at"]) or utc_now(),
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
+        updated_at=_parse_dt(row["updated_at"]) or utc_now(),
+    )
+
+
+def _row_to_entity_alias(row: sqlite3.Row) -> EntityAliasRecord:
+    return EntityAliasRecord(
+        id=str(row["id"]),
+        tenant_id=str(row["tenant_id"]),
+        space_id=str(row["space_id"]),
+        visibility=Visibility(row["visibility"]),
+        owner_scope=str(row["owner_scope"] or ""),
+        user_id=str(row["user_id"] or ""),
+        agent_id=str(row["agent_id"] or "default"),
+        uri_path=str(row["uri_path"] or "mem://"),
+        entity_id=str(row["entity_id"]),
+        alias_name=str(row["alias_name"]),
+        canonical_alias=str(row["canonical_alias"]),
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
     )
 
 
@@ -2633,6 +2679,34 @@ class SqliteRepository(StorageRepository):
                     """,
                     subject_params,
                 )
+                mm_filter = build_erase_space_filter(
+                    "mental_models", space_id, exclude_personal=exclude_personal, pg=False
+                )
+                aliases_filter = build_erase_space_filter(
+                    "entity_aliases", space_id, exclude_personal=exclude_personal, pg=False
+                )
+                mm_cur = conn.execute(
+                    f"""
+                    DELETE FROM mental_models
+                    WHERE tenant_id = ? AND user_id = ?{mm_filter}
+                    """,
+                    subject_params,
+                )
+                aliases_cur = conn.execute(
+                    f"""
+                    DELETE FROM entity_aliases
+                    WHERE tenant_id = ?{aliases_filter}
+                      AND (
+                          user_id = ?
+                          OR NOT EXISTS (
+                              SELECT 1 FROM entities e
+                              WHERE e.tenant_id = entity_aliases.tenant_id
+                                AND e.id = entity_aliases.entity_id
+                          )
+                      )
+                    """,
+                    [*space_scope_params, subject_id],
+                )
                 rem_blobs_row = conn.execute(
                     """
                     SELECT COUNT(*) AS cnt
@@ -2672,6 +2746,8 @@ class SqliteRepository(StorageRepository):
                     "memory_resources": resources_cur.rowcount,
                     "resource_chunks": chunks_cur.rowcount,
                     "memory_tags": tags_cur.rowcount,
+                    "mental_models": mm_cur.rowcount,
+                    "entity_aliases": aliases_cur.rowcount,
                     "destroyed_keys": destroyed_keys,
                 }
 
@@ -5034,14 +5110,16 @@ class SqliteRepository(StorageRepository):
 
                 if len(parent_rows) != len(expected_parent_versions):
                     return None
+                now_utc = utc_now()
                 for prow in parent_rows:
                     pid = str(prow["id"])
                     expected_ver = expected_parent_versions[pid]
+                    p_valid_to = _parse_dt(prow["valid_to"])
                     if (
                         isinstance(expected_ver, bool)
                         or not isinstance(expected_ver, int)
                         or prow["status"] != MemoryStatus.ACTIVE.value
-                        or prow["valid_to"] is not None
+                        or (p_valid_to is not None and p_valid_to <= now_utc)
                         or int(prow["version"]) != expected_ver
                     ):
                         return None
@@ -6119,6 +6197,35 @@ class SqliteRepository(StorageRepository):
                 [*space_scope_params, subject_id, *subject_params],
             ).fetchone()
 
+        mm_filter = build_erase_space_filter(
+            "mental_models", space_id, exclude_personal=exclude_personal, pg=False
+        )
+        aliases_filter = build_erase_space_filter(
+            "entity_aliases", space_id, exclude_personal=exclude_personal, pg=False
+        )
+        mm_row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM mental_models
+            WHERE tenant_id = ? AND user_id = ?{mm_filter}
+            """,
+            subject_params,
+        ).fetchone()
+        aliases_row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM entity_aliases
+            WHERE tenant_id = ?{aliases_filter}
+              AND (
+                  user_id = ?
+                  OR NOT EXISTS (
+                      SELECT 1 FROM entities e
+                      WHERE e.tenant_id = entity_aliases.tenant_id
+                        AND e.id = entity_aliases.entity_id
+                  )
+              )
+            """,
+            [*space_scope_params, subject_id],
+        ).fetchone()
+
         archive_blobs_count = int(blobs_row["cnt"]) if blobs_row is not None else 0
         total_blobs_row = conn.execute(
             """
@@ -6157,6 +6264,8 @@ class SqliteRepository(StorageRepository):
             "memory_resources": int(resources_row["cnt"]) if resources_row is not None else 0,
             "resource_chunks": int(chunks_row["cnt"]) if chunks_row is not None else 0,
             "memory_tags": int(tags_row["cnt"]) if tags_row is not None else 0,
+            "mental_models": int(mm_row["cnt"]) if mm_row is not None else 0,
+            "entity_aliases": int(aliases_row["cnt"]) if aliases_row is not None else 0,
         }
         if include_orphans:
             vec_filter = build_erase_space_filter(
@@ -7483,3 +7592,570 @@ class SqliteRepository(StorageRepository):
                 (ctx.tenant_id, space_id, subject_id, clean_ref, clean_ref),
             ).fetchone()
             return _row_to_source(row) if row is not None else None
+
+    def _has_uri_write_acl(
+        self, conn: sqlite3.Connection, ctx: RequestContext, space_id: str, uri_path: str
+    ) -> bool:
+        uri_match_sql = _sqlite_uri_prefix_match_sql("?")
+        row = conn.execute(
+            f"""
+            SELECT 1 FROM memory_acl a
+            WHERE a.tenant_id = ? AND a.space_id = ?
+              AND a.principal_id = ? AND a.permission IN ('write', 'admin')
+              AND {uri_match_sql}
+            LIMIT 1
+            """,
+            (ctx.tenant_id, space_id, ctx.user_id, uri_path, uri_path, uri_path),
+        ).fetchone()
+        return row is not None
+
+    async def upsert_mental_model(
+        self, ctx: RequestContext, model: MentalModelRecord
+    ) -> MentalModelRecord:
+        if model.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant mental model write denied")
+        vis = Visibility(model.visibility)
+        eff_user = ctx.user_id if vis == Visibility.PRIVATE else (model.user_id or ctx.user_id)
+        eff_agent = ctx.agent_id if vis == Visibility.AGENT else (model.agent_id or ctx.agent_id)
+        if vis == Visibility.PRIVATE and model.user_id and model.user_id != ctx.user_id:
+            raise PermissionError("Cannot write another user's private mental model")
+        if vis == Visibility.AGENT and model.agent_id and model.agent_id != ctx.agent_id:
+            raise PermissionError("Cannot write another agent's mental model")
+        owner_scope = compute_entity_owner_scope(
+            vis, user_id=eff_user, agent_id=eff_agent, uri_path=model.uri_path
+        )
+        now_iso = _iso(utc_now())
+        refreshed_iso = _iso(model.refreshed_at)
+        created_iso = _iso(model.created_at)
+        source_ids_json = json.dumps(list(model.source_memory_ids), ensure_ascii=False)
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                space_row = self._fetch_space_write_row(conn, ctx, model.space_id)
+                if not eval_space_write_access(ctx, model.space_id, space_row):
+                    raise PermissionError("Write access denied for mental model")
+                if vis == Visibility.RESTRICTED and "admin" not in ctx.roles:
+                    if not self._has_uri_write_acl(conn, ctx, model.space_id, model.uri_path):
+                        raise PermissionError("Restricted mental model write ACL denied")
+                existing = conn.execute(
+                    """
+                    SELECT * FROM mental_models
+                    WHERE tenant_id = ? AND space_id = ? AND visibility = ?
+                      AND owner_scope = ? AND slug = ?
+                    LIMIT 1
+                    """,
+                    (ctx.tenant_id, model.space_id, vis.value, owner_scope, model.slug),
+                ).fetchone()
+                if existing is not None:
+                    new_ver = int(existing["version"]) + 1
+                    conn.execute(
+                        """
+                        UPDATE mental_models
+                        SET title = ?, topic_query = ?, uri_path = ?, summary_md = ?,
+                            source_memory_ids_json = ?, evidence_count = ?, version = ?,
+                            refreshed_at = ?, updated_at = ?
+                        WHERE id = ? AND tenant_id = ?
+                        """,
+                        (
+                            model.title,
+                            model.topic_query,
+                            model.uri_path,
+                            model.summary_md,
+                            source_ids_json,
+                            int(model.evidence_count),
+                            new_ver,
+                            refreshed_iso,
+                            now_iso,
+                            existing["id"],
+                            ctx.tenant_id,
+                        ),
+                    )
+                    row = conn.execute(
+                        "SELECT * FROM mental_models WHERE id = ? AND tenant_id = ?",
+                        (existing["id"], ctx.tenant_id),
+                    ).fetchone()
+                    assert row is not None
+                    return _row_to_mental_model(row)
+
+                conn.execute(
+                    """
+                    INSERT INTO mental_models (
+                        id, tenant_id, space_id, slug, title, topic_query,
+                        visibility, owner_scope, user_id, agent_id, uri_path,
+                        summary_md, source_memory_ids_json, evidence_count,
+                        version, refreshed_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        model.id,
+                        ctx.tenant_id,
+                        model.space_id,
+                        model.slug,
+                        model.title,
+                        model.topic_query,
+                        vis.value,
+                        owner_scope,
+                        eff_user,
+                        eff_agent,
+                        model.uri_path,
+                        model.summary_md,
+                        source_ids_json,
+                        int(model.evidence_count),
+                        int(model.version),
+                        refreshed_iso,
+                        created_iso,
+                        now_iso,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM mental_models WHERE id = ? AND tenant_id = ?",
+                    (model.id, ctx.tenant_id),
+                ).fetchone()
+                assert row is not None
+                return _row_to_mental_model(row)
+
+    async def get_mental_model(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        slug: str,
+        *,
+        visibility: Visibility | None = None,
+    ) -> MentalModelRecord | None:
+        acl_sql, acl_params = _acl_clause(ctx, write=False)
+        clauses = ["m.tenant_id = ?", "m.space_id = ?", "m.slug = ?", acl_sql]
+        params: list[Any] = [ctx.tenant_id, space_id, slug.strip().lower(), *acl_params]
+        if visibility is not None:
+            clauses.append("m.visibility = ?")
+            params.append(Visibility(visibility).value)
+        where_sql = " AND ".join(clauses)
+        with self._read_conn() as conn:
+            row = conn.execute(
+                f"""
+                SELECT m.* FROM mental_models m
+                WHERE {where_sql}
+                ORDER BY CASE m.visibility
+                    WHEN 'private' THEN 0 WHEN 'agent' THEN 1
+                    WHEN 'restricted' THEN 2 ELSE 3 END,
+                    m.updated_at DESC
+                LIMIT 1
+                """,
+                params,
+            ).fetchone()
+            return _row_to_mental_model(row) if row is not None else None
+
+    async def list_mental_models(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        visibility: Visibility | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[MentalModelRecord]:
+        acl_sql, acl_params = _acl_clause(ctx, write=False)
+        clauses = ["m.tenant_id = ?", "m.space_id = ?", acl_sql]
+        params: list[Any] = [ctx.tenant_id, space_id, *acl_params]
+        if visibility is not None:
+            clauses.append("m.visibility = ?")
+            params.append(Visibility(visibility).value)
+        params.extend([max(1, int(limit)), max(0, int(offset))])
+        where_sql = " AND ".join(clauses)
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT m.* FROM mental_models m
+                WHERE {where_sql}
+                ORDER BY m.updated_at DESC, m.slug ASC
+                LIMIT ? OFFSET ?
+                """,
+                params,
+            ).fetchall()
+            return [_row_to_mental_model(r) for r in rows]
+
+    async def delete_mental_model(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        slug: str,
+        *,
+        visibility: Visibility | None = None,
+    ) -> bool:
+        acl_sql, acl_params = _acl_clause(ctx, write=True)
+        clean_slug = slug.strip().lower()
+        vis_sql = " AND m.visibility = ?" if visibility is not None else ""
+        vis_params = [Visibility(visibility).value] if visibility is not None else []
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                authorized = conn.execute(
+                    f"""
+                    SELECT m.id FROM mental_models m
+                    WHERE m.tenant_id = ? AND m.space_id = ? AND m.slug = ?{vis_sql}
+                      AND {acl_sql}
+                    LIMIT 1
+                    """,
+                    [ctx.tenant_id, space_id, clean_slug, *vis_params, *acl_params],
+                ).fetchone()
+                if authorized is not None:
+                    cur = conn.execute(
+                        "DELETE FROM mental_models WHERE id = ? AND tenant_id = ?",
+                        (authorized["id"], ctx.tenant_id),
+                    )
+                    return cur.rowcount > 0
+                exists_row = conn.execute(
+                    f"""
+                    SELECT 1 FROM mental_models m
+                    WHERE m.tenant_id = ? AND m.space_id = ? AND m.slug = ?{vis_sql}
+                    LIMIT 1
+                    """,
+                    [ctx.tenant_id, space_id, clean_slug, *vis_params],
+                ).fetchone()
+                if exists_row is not None:
+                    raise PermissionError("Delete access denied for mental model")
+                return False
+
+    async def upsert_entity_alias(
+        self, ctx: RequestContext, alias: EntityAliasRecord
+    ) -> EntityAliasRecord:
+        if alias.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant entity alias write denied")
+        vis = Visibility(alias.visibility)
+        eff_user = ctx.user_id if vis == Visibility.PRIVATE else (alias.user_id or ctx.user_id)
+        eff_agent = ctx.agent_id if vis == Visibility.AGENT else (alias.agent_id or ctx.agent_id)
+        if vis == Visibility.PRIVATE and alias.user_id and alias.user_id != ctx.user_id:
+            raise PermissionError("Cannot write another user's private entity alias")
+        if vis == Visibility.AGENT and alias.agent_id and alias.agent_id != ctx.agent_id:
+            raise PermissionError("Cannot write another agent's entity alias")
+        norm_uri = (
+            normalize_restricted_uri_bucket(alias.uri_path)
+            if vis == Visibility.RESTRICTED
+            else alias.uri_path
+        )
+        owner_scope = compute_entity_owner_scope(
+            vis, user_id=eff_user, agent_id=eff_agent, uri_path=norm_uri
+        )
+        canonical = normalize_entity_name(alias.canonical_alias or alias.alias_name)
+        if not canonical:
+            raise InvalidInputError(f"Invalid entity alias: {alias.alias_name!r}")
+        now_iso = _iso(alias.created_at)
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                space_row = self._fetch_space_write_row(conn, ctx, alias.space_id)
+                if not eval_space_write_access(ctx, alias.space_id, space_row):
+                    raise PermissionError("Write access denied for entity alias")
+                if vis == Visibility.RESTRICTED and "admin" not in ctx.roles:
+                    if not self._has_uri_write_acl(conn, ctx, alias.space_id, norm_uri):
+                        raise PermissionError("Restricted entity alias write ACL denied")
+                conn.execute(
+                    """
+                    INSERT INTO entity_aliases (
+                        id, tenant_id, space_id, visibility, owner_scope,
+                        user_id, agent_id, uri_path, entity_id,
+                        alias_name, canonical_alias, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (tenant_id, space_id, visibility, owner_scope, canonical_alias)
+                    DO UPDATE SET
+                        entity_id = excluded.entity_id,
+                        alias_name = excluded.alias_name
+                    """,
+                    (
+                        alias.id,
+                        ctx.tenant_id,
+                        alias.space_id,
+                        vis.value,
+                        owner_scope,
+                        eff_user,
+                        eff_agent,
+                        norm_uri,
+                        alias.entity_id,
+                        alias.alias_name.strip(),
+                        canonical,
+                        now_iso,
+                    ),
+                )
+                row = conn.execute(
+                    """
+                    SELECT * FROM entity_aliases
+                    WHERE tenant_id = ? AND space_id = ? AND visibility = ?
+                      AND owner_scope = ? AND canonical_alias = ?
+                    LIMIT 1
+                    """,
+                    (ctx.tenant_id, alias.space_id, vis.value, owner_scope, canonical),
+                ).fetchone()
+                assert row is not None
+                return _row_to_entity_alias(row)
+
+    async def resolve_entity_alias(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        visibility: Visibility,
+        owner_scope: str,
+        canonical_alias: str,
+    ) -> EntityRecord | None:
+        canonical = normalize_entity_name(canonical_alias)
+        if not canonical:
+            return None
+        acl_sql, acl_params = _acl_clause(ctx, write=False)
+        vis = Visibility(visibility)
+        with self._read_conn() as conn:
+            row = conn.execute(
+                f"""
+                SELECT e.*
+                FROM entity_aliases m
+                JOIN entities e
+                  ON e.tenant_id = m.tenant_id
+                 AND e.space_id = m.space_id
+                 AND e.id = m.entity_id
+                WHERE m.tenant_id = ? AND m.space_id = ?
+                  AND m.visibility = ? AND m.owner_scope = ?
+                  AND m.canonical_alias = ?
+                  AND e.visibility = m.visibility
+                  AND e.owner_scope = m.owner_scope
+                  AND {acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, space_id, vis.value, owner_scope, canonical, *acl_params],
+            ).fetchone()
+            return _row_to_entity(row) if row is not None else None
+
+    async def list_entity_aliases(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        entity_id: str | None = None,
+    ) -> list[EntityAliasRecord]:
+        acl_sql, acl_params = _acl_clause(ctx, write=False)
+        clauses = ["m.tenant_id = ?", "m.space_id = ?", acl_sql]
+        params: list[Any] = [ctx.tenant_id, space_id, *acl_params]
+        if entity_id is not None:
+            clauses.append("m.entity_id = ?")
+            params.append(entity_id)
+        where_sql = " AND ".join(clauses)
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT m.* FROM entity_aliases m
+                WHERE {where_sql}
+                ORDER BY m.canonical_alias ASC
+                """,
+                params,
+            ).fetchall()
+            return [_row_to_entity_alias(r) for r in rows]
+
+    async def find_observations_by_parent_memory(
+        self, ctx: RequestContext, space_id: str, parent_memory_id: str
+    ) -> list[MemoryItem]:
+        acl_sql, acl_params = _acl_clause(ctx, write=False)
+        now_iso = _iso(utc_now())
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT DISTINCT m.*
+                FROM memory_items m
+                WHERE m.tenant_id = ? AND m.space_id = ?
+                  AND m.layer = 'L2_observation'
+                  AND m.status = 'active'
+                  AND (m.valid_to IS NULL OR m.valid_to > ?)
+                  AND {acl_sql}
+                  AND (
+                      EXISTS (
+                          SELECT 1 FROM memory_provenance p
+                          WHERE p.tenant_id = m.tenant_id
+                            AND p.memory_id = m.id
+                            AND p.parent_memory_id = ?
+                      )
+                      OR (
+                          json_valid(m.attrs_json)
+                          AND json_type(m.attrs_json, '$.parent_memory_ids') = 'array'
+                          AND EXISTS (
+                              SELECT 1 FROM json_each(m.attrs_json, '$.parent_memory_ids') je
+                              WHERE je.value = ?
+                          )
+                      )
+                  )
+                ORDER BY m.recorded_at DESC, m.id ASC
+                """,
+                [
+                    ctx.tenant_id,
+                    space_id,
+                    now_iso,
+                    *acl_params,
+                    parent_memory_id,
+                    parent_memory_id,
+                ],
+            ).fetchall()
+            return self._hydrate_items(conn, ctx.tenant_id, rows)
+
+    async def update_memory_attrs_and_text(
+        self,
+        ctx: RequestContext,
+        memory_id: str,
+        *,
+        text: str | None = None,
+        summary_l0: str | None = None,
+        embedding: list[float] | None = None,
+        attrs_patch: dict[str, Any] | None = None,
+        proof_count: int | None = None,
+        confidence: float | None = None,
+        reason: str = "",
+        actor_id: str = "system",
+        remove_parent_memory_id: str | None = None,
+    ) -> MemoryItem | None:
+        if embedding is not None and len(embedding) != self.embedding_dim:
+            raise EmbeddingDimensionError(
+                f"Expected embedding dim {self.embedding_dim}, got {len(embedding)}"
+            )
+        acl_sql, acl_params = _acl_clause(ctx, write=True)
+        now_iso = _iso(utc_now())
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                row = conn.execute(
+                    f"""
+                    SELECT m.*
+                    FROM memory_items m
+                    WHERE m.id = ? AND m.tenant_id = ? AND m.status = 'active'
+                      AND {acl_sql}
+                    LIMIT 1
+                    """,
+                    [memory_id, ctx.tenant_id, *acl_params],
+                ).fetchone()
+                if row is None:
+                    return None
+
+                old_text = str(row["text"])
+                old_summary = str(row["summary_l0"] or "")
+                old_attrs = json.loads(row["attrs_json"] or "{}")
+                if not isinstance(old_attrs, dict):
+                    old_attrs = {}
+                new_attrs = dict(old_attrs)
+                if attrs_patch:
+                    new_attrs.update(attrs_patch)
+                if remove_parent_memory_id is not None:
+                    raw_pids = new_attrs.get("parent_memory_ids")
+                    if isinstance(raw_pids, list):
+                        new_attrs["parent_memory_ids"] = [
+                            pid for pid in raw_pids if pid != remove_parent_memory_id
+                        ]
+                    conn.execute(
+                        """
+                        DELETE FROM memory_provenance
+                        WHERE tenant_id = ? AND memory_id = ? AND parent_memory_id = ?
+                        """,
+                        (ctx.tenant_id, memory_id, remove_parent_memory_id),
+                    )
+
+                new_text = text.strip() if text is not None else old_text
+                new_summary = (
+                    summary_l0.strip()
+                    if summary_l0 is not None
+                    else (new_text[:80] if text is not None else old_summary)
+                )
+                new_hash = (
+                    hashlib.md5(
+                        " ".join(new_text.lower().split()).encode("utf-8")
+                    ).hexdigest()
+                    if text is not None
+                    else str(row["content_hash"] or "")
+                )
+                new_fts = tokenize_for_fts(new_text) if text is not None else str(row["fts_tokens"])
+                new_proof = int(proof_count) if proof_count is not None else int(row["proof_count"])
+                new_conf = (
+                    max(0.0, min(1.0, float(confidence)))
+                    if confidence is not None
+                    else float(row["confidence"])
+                )
+                new_ver = int(row["version"]) + 1
+
+                conn.execute(
+                    """
+                    UPDATE memory_items
+                    SET text = ?, summary_l0 = ?, content_hash = ?, fts_tokens = ?,
+                        attrs_json = ?, proof_count = ?, confidence = ?, version = ?
+                    WHERE id = ? AND tenant_id = ?
+                    """,
+                    (
+                        new_text,
+                        new_summary,
+                        new_hash,
+                        new_fts,
+                        json.dumps(new_attrs, ensure_ascii=False),
+                        new_proof,
+                        new_conf,
+                        new_ver,
+                        memory_id,
+                        ctx.tenant_id,
+                    ),
+                )
+                if text is not None:
+                    conn.execute(
+                        "DELETE FROM memory_fts WHERE tenant_id = ? AND memory_id = ?",
+                        (ctx.tenant_id, memory_id),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO memory_fts (memory_id, tenant_id, space_id, fts_tokens)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (memory_id, ctx.tenant_id, str(row["space_id"]), new_fts),
+                    )
+                if embedding is not None:
+                    conn.execute(
+                        "DELETE FROM memory_vec WHERE memory_id = ?",
+                        (memory_id,),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO memory_vec (memory_id, tenant_id, space_id, embedding)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (
+                            memory_id,
+                            ctx.tenant_id,
+                            str(row["space_id"]),
+                            sqlite_vec.serialize_float32(embedding),
+                        ),
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO memory_revisions (
+                        id, tenant_id, memory_id, action, reason, actor_id,
+                        before_json, after_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"rev_{uuid.uuid4().hex[:12]}",
+                        ctx.tenant_id,
+                        memory_id,
+                        "updated",
+                        reason,
+                        actor_id or ctx.user_id,
+                        json.dumps(
+                            {
+                                "text": old_text,
+                                "summary_l0": old_summary,
+                                "proof_count": int(row["proof_count"]),
+                                "confidence": float(row["confidence"]),
+                                "version": int(row["version"]),
+                            },
+                            ensure_ascii=False,
+                        ),
+                        json.dumps(
+                            {
+                                "text": new_text,
+                                "summary_l0": new_summary,
+                                "proof_count": new_proof,
+                                "confidence": new_conf,
+                                "version": new_ver,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        now_iso,
+                    ),
+                )
+                updated_row = conn.execute(
+                    "SELECT * FROM memory_items WHERE id = ? AND tenant_id = ?",
+                    (memory_id, ctx.tenant_id),
+                ).fetchone()
+                assert updated_row is not None
+                return self._hydrate_items(conn, ctx.tenant_id, [updated_row])[0]

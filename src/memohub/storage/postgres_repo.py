@@ -26,6 +26,7 @@ from memohub.models import (
     AclEntry,
     AclPermission,
     ColdArchiveBlob,
+    EntityAliasRecord,
     EntityRecord,
     ErasureRequestRecord,
     ErasureStatus,
@@ -41,6 +42,7 @@ from memohub.models import (
     MemorySlot,
     MemorySource,
     MemoryStatus,
+    MentalModelRecord,
     PostScanVerificationResult,
     RecallFilters,
     RequestContext,
@@ -270,11 +272,57 @@ def _source_acl_clause(ctx: RequestContext) -> tuple[str, list[Any]]:
 
 def _temporal_clause(as_of: datetime | None) -> tuple[str, list[Any]]:
     if as_of is None:
-        return "m.status = 'active' AND m.valid_to IS NULL", []
+        return "m.status = 'active' AND (m.valid_to IS NULL OR m.valid_to > %s)", [utc_now()]
     as_of_utc = _ensure_utc(as_of)
     return (
         "m.status != 'deleted' AND m.valid_from <= %s AND (m.valid_to IS NULL OR m.valid_to > %s)",
         [as_of_utc, as_of_utc],
+    )
+
+
+def _row_to_mental_model(row: dict[str, Any]) -> MentalModelRecord:
+    raw_ids = row["source_memory_ids_json"]
+    if isinstance(raw_ids, str):
+        raw_ids = json.loads(raw_ids or "[]")
+    source_ids = (
+        [str(x) for x in raw_ids if isinstance(x, str)] if isinstance(raw_ids, list) else []
+    )
+    return MentalModelRecord(
+        id=str(row["id"]),
+        tenant_id=str(row["tenant_id"]),
+        space_id=str(row["space_id"]),
+        slug=str(row["slug"]),
+        title=str(row["title"]),
+        topic_query=str(row["topic_query"]),
+        visibility=Visibility(row["visibility"]),
+        owner_scope=str(row["owner_scope"] or ""),
+        user_id=str(row["user_id"] or ""),
+        agent_id=str(row["agent_id"] or "default"),
+        uri_path=str(row["uri_path"] or "mem://"),
+        summary_md=str(row["summary_md"] or ""),
+        source_memory_ids=source_ids,
+        evidence_count=int(row["evidence_count"] or 0),
+        version=int(row["version"] or 1),
+        refreshed_at=_parse_dt(row["refreshed_at"]) or utc_now(),
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
+        updated_at=_parse_dt(row["updated_at"]) or utc_now(),
+    )
+
+
+def _row_to_entity_alias(row: dict[str, Any]) -> EntityAliasRecord:
+    return EntityAliasRecord(
+        id=str(row["id"]),
+        tenant_id=str(row["tenant_id"]),
+        space_id=str(row["space_id"]),
+        visibility=Visibility(row["visibility"]),
+        owner_scope=str(row["owner_scope"] or ""),
+        user_id=str(row["user_id"] or ""),
+        agent_id=str(row["agent_id"] or "default"),
+        uri_path=str(row["uri_path"] or "mem://"),
+        entity_id=str(row["entity_id"]),
+        alias_name=str(row["alias_name"]),
+        canonical_alias=str(row["canonical_alias"]),
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
     )
 
 
@@ -1048,6 +1096,8 @@ class PostgresRepository(StorageRepository):
         "memory_resources",
         "resource_chunks",
         "memory_tags",
+        "mental_models",
+        "entity_aliases",
     )
 
     def __init__(
@@ -2660,6 +2710,38 @@ class PostgresRepository(StorageRepository):
             )
             entities_count = max(0, int(cur.rowcount or 0))
 
+            mm_filter = build_erase_space_filter(
+                "mental_models", space_id, exclude_personal=exclude_personal, pg=True
+            )
+            aliases_filter = build_erase_space_filter(
+                "entity_aliases", space_id, exclude_personal=exclude_personal, pg=True
+            )
+            await cur.execute(
+                f"""
+                DELETE FROM mental_models
+                WHERE tenant_id = %s AND user_id = %s{mm_filter}
+                """,
+                subject_params,
+            )
+            mm_count = max(0, int(cur.rowcount or 0))
+
+            await cur.execute(
+                f"""
+                DELETE FROM entity_aliases
+                WHERE tenant_id = %s{aliases_filter}
+                  AND (
+                      user_id = %s
+                      OR NOT EXISTS (
+                          SELECT 1 FROM entities e
+                          WHERE e.tenant_id = entity_aliases.tenant_id
+                            AND e.id = entity_aliases.entity_id
+                      )
+                  )
+                """,
+                [*scoped_prefix_params, subject_id],
+            )
+            aliases_count = max(0, int(cur.rowcount or 0))
+
             await cur.execute(
                 """
                 SELECT COUNT(*) AS cnt
@@ -2701,6 +2783,8 @@ class PostgresRepository(StorageRepository):
                 "memory_resources": resources_count,
                 "resource_chunks": chunks_count,
                 "memory_tags": tags_count,
+                "mental_models": mm_count,
+                "entity_aliases": aliases_count,
                 "destroyed_keys": destroyed_keys_count,
             }
 
@@ -5209,7 +5293,10 @@ class PostgresRepository(StorageRepository):
                 pid = str(prow["id"])
                 if pid not in expected_versions:
                     return None
-                if prow["status"] != MemoryStatus.ACTIVE.value or prow["valid_to"] is not None:
+                p_valid_to = _parse_dt(prow["valid_to"])
+                if prow["status"] != MemoryStatus.ACTIVE.value or (
+                    p_valid_to is not None and p_valid_to <= now_utc
+                ):
                     return None
                 if int(prow["version"]) != expected_versions[pid]:
                     return None
@@ -6193,6 +6280,40 @@ class PostgresRepository(StorageRepository):
         tags_row = await cur.fetchone()
         tags_count = int(tags_row["cnt"]) if tags_row is not None else 0
 
+        mm_filter = build_erase_space_filter(
+            "mental_models", space_id, exclude_personal=exclude_personal, pg=True
+        )
+        aliases_filter = build_erase_space_filter(
+            "entity_aliases", space_id, exclude_personal=exclude_personal, pg=True
+        )
+        await cur.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM mental_models
+            WHERE tenant_id = %s AND user_id = %s{mm_filter}
+            """,
+            subject_params,
+        )
+        mm_row = await cur.fetchone()
+        mm_count = int(mm_row["cnt"]) if mm_row is not None else 0
+
+        await cur.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM entity_aliases
+            WHERE tenant_id = %s{aliases_filter}
+              AND (
+                  user_id = %s
+                  OR NOT EXISTS (
+                      SELECT 1 FROM entities e
+                      WHERE e.tenant_id = entity_aliases.tenant_id
+                        AND e.id = entity_aliases.entity_id
+                  )
+              )
+            """,
+            [*scoped_prefix_params, subject_id],
+        )
+        aliases_row = await cur.fetchone()
+        aliases_count = int(aliases_row["cnt"]) if aliases_row is not None else 0
+
         await cur.execute(
             """
             SELECT COUNT(*) AS cnt FROM cold_archive_blobs
@@ -6232,6 +6353,8 @@ class PostgresRepository(StorageRepository):
             "memory_resources": resources_count,
             "resource_chunks": chunks_count,
             "memory_tags": tags_count,
+            "mental_models": mm_count,
+            "entity_aliases": aliases_count,
         }
         if include_orphans:
             counts["active_subject_keys"] = active_keys_count
@@ -7433,3 +7556,533 @@ class PostgresRepository(StorageRepository):
             )
             row = await cur.fetchone()
             return _row_to_source(row) if row is not None else None
+
+    async def _has_uri_write_acl(
+        self, cur: Any, ctx: RequestContext, space_id: str, uri_path: str
+    ) -> bool:
+        uri_match_sql = _pg_uri_prefix_match_sql("%s")
+        await cur.execute(
+            f"""
+            SELECT 1 FROM memory_acl a
+            WHERE a.tenant_id = %s AND a.space_id = %s
+              AND a.principal_id = %s AND a.permission IN ('write', 'admin')
+              AND {uri_match_sql}
+            LIMIT 1
+            """,
+            (ctx.tenant_id, space_id, ctx.user_id, uri_path, uri_path, uri_path),
+        )
+        return (await cur.fetchone()) is not None
+
+    async def upsert_mental_model(
+        self, ctx: RequestContext, model: MentalModelRecord
+    ) -> MentalModelRecord:
+        if model.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant mental model write denied")
+        vis = Visibility(model.visibility)
+        eff_user = ctx.user_id if vis == Visibility.PRIVATE else (model.user_id or ctx.user_id)
+        eff_agent = ctx.agent_id if vis == Visibility.AGENT else (model.agent_id or ctx.agent_id)
+        if vis == Visibility.PRIVATE and model.user_id and model.user_id != ctx.user_id:
+            raise PermissionError("Cannot write another user's private mental model")
+        if vis == Visibility.AGENT and model.agent_id and model.agent_id != ctx.agent_id:
+            raise PermissionError("Cannot write another agent's mental model")
+        owner_scope = compute_entity_owner_scope(
+            vis, user_id=eff_user, agent_id=eff_agent, uri_path=model.uri_path
+        )
+        now_utc = utc_now()
+        refreshed_utc = _ensure_utc(model.refreshed_at) or now_utc
+        created_utc = _ensure_utc(model.created_at) or now_utc
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            space_row = await self._fetch_space_write_row(cur, ctx, model.space_id)
+            if not eval_space_write_access(ctx, model.space_id, space_row):
+                raise PermissionError("Write access denied for mental model")
+            if vis == Visibility.RESTRICTED and "admin" not in ctx.roles:
+                if not await self._has_uri_write_acl(cur, ctx, model.space_id, model.uri_path):
+                    raise PermissionError("Restricted mental model write ACL denied")
+            await cur.execute(
+                """
+                INSERT INTO mental_models (
+                    id, tenant_id, space_id, slug, title, topic_query,
+                    visibility, owner_scope, user_id, agent_id, uri_path,
+                    summary_md, source_memory_ids_json, evidence_count,
+                    version, refreshed_at, created_at, updated_at
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s,
+                    %s, %s, %s, %s
+                )
+                ON CONFLICT (tenant_id, space_id, visibility, owner_scope, slug)
+                DO UPDATE SET
+                    title = EXCLUDED.title,
+                    topic_query = EXCLUDED.topic_query,
+                    uri_path = EXCLUDED.uri_path,
+                    summary_md = EXCLUDED.summary_md,
+                    source_memory_ids_json = EXCLUDED.source_memory_ids_json,
+                    evidence_count = EXCLUDED.evidence_count,
+                    version = mental_models.version + 1,
+                    refreshed_at = EXCLUDED.refreshed_at,
+                    updated_at = EXCLUDED.updated_at
+                RETURNING *
+                """,
+                (
+                    model.id,
+                    ctx.tenant_id,
+                    model.space_id,
+                    model.slug,
+                    model.title,
+                    model.topic_query,
+                    vis.value,
+                    owner_scope,
+                    eff_user,
+                    eff_agent,
+                    model.uri_path,
+                    model.summary_md,
+                    Jsonb(list(model.source_memory_ids)),
+                    int(model.evidence_count),
+                    int(model.version),
+                    refreshed_utc,
+                    created_utc,
+                    now_utc,
+                ),
+            )
+            row = await cur.fetchone()
+            assert row is not None
+            return _row_to_mental_model(row)
+
+    async def get_mental_model(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        slug: str,
+        *,
+        visibility: Visibility | None = None,
+    ) -> MentalModelRecord | None:
+        acl_sql, acl_params = _acl_clause(ctx, write=False)
+        clauses = ["m.tenant_id = %s", "m.space_id = %s", "m.slug = %s", acl_sql]
+        params: list[Any] = [ctx.tenant_id, space_id, slug.strip().lower(), *acl_params]
+        if visibility is not None:
+            clauses.append("m.visibility = %s")
+            params.append(Visibility(visibility).value)
+        where_sql = " AND ".join(clauses)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT m.* FROM mental_models m
+                WHERE {where_sql}
+                ORDER BY CASE m.visibility
+                    WHEN 'private' THEN 0 WHEN 'agent' THEN 1
+                    WHEN 'restricted' THEN 2 ELSE 3 END,
+                    m.updated_at DESC
+                LIMIT 1
+                """,
+                params,
+            )
+            row = await cur.fetchone()
+            return _row_to_mental_model(row) if row is not None else None
+
+    async def list_mental_models(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        visibility: Visibility | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[MentalModelRecord]:
+        acl_sql, acl_params = _acl_clause(ctx, write=False)
+        clauses = ["m.tenant_id = %s", "m.space_id = %s", acl_sql]
+        params: list[Any] = [ctx.tenant_id, space_id, *acl_params]
+        if visibility is not None:
+            clauses.append("m.visibility = %s")
+            params.append(Visibility(visibility).value)
+        params.extend([max(1, int(limit)), max(0, int(offset))])
+        where_sql = " AND ".join(clauses)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT m.* FROM mental_models m
+                WHERE {where_sql}
+                ORDER BY m.updated_at DESC, m.slug ASC
+                LIMIT %s OFFSET %s
+                """,
+                params,
+            )
+            return [_row_to_mental_model(r) for r in await cur.fetchall()]
+
+    async def delete_mental_model(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        slug: str,
+        *,
+        visibility: Visibility | None = None,
+    ) -> bool:
+        acl_sql, acl_params = _acl_clause(ctx, write=True)
+        clean_slug = slug.strip().lower()
+        vis_sql = " AND m.visibility = %s" if visibility is not None else ""
+        vis_params = [Visibility(visibility).value] if visibility is not None else []
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT m.id FROM mental_models m
+                WHERE m.tenant_id = %s AND m.space_id = %s AND m.slug = %s{vis_sql}
+                  AND {acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, space_id, clean_slug, *vis_params, *acl_params],
+            )
+            authorized = await cur.fetchone()
+            if authorized is not None:
+                await cur.execute(
+                    "DELETE FROM mental_models WHERE id = %s AND tenant_id = %s",
+                    (authorized["id"], ctx.tenant_id),
+                )
+                return max(0, int(cur.rowcount or 0)) > 0
+            await cur.execute(
+                f"""
+                SELECT 1 FROM mental_models m
+                WHERE m.tenant_id = %s AND m.space_id = %s AND m.slug = %s{vis_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, space_id, clean_slug, *vis_params],
+            )
+            if (await cur.fetchone()) is not None:
+                raise PermissionError("Delete access denied for mental model")
+            return False
+
+    async def upsert_entity_alias(
+        self, ctx: RequestContext, alias: EntityAliasRecord
+    ) -> EntityAliasRecord:
+        if alias.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant entity alias write denied")
+        vis = Visibility(alias.visibility)
+        eff_user = ctx.user_id if vis == Visibility.PRIVATE else (alias.user_id or ctx.user_id)
+        eff_agent = ctx.agent_id if vis == Visibility.AGENT else (alias.agent_id or ctx.agent_id)
+        if vis == Visibility.PRIVATE and alias.user_id and alias.user_id != ctx.user_id:
+            raise PermissionError("Cannot write another user's private entity alias")
+        if vis == Visibility.AGENT and alias.agent_id and alias.agent_id != ctx.agent_id:
+            raise PermissionError("Cannot write another agent's entity alias")
+        norm_uri = (
+            normalize_restricted_uri_bucket(alias.uri_path)
+            if vis == Visibility.RESTRICTED
+            else alias.uri_path
+        )
+        owner_scope = compute_entity_owner_scope(
+            vis, user_id=eff_user, agent_id=eff_agent, uri_path=norm_uri
+        )
+        canonical = normalize_entity_name(alias.canonical_alias or alias.alias_name)
+        if not canonical:
+            raise InvalidInputError(f"Invalid entity alias: {alias.alias_name!r}")
+        created_utc = _ensure_utc(alias.created_at) or utc_now()
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            space_row = await self._fetch_space_write_row(cur, ctx, alias.space_id)
+            if not eval_space_write_access(ctx, alias.space_id, space_row):
+                raise PermissionError("Write access denied for entity alias")
+            if vis == Visibility.RESTRICTED and "admin" not in ctx.roles:
+                if not await self._has_uri_write_acl(cur, ctx, alias.space_id, norm_uri):
+                    raise PermissionError("Restricted entity alias write ACL denied")
+            await cur.execute(
+                """
+                INSERT INTO entity_aliases (
+                    id, tenant_id, space_id, visibility, owner_scope,
+                    user_id, agent_id, uri_path, entity_id,
+                    alias_name, canonical_alias, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_id, space_id, visibility, owner_scope, canonical_alias)
+                DO UPDATE SET
+                    entity_id = EXCLUDED.entity_id,
+                    alias_name = EXCLUDED.alias_name
+                RETURNING *
+                """,
+                (
+                    alias.id,
+                    ctx.tenant_id,
+                    alias.space_id,
+                    vis.value,
+                    owner_scope,
+                    eff_user,
+                    eff_agent,
+                    norm_uri,
+                    alias.entity_id,
+                    alias.alias_name.strip(),
+                    canonical,
+                    created_utc,
+                ),
+            )
+            row = await cur.fetchone()
+            assert row is not None
+            return _row_to_entity_alias(row)
+
+    async def resolve_entity_alias(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        visibility: Visibility,
+        owner_scope: str,
+        canonical_alias: str,
+    ) -> EntityRecord | None:
+        canonical = normalize_entity_name(canonical_alias)
+        if not canonical:
+            return None
+        acl_sql, acl_params = _acl_clause(ctx, write=False)
+        vis = Visibility(visibility)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT e.*
+                FROM entity_aliases m
+                JOIN entities e
+                  ON e.tenant_id = m.tenant_id
+                 AND e.space_id = m.space_id
+                 AND e.id = m.entity_id
+                WHERE m.tenant_id = %s AND m.space_id = %s
+                  AND m.visibility = %s AND m.owner_scope = %s
+                  AND m.canonical_alias = %s
+                  AND e.visibility = m.visibility
+                  AND e.owner_scope = m.owner_scope
+                  AND {acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, space_id, vis.value, owner_scope, canonical, *acl_params],
+            )
+            row = await cur.fetchone()
+            return _row_to_entity(row) if row is not None else None
+
+    async def list_entity_aliases(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        entity_id: str | None = None,
+    ) -> list[EntityAliasRecord]:
+        acl_sql, acl_params = _acl_clause(ctx, write=False)
+        clauses = ["m.tenant_id = %s", "m.space_id = %s", acl_sql]
+        params: list[Any] = [ctx.tenant_id, space_id, *acl_params]
+        if entity_id is not None:
+            clauses.append("m.entity_id = %s")
+            params.append(entity_id)
+        where_sql = " AND ".join(clauses)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT m.* FROM entity_aliases m
+                WHERE {where_sql}
+                ORDER BY m.canonical_alias ASC
+                """,
+                params,
+            )
+            return [_row_to_entity_alias(r) for r in await cur.fetchall()]
+
+    async def find_observations_by_parent_memory(
+        self, ctx: RequestContext, space_id: str, parent_memory_id: str
+    ) -> list[MemoryItem]:
+        acl_sql, acl_params = _acl_clause(ctx, write=False)
+        now_utc = utc_now()
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT DISTINCT m.*
+                FROM memory_items m
+                WHERE m.tenant_id = %s AND m.space_id = %s
+                  AND m.layer = 'L2_observation'
+                  AND m.status = 'active'
+                  AND (m.valid_to IS NULL OR m.valid_to > %s)
+                  AND {acl_sql}
+                  AND (
+                      EXISTS (
+                          SELECT 1 FROM memory_provenance p
+                          WHERE p.tenant_id = m.tenant_id
+                            AND p.memory_id = m.id
+                            AND p.parent_memory_id = %s
+                      )
+                      OR (
+                          jsonb_typeof(m.attrs_json -> 'parent_memory_ids') = 'array'
+                          AND EXISTS (
+                              SELECT 1
+                              FROM jsonb_array_elements_text(m.attrs_json -> 'parent_memory_ids')
+                                   AS je(val)
+                              WHERE je.val = %s
+                          )
+                      )
+                  )
+                ORDER BY m.recorded_at DESC, m.id ASC
+                """,
+                [
+                    ctx.tenant_id,
+                    space_id,
+                    now_utc,
+                    *acl_params,
+                    parent_memory_id,
+                    parent_memory_id,
+                ],
+            )
+            rows = await cur.fetchall()
+            return await self._hydrate_items(cur, ctx.tenant_id, rows)
+
+    async def update_memory_attrs_and_text(
+        self,
+        ctx: RequestContext,
+        memory_id: str,
+        *,
+        text: str | None = None,
+        summary_l0: str | None = None,
+        embedding: list[float] | None = None,
+        attrs_patch: dict[str, Any] | None = None,
+        proof_count: int | None = None,
+        confidence: float | None = None,
+        reason: str = "",
+        actor_id: str = "system",
+        remove_parent_memory_id: str | None = None,
+    ) -> MemoryItem | None:
+        if embedding is not None and len(embedding) != self.embedding_dim:
+            raise EmbeddingDimensionError(
+                f"Expected embedding dim {self.embedding_dim}, got {len(embedding)}"
+            )
+        acl_sql, acl_params = _acl_clause(ctx, write=True)
+        now_utc = utc_now()
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT m.*
+                FROM memory_items m
+                WHERE m.id = %s AND m.tenant_id = %s AND m.status = 'active'
+                  AND {acl_sql}
+                LIMIT 1
+                FOR UPDATE
+                """,
+                [memory_id, ctx.tenant_id, *acl_params],
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return None
+
+            old_text = str(row["text"])
+            old_summary = str(row["summary_l0"] or "")
+            raw_attrs = row["attrs_json"]
+            if isinstance(raw_attrs, str):
+                old_attrs = json.loads(raw_attrs or "{}")
+            elif isinstance(raw_attrs, dict):
+                old_attrs = dict(raw_attrs)
+            else:
+                old_attrs = {}
+            new_attrs = dict(old_attrs)
+            if attrs_patch:
+                new_attrs.update(attrs_patch)
+            if remove_parent_memory_id is not None:
+                raw_pids = new_attrs.get("parent_memory_ids")
+                if isinstance(raw_pids, list):
+                    new_attrs["parent_memory_ids"] = [
+                        pid for pid in raw_pids if pid != remove_parent_memory_id
+                    ]
+                await cur.execute(
+                    """
+                    DELETE FROM memory_provenance
+                    WHERE tenant_id = %s AND memory_id = %s AND parent_memory_id = %s
+                    """,
+                    (ctx.tenant_id, memory_id, remove_parent_memory_id),
+                )
+
+            new_text = text.strip() if text is not None else old_text
+            new_summary = (
+                summary_l0.strip()
+                if summary_l0 is not None
+                else (new_text[:80] if text is not None else old_summary)
+            )
+            new_hash = (
+                hashlib.md5(" ".join(new_text.lower().split()).encode("utf-8")).hexdigest()
+                if text is not None
+                else str(row["content_hash"] or "")
+            )
+            new_fts = tokenize_for_fts(new_text) if text is not None else str(row["fts_tokens"])
+            new_proof = int(proof_count) if proof_count is not None else int(row["proof_count"])
+            new_conf = (
+                max(0.0, min(1.0, float(confidence)))
+                if confidence is not None
+                else float(row["confidence"])
+            )
+            new_ver = int(row["version"]) + 1
+
+            if embedding is not None:
+                await cur.execute(
+                    """
+                    UPDATE memory_items
+                    SET text = %s, summary_l0 = %s, content_hash = %s, fts_tokens = %s,
+                        embedding = %s, attrs_json = %s, proof_count = %s,
+                        confidence = %s, version = %s
+                    WHERE id = %s AND tenant_id = %s
+                    RETURNING *
+                    """,
+                    (
+                        new_text,
+                        new_summary,
+                        new_hash,
+                        new_fts,
+                        Vector(embedding),
+                        Jsonb(new_attrs),
+                        new_proof,
+                        new_conf,
+                        new_ver,
+                        memory_id,
+                        ctx.tenant_id,
+                    ),
+                )
+            else:
+                await cur.execute(
+                    """
+                    UPDATE memory_items
+                    SET text = %s, summary_l0 = %s, content_hash = %s, fts_tokens = %s,
+                        attrs_json = %s, proof_count = %s, confidence = %s, version = %s
+                    WHERE id = %s AND tenant_id = %s
+                    RETURNING *
+                    """,
+                    (
+                        new_text,
+                        new_summary,
+                        new_hash,
+                        new_fts,
+                        Jsonb(new_attrs),
+                        new_proof,
+                        new_conf,
+                        new_ver,
+                        memory_id,
+                        ctx.tenant_id,
+                    ),
+                )
+            updated_row = await cur.fetchone()
+            assert updated_row is not None
+            await cur.execute(
+                """
+                INSERT INTO memory_revisions (
+                    id, tenant_id, memory_id, action, reason, actor_id,
+                    before_json, after_json, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    f"rev_{uuid.uuid4().hex[:12]}",
+                    ctx.tenant_id,
+                    memory_id,
+                    "updated",
+                    reason,
+                    actor_id or ctx.user_id,
+                    Jsonb(
+                        {
+                            "text": old_text,
+                            "summary_l0": old_summary,
+                            "proof_count": int(row["proof_count"]),
+                            "confidence": float(row["confidence"]),
+                            "version": int(row["version"]),
+                        }
+                    ),
+                    Jsonb(
+                        {
+                            "text": new_text,
+                            "summary_l0": new_summary,
+                            "proof_count": new_proof,
+                            "confidence": new_conf,
+                            "version": new_ver,
+                        }
+                    ),
+                    now_utc,
+                ),
+            )
+            return (await self._hydrate_items(cur, ctx.tenant_id, [updated_row]))[0]

@@ -37,13 +37,14 @@ async def test_sqlite_contract_bitemporal_acl_and_erasure(tmp_path: Path) -> Non
     try:
         await run_storage_contract_suite(repo, dim=16)
 
-        # Verify all 16 SQLite subject tables + virtual indexes have strictly 0 residue
+        # Verify all 18 SQLite subject tables + virtual indexes have strictly 0 residue
         assert repo._conn is not None
         for erased_tenant in (
             "tenant_erase",
             "tenant_graph_erase",
             "tenant_dream_erase",
             "tenant_v11_m1_erase",
+            "tenant_v11_m2_erase",
         ):
             for table in (
                 "memory_items",
@@ -62,6 +63,8 @@ async def test_sqlite_contract_bitemporal_acl_and_erasure(tmp_path: Path) -> Non
                 "resource_chunks_vec",
                 "resource_chunks_fts",
                 "memory_tags",
+                "mental_models",
+                "entity_aliases",
             ):
                 cnt = repo._conn.execute(
                     f"SELECT COUNT(*) FROM {table} WHERE tenant_id = ?",

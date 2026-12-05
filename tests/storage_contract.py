@@ -12,6 +12,7 @@ from memohub.models import (
     AclEntry,
     AclPermission,
     ColdArchiveBlob,
+    EntityAliasRecord,
     EntityRecord,
     ErasureRequestRecord,
     ErasureStatus,
@@ -25,6 +26,7 @@ from memohub.models import (
     MemorySlot,
     MemorySource,
     MemoryStatus,
+    MentalModelRecord,
     PostScanVerificationResult,
     RecallFilters,
     RequestContext,
@@ -6302,6 +6304,8 @@ async def assert_v10_m2_erasure_preview_verify_and_audit_contract(
         "memory_resources",
         "resource_chunks",
         "memory_tags",
+        "mental_models",
+        "entity_aliases",
         "active_keys",
     }
     assert admin_preview["items"] == 3  # mem_alice_team + obs_hop1 + obs_hop2
@@ -6352,11 +6356,13 @@ async def assert_v10_m2_erasure_preview_verify_and_audit_contract(
         "memory_resources",
         "resource_chunks",
         "memory_tags",
+        "mental_models",
+        "entity_aliases",
     ):
         assert admin_preview[key] == admin_erased[key], f"Mismatch on {key}"
     assert admin_preview["active_keys"] == admin_erased["destroyed_keys"] == 0
 
-    # Independent post-scan confirms strictly ZERO residue across all 19 keys
+    # Independent post-scan confirms strictly ZERO residue across all 21 keys
     post_admin_residue = await repo.verify_subject_erasure_residue(admin, None, "alice")
     expected_verify_keys = {
         "items",
@@ -6373,6 +6379,8 @@ async def assert_v10_m2_erasure_preview_verify_and_audit_contract(
         "memory_resources",
         "resource_chunks",
         "memory_tags",
+        "mental_models",
+        "entity_aliases",
         "active_subject_keys",
         "memory_vec",
         "memory_fts",
@@ -7538,6 +7546,302 @@ async def assert_v11_m1_resources_tags_grep_and_erasure_contract(
     await repo.cascade_erase_subject(bob, "team:v11", "bob")
 
 
+async def assert_v11_m2_evolution_mental_models_and_aliases_contract(
+    repo: StorageRepository, dim: int
+) -> None:
+    """Contract for 009 tables (mental_models, entity_aliases), temp valid_to & 21-table erasure."""
+    tenant_id = "tenant_v11_m2_erase"
+    now = datetime.now(UTC)
+    past_start = now - timedelta(days=5)
+    past_end = now - timedelta(days=1)
+    future_end = now + timedelta(days=7)
+
+    admin = RequestContext(
+        tenant_id=tenant_id, user_id="boss", agent_id="agent_boss", roles=["admin"]
+    )
+    alice = RequestContext(
+        tenant_id=tenant_id, user_id="alice", agent_id="agent_alice", roles=["member"]
+    )
+    bob = RequestContext(
+        tenant_id=tenant_id, user_id="bob", agent_id="agent_bob", roles=["member"]
+    )
+
+    await repo.ensure_space(
+        admin,
+        SpaceRecord(
+            id="team:evo",
+            tenant_id=tenant_id,
+            kind=SpaceKind.TEAM,
+            owner_id="boss",
+            default_visibility=Visibility.TEAM,
+        ),
+    )
+    for member in ("alice", "bob"):
+        await repo.grant_acl(
+            admin,
+            AclEntry(
+                id=f"acl_v11m2_{member}",
+                tenant_id=tenant_id,
+                space_id="team:evo",
+                resource_uri_prefix="mem://",
+                principal_id=member,
+                permission=AclPermission.WRITE,
+            ),
+        )
+
+    # 1. Temporary event valid_to expiration: expired exits default recall, visible on as_of
+    temp_expired = MemoryItem(
+        id="mem_v11m2_temp_exp",
+        tenant_id=tenant_id,
+        space_id="team:evo",
+        user_id="alice",
+        agent_id="agent_alice",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/evo/events/temp_exp.md",
+        text="临时发布冻结窗口 FreezeWindowExpired",
+        content_hash="h_temp_exp",
+        valid_from=past_start,
+        valid_to=past_end,
+        recorded_at=past_start,
+        mentioned_at=past_start,
+    )
+    temp_active = MemoryItem(
+        id="mem_v11m2_temp_act",
+        tenant_id=tenant_id,
+        space_id="team:evo",
+        user_id="alice",
+        agent_id="agent_alice",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/evo/events/temp_act.md",
+        text="当前有效维护窗口 FreezeWindowActive",
+        content_hash="h_temp_act",
+        valid_from=past_start,
+        valid_to=future_end,
+        recorded_at=past_start,
+        mentioned_at=past_start,
+    )
+    await repo.upsert_memory(alice, temp_expired, deterministic_embed(temp_expired.text, dim))
+    await repo.upsert_memory(alice, temp_active, deterministic_embed(temp_active.text, dim))
+
+    default_hits = await repo.hybrid_search(
+        alice, "team:evo", "FreezeWindow", deterministic_embed("FreezeWindow", dim), top_k=10
+    )
+    default_ids = {m.id for m in default_hits}
+    assert "mem_v11m2_temp_act" in default_ids
+    assert "mem_v11m2_temp_exp" not in default_ids
+
+    hist_hits = await repo.hybrid_search(
+        alice,
+        "team:evo",
+        "FreezeWindow",
+        deterministic_embed("FreezeWindow", dim),
+        as_of=past_start + timedelta(days=1),
+        top_k=10,
+    )
+    hist_ids = {m.id for m in hist_hits}
+    assert "mem_v11m2_temp_exp" in hist_ids
+    assert "mem_v11m2_temp_act" in hist_ids
+
+    # 2. Mental Models CRUD + SQL 4-tier ACL (admin cannot read/delete Alice's private page)
+    mm_priv = await repo.upsert_mental_model(
+        alice,
+        MentalModelRecord(
+            id="mm_priv_alice",
+            tenant_id=tenant_id,
+            space_id="team:evo",
+            slug="career-notes",
+            title="Alice Private Notes",
+            topic_query="career",
+            visibility=Visibility.PRIVATE,
+            owner_scope="user:alice",
+            user_id="alice",
+            agent_id="agent_alice",
+            uri_path="mem://private/alice/mental-models/career-notes.md",
+            summary_md="# Alice Private Notes\nPRIVATE_MM_SECRET",
+            source_memory_ids=["mem_v11m2_temp_act"],
+            evidence_count=1,
+            created_at=now,
+            updated_at=now,
+            refreshed_at=now,
+        ),
+    )
+    mm_team = await repo.upsert_mental_model(
+        admin,
+        MentalModelRecord(
+            id="mm_team_arch",
+            tenant_id=tenant_id,
+            space_id="team:evo",
+            slug="architecture",
+            title="Team Architecture",
+            topic_query="architecture",
+            visibility=Visibility.TEAM,
+            owner_scope="team",
+            user_id="boss",
+            agent_id="agent_boss",
+            uri_path="mem://team/evo/mental-models/architecture.md",
+            summary_md="# Team Architecture\nPG16 FORCE RLS",
+            source_memory_ids=["mem_v11m2_temp_act"],
+            evidence_count=1,
+            created_at=now,
+            updated_at=now,
+            refreshed_at=now,
+        ),
+    )
+    assert mm_priv.slug == "career-notes" and mm_team.slug == "architecture"
+    assert await repo.get_mental_model(alice, "team:evo", "career-notes") is not None
+    assert await repo.get_mental_model(admin, "team:evo", "career-notes") is None
+    assert await repo.get_mental_model(bob, "team:evo", "architecture") is not None
+    admin_mms = await repo.list_mental_models(admin, "team:evo")
+    assert [m.slug for m in admin_mms] == ["architecture"]
+    with pytest.raises(PermissionError):
+        await repo.delete_mental_model(admin, "team:evo", "career-notes")
+
+    # 3. Entity Aliases: strictly same-visibility-bucket resolution + 4-tier ACL
+    ent_team = await repo.upsert_entity(
+        admin,
+        EntityRecord(
+            id="ent_v11m2_pg",
+            tenant_id=tenant_id,
+            space_id="team:evo",
+            visibility=Visibility.TEAM,
+            user_id="boss",
+            agent_id="agent_boss",
+            uri_path="mem://team/evo/infra.md",
+            name="PostgreSQL",
+            canonical_name="postgresql",
+            entity_type="database",
+        ),
+    )
+    ent_priv = await repo.upsert_entity(
+        alice,
+        EntityRecord(
+            id="ent_v11m2_priv_pg",
+            tenant_id=tenant_id,
+            space_id="team:evo",
+            visibility=Visibility.PRIVATE,
+            user_id="alice",
+            agent_id="agent_alice",
+            uri_path="mem://private/alice/pg.md",
+            name="PrivatePG",
+            canonical_name="privatepg",
+            entity_type="database",
+        ),
+    )
+    alias_team = await repo.upsert_entity_alias(
+        admin,
+        EntityAliasRecord(
+            id="ealias_team_pg16",
+            tenant_id=tenant_id,
+            space_id="team:evo",
+            visibility=Visibility.TEAM,
+            owner_scope="team",
+            user_id="boss",
+            agent_id="agent_boss",
+            uri_path="mem://team/evo/infra.md",
+            entity_id=ent_team.id,
+            alias_name="PG16",
+            canonical_alias="pg16",
+        ),
+    )
+    alias_priv = await repo.upsert_entity_alias(
+        alice,
+        EntityAliasRecord(
+            id="ealias_priv_secret",
+            tenant_id=tenant_id,
+            space_id="team:evo",
+            visibility=Visibility.PRIVATE,
+            owner_scope="user:alice",
+            user_id="alice",
+            agent_id="agent_alice",
+            uri_path="mem://private/alice/pg.md",
+            entity_id=ent_priv.id,
+            alias_name="SecretDB",
+            canonical_alias="secretdb",
+        ),
+    )
+    assert alias_team.entity_id == ent_team.id and alias_priv.entity_id == ent_priv.id
+    resolved_team = await repo.resolve_entity_alias(
+        bob, "team:evo", Visibility.TEAM, "team", "pg16"
+    )
+    assert resolved_team is not None and resolved_team.id == ent_team.id
+    assert (
+        await repo.resolve_entity_alias(
+            alice, "team:evo", Visibility.PRIVATE, "user:alice", "pg16"
+        )
+        is None
+    )
+    admin_aliases = await repo.list_entity_aliases(admin, "team:evo")
+    assert {a.canonical_alias for a in admin_aliases} == {"pg16"}
+
+    # 4. find_observations_by_parent_memory & update_memory_attrs_and_text (revision logged)
+    obs = MemoryItem(
+        id="obs_v11m2_1",
+        tenant_id=tenant_id,
+        space_id="team:evo",
+        user_id="alice",
+        agent_id="agent_alice",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/evo/observations/obs_v11m2_1.md",
+        layer=MemoryLayer.L2_OBSERVATION,
+        fact_type=FactType.WORLD,
+        text="团队发布窗口观察初版",
+        summary_l0="发布窗口观察",
+        content_hash="h_obs_v11m2_1",
+        attrs={"parent_memory_ids": [temp_active.id], "bucket_scope": "team"},
+        proof_count=1,
+        confidence=0.85,
+    )
+    await repo.commit_dream_observation(
+        alice,
+        obs,
+        deterministic_embed(obs.text, dim),
+        bucket_scope="team",
+        expected_parent_versions={temp_active.id: temp_active.version},
+        parent_source_pairs=[],
+        supersede_existing_in_bucket=False,
+    )
+    linked_obs = await repo.find_observations_by_parent_memory(alice, "team:evo", temp_active.id)
+    assert [m.id for m in linked_obs] == [obs.id]
+
+    updated_obs = await repo.update_memory_attrs_and_text(
+        alice,
+        obs.id,
+        text="团队发布窗口观察修订版",
+        summary_l0="修订版观察",
+        embedding=deterministic_embed("团队发布窗口观察修订版", dim),
+        attrs_patch={"feedback_positive": 1, "feedback_weight": 1.15},
+        proof_count=2,
+        confidence=0.92,
+        reason="dream_refine",
+        actor_id="alice",
+        remove_parent_memory_id=temp_active.id,
+    )
+    assert updated_obs is not None
+    assert updated_obs.text == "团队发布窗口观察修订版"
+    assert updated_obs.version == obs.version + 1
+    assert updated_obs.proof_count == 2
+    assert updated_obs.attrs.get("feedback_positive") == 1
+    assert temp_active.id not in (updated_obs.attrs.get("parent_memory_ids") or [])
+    revs = await repo.get_revisions(alice, obs.id)
+    assert any(r.reason == "dream_refine" for r in revs)
+
+    # 5. 21-table preview, cascade_erase_subject, verify_subject_erasure_residue zero residue
+    preview = await repo.preview_subject_erasure(alice, "team:evo", "alice")
+    assert preview["mental_models"] == 1
+    assert preview["entity_aliases"] == 1
+    erased = await repo.cascade_erase_subject(alice, "team:evo", "alice")
+    assert erased["mental_models"] == 1
+    assert erased["entity_aliases"] == 1
+    residue = await repo.verify_subject_erasure_residue(alice, "team:evo", "alice")
+    assert residue["mental_models"] == 0
+    assert residue["entity_aliases"] == 0
+    assert sum(residue.values()) == 0, residue
+
+    # Cleanup remaining boss rows so SQLite 0-residue audit passes
+    await repo.cascade_erase_subject(admin, "team:evo", "boss")
+    await repo.cascade_erase_subject(bob, "team:evo", "bob")
+
+
 async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_bitemporal_and_hybrid_search(repo, dim)
     await assert_zero_acl_and_cross_tenant_leakage(repo, dim)
@@ -7555,3 +7859,4 @@ async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_v10_m2_erasure_preview_verify_and_audit_contract(repo, dim)
     await assert_v10_m3_quotas_and_usage_ledger_contract(repo, dim)
     await assert_v11_m1_resources_tags_grep_and_erasure_contract(repo, dim)
+    await assert_v11_m2_evolution_mental_models_and_aliases_contract(repo, dim)

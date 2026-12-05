@@ -46,6 +46,7 @@ from memohub.core.grep_service import execute_grep, validate_grep_pattern
 from memohub.core.guard import WriteGuard
 from memohub.core.kms import KmsProvider, build_kms_provider
 from memohub.core.llm_router import ModelRouter
+from memohub.core.mental_model_service import MentalModelService
 from memohub.core.metrics import MetricsRegistry
 from memohub.core.query_router import route_query
 from memohub.core.quota_cost import (
@@ -65,6 +66,7 @@ from memohub.core.recall_assembler import (
 )
 from memohub.core.rerank_client import RerankClient
 from memohub.core.resource_chunker import chunk_markdown_resource
+from memohub.core.retraction_service import RetractionService
 from memohub.core.slot_service import (
     _validate_subject_id,
     adapt_business_event,
@@ -94,6 +96,9 @@ from memohub.models import (
     ColdArchiveBlob,
     DreamRequest,
     DreamResponse,
+    EntityAliasCreateRequest,
+    EntityAliasListResponse,
+    EntityAliasRecord,
     EntityRecord,
     ErasureExecuteRequest,
     ErasureExecuteResponse,
@@ -105,8 +110,13 @@ from memohub.models import (
     GraphQueryResponse,
     GrepRequest,
     GrepResponse,
+    InsightsListResponse,
     LinkType,
     MdSyncResponse,
+    MemoryFeedbackRequest,
+    MemoryFeedbackResponse,
+    MemoryInvalidateRequest,
+    MemoryInvalidateResponse,
     MemoryItem,
     MemoryLayer,
     MemoryLink,
@@ -115,6 +125,10 @@ from memohub.models import (
     MemorySlot,
     MemorySource,
     MemoryStatus,
+    MentalModelCreateRequest,
+    MentalModelDeleteResponse,
+    MentalModelListResponse,
+    MentalModelRecord,
     PostScanVerificationResult,
     ProfileUpdateRequest,
     QuotaDimension,
@@ -134,6 +148,9 @@ from memohub.models import (
     ReviewKind,
     ReviewStatus,
     ReviewSubmitRequest,
+    SemanticForgetCandidate,
+    SemanticForgetRequest,
+    SemanticForgetResponse,
     SlotInvalidateRequest,
     SlotSchemaSpec,
     SlotUpsertRequest,
@@ -355,6 +372,8 @@ class MemoHubEngine:
             usage_recorder=self.record_model_usage,
             quota_enforcer=self._enforce_background_quota,
         )
+        self.retractions = RetractionService(repo, router, guard, cache=self.cache)
+        self.mental_models = MentalModelService(repo, router, guard, cache=self.cache)
         self.dream_worker = DreamWorker(
             cfg,
             repo,
@@ -365,6 +384,7 @@ class MemoHubEngine:
             lock=self.lock,
             usage_recorder=self.record_model_usage,
             quota_enforcer=self._enforce_background_quota,
+            mental_model_service=self.mental_models,
         )
 
     def _default_model_for_operation(self, operation: UsageOperation) -> str:
@@ -952,6 +972,12 @@ class MemoHubEngine:
         should_offload = (req.kind.strip().lower() == "tool_log") or (
             len(effective_text) > self.cfg.offload_threshold_chars
         )
+        if req.supporting_context and req.supporting_context.strip():
+            guarded_support = self.guard.inspect_and_redact(req.supporting_context.strip())
+            if guarded_support.trust_level != "untrusted":
+                source_metadata["supporting_context"] = guarded_support.sanitized_text.strip()
+        if req.speaker_role:
+            source_metadata["speaker_role"] = req.speaker_role
         if should_offload:
             ref_uri = build_ref_uri(
                 space_id,
@@ -2170,16 +2196,28 @@ class MemoHubEngine:
                 return False
             return True
 
-        if neighbors or intent_route.time_window_applied:
+        def _feedback_multiplier(item: MemoryItem) -> float:
+            raw_w = item.attrs.get("feedback_weight")
+            if isinstance(raw_w, (int, float)) and not isinstance(raw_w, bool):
+                return max(0.5, min(1.5, float(raw_w)))
+            return 1.0
+
+        has_feedback_weights = any(
+            abs(_feedback_multiplier(m) - 1.0) > 1e-6 for m in seed_items
+        ) or any(abs(_feedback_multiplier(m) - 1.0) > 1e-6 for m, _, _ in neighbors)
+
+        if neighbors or intent_route.time_window_applied or has_feedback_weights:
             scored: dict[str, tuple[float, MemoryItem]] = {}
             for rank, item in enumerate(seed_items, start=1):
-                base_score = 1.0 / (60.0 + rank)
+                base_score = (1.0 / (60.0 + rank)) * _feedback_multiplier(item)
                 if _in_parsed_window(item):
                     base_score += 0.008
                 scored[item.id] = (base_score, item)
             for rank, (neighbor_item, hop_dist, weight) in enumerate(neighbors, start=1):
                 hop_factor = 0.65 if hop_dist == 1 else 0.35
-                n_score = (hop_factor * float(weight)) / (60.0 + rank)
+                n_score = (
+                    (hop_factor * float(weight)) / (60.0 + rank)
+                ) * _feedback_multiplier(neighbor_item)
                 if _in_parsed_window(neighbor_item):
                     n_score += 0.004
                 existing = scored.get(neighbor_item.id)
@@ -3700,6 +3738,7 @@ class MemoHubEngine:
         counts = await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
         await self.cache.invalidate_subject(ctx.tenant_id, space_id, subject_id)
         await self.cache.invalidate_session_seen(ctx.tenant_id, space_id)
+        await self.cache.invalidate_space_mental_models(ctx.tenant_id, space_id)
         if (
             should_erase_md
             and not has_personal_in_tenant
@@ -4071,12 +4110,22 @@ class MemoHubEngine:
         space_id: str,
         req: SpaceConfigUpdateRequest,
     ) -> SpaceRecord:
-        """Update space-level review policy config (enforcing owner/admin/ADMIN-ACL)."""
+        """Update space-level review, extraction guide, ontology & profile template config."""
         patch: dict[str, Any] = {}
         if req.review_policy is not None:
             patch["review_policy"] = req.review_policy.value
         if req.review_require_self_approval is not None:
             patch["review_require_self_approval"] = bool(req.review_require_self_approval)
+        if req.extraction_guide is not None:
+            patch["extraction_guide"] = req.extraction_guide.strip()
+        if req.ontology is not None:
+            patch["ontology"] = req.ontology.model_dump(mode="json")
+        if req.profile_template is not None:
+            patch["profile_template"] = req.profile_template.model_dump(mode="json")
+        if req.conflict_invalidation_min_confidence is not None:
+            patch["conflict_invalidation_min_confidence"] = float(
+                req.conflict_invalidation_min_confidence
+            )
         if not patch:
             raise InvalidInputError("At least one space config field must be provided")
         updated = await self.repo.update_space_config(ctx, space_id, patch)
@@ -4599,3 +4648,286 @@ class MemoHubEngine:
                 await self.cache.invalidate_space(ctx.tenant_id, space_id)
                 await self._refresh_personal_projection_if_needed(ctx, space_id, rev.subject_id)
             return decided
+
+    async def invalidate_memory(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        memory_id: str,
+        req: MemoryInvalidateRequest | None = None,
+    ) -> MemoryInvalidateResponse:
+        """Invalidate a single active memory and cascade retraction into L2_observations."""
+        effective = req or MemoryInvalidateRequest()
+        target = await self.repo.get_memory(ctx, memory_id)
+        if target is None or target.space_id != space_id:
+            return MemoryInvalidateResponse(memory_id=memory_id, invalidated=False)
+        valid_to = _normalize_utc(effective.valid_to) if effective.valid_to else utc_now()
+        did_inv = await self.repo.invalidate_memory(
+            ctx, memory_id, valid_to=valid_to, reason=effective.reason or "manual_invalidate"
+        )
+        if not did_inv:
+            return MemoryInvalidateResponse(memory_id=memory_id, invalidated=False)
+        retracted_ids, recalculated_ids = await self.retractions.cascade_after_invalidation(
+            ctx, space_id, memory_id
+        )
+        await self.cache.invalidate_space(ctx.tenant_id, space_id)
+        await self.cache.invalidate_space_mental_models(ctx.tenant_id, space_id)
+        await self._refresh_personal_projection_if_needed(ctx, space_id, target.user_id)
+        return MemoryInvalidateResponse(
+            memory_id=memory_id,
+            invalidated=True,
+            retracted_observation_ids=retracted_ids,
+            recalculated_observation_ids=recalculated_ids,
+        )
+
+    async def record_memory_feedback(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        memory_id: str,
+        req: MemoryFeedbackRequest,
+    ) -> MemoryFeedbackResponse | None:
+        """Record positive/negative feedback on a memory (especially procedure SOPs) for ranking."""
+        existing = await self.repo.get_memory(ctx, memory_id)
+        if existing is None or existing.space_id != space_id:
+            return None
+        pos = int(existing.attrs.get("feedback_positive") or 0)
+        neg = int(existing.attrs.get("feedback_negative") or 0)
+        if req.signal == "positive":
+            pos += 1
+        else:
+            neg += 1
+        weight = round(max(0.5, min(1.5, 1.0 + 0.1 * (pos - neg))), 4)
+        updated = await self.repo.update_memory_attrs_and_text(
+            ctx,
+            memory_id,
+            attrs_patch={
+                "feedback_positive": pos,
+                "feedback_negative": neg,
+                "feedback_weight": weight,
+            },
+            reason=req.reason or f"feedback:{req.signal}",
+            actor_id=ctx.user_id,
+        )
+        if updated is None:
+            raise PermissionError(f"Write access denied for memory {memory_id!r}")
+        return MemoryFeedbackResponse(
+            memory_id=memory_id,
+            signal=req.signal,
+            feedback_positive=pos,
+            feedback_negative=neg,
+            feedback_weight=weight,
+        )
+
+    async def semantic_forget(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        req: SemanticForgetRequest,
+    ) -> SemanticForgetResponse:
+        """ACL-enforced semantic forget with mandatory dry_run=True default preview."""
+        await self.enforce_quota(ctx.tenant_id, check_qps=True)
+        q_vec = (await self.router.embed([req.query]))[0]
+        filters = RecallFilters(user_id=req.subject_id) if req.subject_id else None
+        matched = await self.repo.hybrid_search(
+            ctx,
+            space_id,
+            req.query,
+            q_vec,
+            top_k=req.limit,
+            uri_prefix=req.uri_prefix,
+            filters=filters,
+        )
+        # Keep only items the caller is authorized to mutate (never another user's private!)
+        eligible: list[MemoryItem] = []
+        for item in matched:
+            if item.visibility == Visibility.PRIVATE and item.user_id != ctx.user_id:
+                continue
+            if item.visibility == Visibility.AGENT and item.agent_id != ctx.agent_id:
+                continue
+            eligible.append(item)
+
+        candidates = [
+            SemanticForgetCandidate(
+                memory_id=m.id,
+                uri_path=m.uri_path,
+                visibility=m.visibility,
+                fact_type=m.fact_type,
+                summary_l0=m.summary_l0,
+                text=m.text,
+            )
+            for m in eligible
+        ]
+        affected_obs = await self.retractions.find_affected_observations(
+            ctx, space_id, [m.id for m in eligible]
+        )
+        affected_obs_ids = [o.id for o in affected_obs]
+
+        if req.dry_run:
+            return SemanticForgetResponse(
+                space_id=space_id,
+                dry_run=True,
+                matched_count=len(candidates),
+                forgotten_count=0,
+                candidates=candidates,
+                affected_observation_ids=affected_obs_ids,
+            )
+
+        now = utc_now()
+        forgotten_count = 0
+        all_retracted: list[str] = []
+        all_recalculated: list[str] = []
+        affected_subjects: set[str] = set()
+        for item in eligible:
+            did_inv = await self.repo.invalidate_memory(
+                ctx,
+                item.id,
+                valid_to=now,
+                reason=req.reason or "semantic_forget",
+            )
+            if not did_inv:
+                continue
+            forgotten_count += 1
+            affected_subjects.add(item.user_id)
+            ret_ids, rec_ids = await self.retractions.cascade_after_invalidation(
+                ctx, space_id, item.id
+            )
+            all_retracted.extend(ret_ids)
+            all_recalculated.extend(rec_ids)
+
+        if forgotten_count > 0:
+            await self.cache.invalidate_space(ctx.tenant_id, space_id)
+            await self.cache.invalidate_space_mental_models(ctx.tenant_id, space_id)
+            for subj in affected_subjects:
+                await self._refresh_personal_projection_if_needed(ctx, space_id, subj)
+
+        return SemanticForgetResponse(
+            space_id=space_id,
+            dry_run=False,
+            matched_count=len(candidates),
+            forgotten_count=forgotten_count,
+            candidates=candidates,
+            affected_observation_ids=affected_obs_ids,
+            retracted_observation_ids=list(dict.fromkeys(all_retracted)),
+            recalculated_observation_ids=list(dict.fromkeys(all_recalculated)),
+        )
+
+    async def list_insights(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        track: Literal["all", "observation", "procedure"] = "all",
+        visibility: Visibility | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> InsightsListResponse:
+        """Read-only same-bucket authorized listing of active L2_observation insights."""
+        items = await self.repo.list_by_uri(ctx, space_id, "mem://")
+        filtered: list[MemoryItem] = []
+        for m in items:
+            if m.layer != MemoryLayer.L2_OBSERVATION:
+                continue
+            if visibility is not None and m.visibility != visibility:
+                continue
+            item_track = m.attrs.get("track") or (
+                "procedure" if m.fact_type == FactType.PROCEDURE else "observation"
+            )
+            if track != "all" and item_track != track:
+                continue
+            filtered.append(m)
+        filtered.sort(key=lambda m: (_normalize_utc(m.recorded_at), m.id), reverse=True)
+        total = len(filtered)
+        safe_offset = max(0, int(offset))
+        safe_limit = max(1, min(200, int(limit)))
+        return InsightsListResponse(
+            space_id=space_id,
+            insights=filtered[safe_offset : safe_offset + safe_limit],
+            total=total,
+            limit=safe_limit,
+            offset=safe_offset,
+        )
+
+    async def create_mental_model(
+        self, ctx: RequestContext, space_id: str, req: MentalModelCreateRequest
+    ) -> MentalModelRecord:
+        await self.enforce_quota(ctx.tenant_id, check_qps=True)
+        return await self.mental_models.create_or_update(ctx, space_id, req)
+
+    async def get_mental_model(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        slug: str,
+        *,
+        visibility: Visibility | None = None,
+    ) -> MentalModelRecord | None:
+        return await self.mental_models.get(ctx, space_id, slug, visibility=visibility)
+
+    async def list_mental_models(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        visibility: Visibility | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> MentalModelListResponse:
+        models = await self.mental_models.list_models(
+            ctx, space_id, visibility=visibility, limit=limit, offset=offset
+        )
+        return MentalModelListResponse(space_id=space_id, mental_models=models)
+
+    async def refresh_mental_model(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        slug: str,
+        *,
+        visibility: Visibility | None = None,
+        top_k: int = 12,
+    ) -> MentalModelRecord | None:
+        await self.enforce_quota(ctx.tenant_id, check_qps=True)
+        return await self.mental_models.refresh(
+            ctx, space_id, slug, visibility=visibility, top_k=top_k
+        )
+
+    async def delete_mental_model(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        slug: str,
+        *,
+        visibility: Visibility | None = None,
+    ) -> MentalModelDeleteResponse:
+        deleted = await self.mental_models.delete(ctx, space_id, slug, visibility=visibility)
+        return MentalModelDeleteResponse(space_id=space_id, slug=slug, deleted=deleted)
+
+    async def create_entity_alias(
+        self, ctx: RequestContext, space_id: str, req: EntityAliasCreateRequest
+    ) -> EntityAliasRecord:
+        """Register an entity alias strictly inside the target entity's visibility bucket."""
+        ents, _, _ = await self.repo.query_graph(ctx, space_id, hops=0, limit=500)
+        target = next((e for e in ents if e.id == req.entity_id), None)
+        if target is None:
+            raise InvalidInputError(f"Authorized entity {req.entity_id!r} not found in space")
+        return await self.repo.upsert_entity_alias(
+            ctx,
+            EntityAliasRecord(
+                tenant_id=ctx.tenant_id,
+                space_id=space_id,
+                visibility=target.visibility,
+                owner_scope=target.owner_scope,
+                user_id=target.user_id,
+                agent_id=target.agent_id,
+                uri_path=target.uri_path,
+                entity_id=target.id,
+                alias_name=req.alias_name.strip(),
+            ),
+        )
+
+    async def list_entity_aliases(
+        self, ctx: RequestContext, space_id: str, *, entity_id: str | None = None
+    ) -> EntityAliasListResponse:
+        aliases = await self.repo.list_entity_aliases(ctx, space_id, entity_id=entity_id)
+        return EntityAliasListResponse(space_id=space_id, aliases=aliases)

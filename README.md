@@ -1,8 +1,44 @@
 # MemoHub — 统一可治理记忆中台（v1.0.0）
 
+[![Release](https://img.shields.io/badge/release-v1.0.0-14b8a6?style=flat-square)](https://github.com/Frank-zhu2000/memohub/releases/tag/v1.0.0)
+[![License](https://img.shields.io/badge/license-Apache--2.0-2563eb?style=flat-square)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat-square)](pyproject.toml)
+[![Eval Q1–Q16](https://img.shields.io/badge/eval_Q1--Q16-128%2F128_PASS-10b981?style=flat-square)](docs/reports/v1.0-eval-and-release-report.md)
+[![OpenSpec](https://img.shields.io/badge/OpenSpec-18%2F18_strict-0f766e?style=flat-square)](openspec/specs/)
+[![Showcase](https://img.shields.io/badge/Showcase_%26_Interactive_Arch-GitHub_Pages-0ea5e9?style=flat-square)](https://frank-zhu2000.github.io/memohub/)
+
 > 同核双模（Personal 嵌入式 SQLite ↔ Team/Infra PostgreSQL 单栈）·「1 厚内核 + 4 薄壳（含 `/console` 零构建 Web 治理控制台）」互补接入 · DB 唯一真相源 + `mem://` 可读投影 · Redis 热缓存/分布式锁 + KMS 信封加密与 S3/MinIO 密文冷归档 · 可验证被遗忘权与 `HMAC-SHA256` `DeletionCertificate` · 四维实时租户配额与五类成本台账 + `/metrics` + 零外部 subchart Helm Chart · 128 题 `Q1–Q16` 与独立 Fixed Judge 评测。
 >
-> 完整规范与交付文档：[OpenAPI 3.1 规范](docs/openapi.json) · [v1.0.0 评测与发版报告](docs/reports/v1.0-eval-and-release-report.md) · [v0.3.0 评测与发版报告](docs/reports/v0.3-eval-and-release-report.md) · [v0.2.0 评测与发版报告](docs/reports/v0.2-eval-and-release-report.md) · [MVP v0.1 Pilot 与评测报告](docs/reports/mvp-v0.1-pilot-and-eval-report.md) · [统一记忆中台架构设计](../design/统一记忆中台架构设计与MVP初稿计划.md) · [架构图 SVG](../design/unified-memory-platform-v2.svg)
+> **在线展示页与交互架构图**：[MemoHub 官网展示页](https://frank-zhu2000.github.io/memohub/) · [系统全景交互架构图](https://frank-zhu2000.github.io/memohub/diagrams/memohub-architecture.html) · [核心记忆与治理数据流图](https://frank-zhu2000.github.io/memohub/diagrams/memohub-dataflow.html)
+>
+> **完整规范与交付文档**：[OpenAPI 3.1 规范](docs/openapi.json) · [v1.0.0 评测与发版报告](docs/reports/v1.0-eval-and-release-report.md) · [v0.3.0 评测与发版报告](docs/reports/v0.3-eval-and-release-report.md) · [v0.2.0 评测与发版报告](docs/reports/v0.2-eval-and-release-report.md) · [MVP v0.1 Pilot 与评测报告](docs/reports/mvp-v0.1-pilot-and-eval-report.md)
+
+## 系统架构全景（Archify 源码实证）
+
+<p align="center">
+  <a href="https://frank-zhu2000.github.io/memohub/diagrams/memohub-architecture.html">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="site/assets/memohub-architecture-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="site/assets/memohub-architecture-light.svg">
+      <img alt="MemoHub v1.0.0 系统全景架构图" src="site/assets/memohub-architecture-light.svg" width="100%">
+    </picture>
+  </a>
+</p>
+
+<details>
+<summary>展开查看：核心写入、混合检索、冷归档与被遗忘权（RTBF）治理数据流图</summary>
+
+<p align="center">
+  <a href="https://frank-zhu2000.github.io/memohub/diagrams/memohub-dataflow.html">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="site/assets/memohub-dataflow-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="site/assets/memohub-dataflow-light.svg">
+      <img alt="MemoHub v1.0.0 核心记忆流转与可验证治理链路" src="site/assets/memohub-dataflow-light.svg" width="100%">
+    </picture>
+  </a>
+</p>
+
+</details>
 
 ## v1.0.0 企业级能力总览（M1 – M4）
 

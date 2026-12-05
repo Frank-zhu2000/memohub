@@ -7,11 +7,11 @@
 ## Requirements
 
 ### Requirement: memohub CLI 运维入口与脱敏诊断
-系统 SHALL 提供 `memohub` CLI，包含 `up`、`proxy`（默认 `127.0.0.1:8767`）、`dream`（纯 HTTP 触发 `/dream`）、`archive`（纯 HTTP 触发 `/archive`）、`doctor`（检查依赖与配置就绪并自动脱敏 DSN、Redis URL 与 KMS/S3 凭据，严禁回显明文密钥）、`eval`（双语评测 JSON 报告）与 `openapi`（导出 OpenAPI JSON）。
+系统 SHALL 提供 `memohub` CLI，包含 `up`、`proxy`（默认 `127.0.0.1:8767`）、`dream`（纯 HTTP 触发 `/dream`）、`archive`（纯 HTTP 触发 `/archive`）、`doctor`（检查依赖与配置就绪并自动脱敏 DSN、Redis URL、KMS/S3 与证书签名密钥，严禁回显明文密钥）、`eval`（双语评测 JSON 报告）与 `openapi`（导出 OpenAPI JSON）。
 
 #### Scenario: doctor 与 DSN 脱敏不泄露任何明文凭据
-- **WHEN** 配置含密码的 PostgreSQL DSN、Redis URL、S3 Secret Key、KMS Master Key 与 API Key 后执行 `memohub doctor --json`
-- **THEN** 输出 JSON MUST 仅包含布尔就绪状态与脱敏后的连接串（`***`），绝不包含明文密钥或密码
+- **WHEN** 配置含密码的 PostgreSQL DSN、Redis URL、S3 Secret Key、KMS Master Key、Erasure Cert Signing Key 与 API Key 后执行 `memohub doctor --json`
+- **THEN** 输出 JSON MUST 仅包含布尔就绪状态（含 `erasure_cert_signing_configured`）与脱敏后的连接串（`***`），绝不包含明文密钥或密码
 
 #### Scenario: memohub proxy 子命令校验上游白名单并支持自检模式
 - **WHEN** 执行 `memohub proxy --check-only`（合法白名单配置与非法非白名单配置分别测试）

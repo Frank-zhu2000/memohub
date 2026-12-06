@@ -26,6 +26,8 @@ from memohub.models import (
     AttachmentParseStatus,
     AttachmentRecord,
     ColdArchiveBlob,
+    ConnectorKind,
+    ConnectorStatus,
     EntityAliasRecord,
     EntityRecord,
     ErasureRequestRecord,
@@ -57,6 +59,9 @@ from memohub.models import (
     SpaceRecord,
     SubjectKeyRecord,
     SubjectKeyStatus,
+    SyncConnectorRecord,
+    SyncCursorRecord,
+    SyncCursorStatus,
     TagCountItem,
     TenantQuotaRecord,
     TenantResourceUsage,
@@ -86,6 +91,7 @@ from memohub.storage.base import (
     normalize_restricted_uri_bucket,
     recall_filters_are_empty,
     validate_attachment_write_preconditions,
+    validate_connector_write_preconditions,
     validate_resource_write_preconditions,
     validate_slot_write_preconditions,
 )
@@ -1077,6 +1083,60 @@ def _row_to_attachment(row: sqlite3.Row) -> AttachmentRecord:
         created_at=_parse_dt(row["created_at"]) or utc_now(),
         updated_at=_parse_dt(row["updated_at"]) or utc_now(),
         deleted_at=_parse_dt(row["deleted_at"]),
+    )
+
+
+def _row_to_sync_connector(row: sqlite3.Row) -> SyncConnectorRecord:
+    keys = set(row.keys())
+    raw_cfg = json.loads(row["config_json"] or "{}")
+    config = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+    cursor_count = (
+        int(row["cursor_count"])
+        if "cursor_count" in keys and row["cursor_count"] is not None
+        else 0
+    )
+    return SyncConnectorRecord(
+        id=str(row["id"]),
+        tenant_id=str(row["tenant_id"]),
+        space_id=str(row["space_id"]),
+        subject_id=str(row["subject_id"]),
+        agent_id=str(row["agent_id"] or "default"),
+        kind=ConnectorKind(str(row["kind"])),
+        name=str(row["name"]),
+        visibility=Visibility(str(row["visibility"])),
+        uri_path=str(row["uri_path"] or "mem://connectors/"),
+        credential_ref=row["credential_ref"],
+        config=config,
+        status=ConnectorStatus(str(row["status"] or "active")),
+        last_sync_at=_parse_dt(row["last_sync_at"]),
+        last_error=row["last_error"],
+        cursor_count=cursor_count,
+        created_by=str(row["created_by"] or ""),
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
+        updated_at=_parse_dt(row["updated_at"]) or utc_now(),
+    )
+
+
+def _row_to_sync_cursor(row: sqlite3.Row) -> SyncCursorRecord:
+    raw_meta = json.loads(row["metadata_json"] or "{}")
+    metadata = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+    return SyncCursorRecord(
+        id=str(row["id"]),
+        tenant_id=str(row["tenant_id"]),
+        connector_id=str(row["connector_id"]),
+        space_id=str(row["space_id"]),
+        subject_id=str(row["subject_id"]),
+        external_id=str(row["external_id"]),
+        external_etag=str(row["external_etag"] or ""),
+        content_sha256=str(row["content_sha256"] or ""),
+        resource_id=row["resource_id"],
+        attachment_id=row["attachment_id"],
+        source_id=row["source_id"],
+        uri_path=str(row["uri_path"] or ""),
+        status=SyncCursorStatus(str(row["status"] or "active")),
+        last_synced_at=_parse_dt(row["last_synced_at"]) or utc_now(),
+        tombstoned_at=_parse_dt(row["tombstoned_at"]),
+        metadata=metadata,
     )
 
 
@@ -2788,6 +2848,33 @@ class SqliteRepository(StorageRepository):
                     """,
                     subject_params,
                 )
+                cursors_filter = build_erase_space_filter(
+                    "sync_cursors", space_id, exclude_personal=exclude_personal, pg=False
+                )
+                connectors_filter = build_erase_space_filter(
+                    "sync_connectors", space_id, exclude_personal=exclude_personal, pg=False
+                )
+                cursors_cur = conn.execute(
+                    f"""
+                    DELETE FROM sync_cursors
+                    WHERE tenant_id = ?{cursors_filter}
+                      AND (
+                          subject_id = ?
+                          OR connector_id IN (
+                              SELECT id FROM sync_connectors
+                              WHERE tenant_id = ? AND subject_id = ?{connectors_filter}
+                          )
+                      )
+                    """,
+                    [*space_scope_params, subject_id, *subject_params],
+                )
+                connectors_cur = conn.execute(
+                    f"""
+                    DELETE FROM sync_connectors
+                    WHERE tenant_id = ? AND subject_id = ?{connectors_filter}
+                    """,
+                    subject_params,
+                )
                 rem_blobs_row = conn.execute(
                     """
                     SELECT (
@@ -2840,6 +2927,8 @@ class SqliteRepository(StorageRepository):
                     "entity_aliases": aliases_cur.rowcount,
                     "scoped_api_keys": scoped_keys_cur.rowcount,
                     "memory_attachments": attachments_cur.rowcount,
+                    "sync_cursors": cursors_cur.rowcount,
+                    "sync_connectors": connectors_cur.rowcount,
                     "destroyed_keys": destroyed_keys,
                 }
 
@@ -6356,6 +6445,34 @@ class SqliteRepository(StorageRepository):
             int(attachments_row["enc_cnt"] or 0) if attachments_row is not None else 0
         )
 
+        cursors_filter = build_erase_space_filter(
+            "sync_cursors", space_id, exclude_personal=exclude_personal, pg=False
+        )
+        connectors_filter = build_erase_space_filter(
+            "sync_connectors", space_id, exclude_personal=exclude_personal, pg=False
+        )
+        cursors_row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM sync_cursors
+            WHERE tenant_id = ?{cursors_filter}
+              AND (
+                  subject_id = ?
+                  OR connector_id IN (
+                      SELECT id FROM sync_connectors
+                      WHERE tenant_id = ? AND subject_id = ?{connectors_filter}
+                  )
+              )
+            """,
+            [*space_scope_params, subject_id, *subject_params],
+        ).fetchone()
+        connectors_row = conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM sync_connectors
+            WHERE tenant_id = ? AND subject_id = ?{connectors_filter}
+            """,
+            subject_params,
+        ).fetchone()
+
         archive_blobs_count = int(blobs_row["cnt"]) if blobs_row is not None else 0
         total_blobs_row = conn.execute(
             """
@@ -6408,6 +6525,8 @@ class SqliteRepository(StorageRepository):
             "entity_aliases": int(aliases_row["cnt"]) if aliases_row is not None else 0,
             "scoped_api_keys": int(scoped_keys_row["cnt"]) if scoped_keys_row is not None else 0,
             "memory_attachments": attachments_count,
+            "sync_cursors": int(cursors_row["cnt"]) if cursors_row is not None else 0,
+            "sync_connectors": int(connectors_row["cnt"]) if connectors_row is not None else 0,
         }
         if include_orphans:
             vec_filter = build_erase_space_filter(
@@ -8870,3 +8989,578 @@ class SqliteRepository(StorageRepository):
                 params,
             ).fetchall()
             return [_row_to_attachment(r) for r in rows]
+
+    async def upsert_sync_connector(
+        self, ctx: RequestContext, connector: SyncConnectorRecord
+    ) -> SyncConnectorRecord:
+        validate_connector_write_preconditions(ctx, connector)
+        kind_val = ConnectorKind(connector.kind).value
+        vis_val = Visibility(connector.visibility).value
+        status_val = ConnectorStatus(connector.status).value
+        config_json = json.dumps(connector.config, ensure_ascii=False)
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                space_row = self._fetch_space_write_row(conn, ctx, connector.space_id)
+                if not eval_space_write_access(ctx, connector.space_id, space_row):
+                    raise PermissionError(f"Write access denied for space '{connector.space_id}'")
+                if connector.visibility == Visibility.TEAM and not eval_acl_manage_access(
+                    ctx, connector.space_id, space_row
+                ):
+                    raise PermissionError(
+                        "Only space owner or tenant admin may create or update "
+                        "a team-visible connector"
+                    )
+                if connector.visibility == Visibility.RESTRICTED:
+                    self._assert_restricted_slot_writable(
+                        conn, ctx, connector.space_id, connector.uri_path
+                    )
+
+                existing = conn.execute(
+                    """
+                    SELECT id, subject_id, agent_id, visibility, uri_path
+                    FROM sync_connectors
+                    WHERE tenant_id = ? AND space_id = ? AND kind = ? AND name = ?
+                    LIMIT 1
+                    """,
+                    (ctx.tenant_id, connector.space_id, kind_val, connector.name),
+                ).fetchone()
+
+                if existing is not None:
+                    ex_vis = str(existing["visibility"])
+                    if ex_vis == Visibility.PRIVATE.value and (
+                        str(existing["subject_id"]) != ctx.user_id
+                    ):
+                        raise PermissionError("Cannot modify another user's private connector")
+                    if ex_vis == Visibility.AGENT.value and (
+                        str(existing["agent_id"]) != ctx.agent_id
+                    ):
+                        raise PermissionError("Cannot modify another agent's connector")
+                    if ex_vis == Visibility.TEAM.value and not eval_acl_manage_access(
+                        ctx, connector.space_id, space_row
+                    ):
+                        raise PermissionError(
+                            "Only space owner or tenant admin may modify a team-visible connector"
+                        )
+                    if ex_vis == Visibility.RESTRICTED.value and not (
+                        connector.visibility == Visibility.RESTRICTED
+                        and str(existing["uri_path"]) == connector.uri_path
+                    ):
+                        self._assert_restricted_slot_writable(
+                            conn, ctx, connector.space_id, str(existing["uri_path"])
+                        )
+                    target_id = str(existing["id"])
+                    conn.execute(
+                        """
+                        UPDATE sync_connectors
+                        SET subject_id = ?,
+                            agent_id = ?,
+                            visibility = ?,
+                            uri_path = ?,
+                            credential_ref = ?,
+                            config_json = ?,
+                            status = ?,
+                            last_sync_at = COALESCE(?, last_sync_at),
+                            last_error = ?,
+                            updated_at = ?
+                        WHERE tenant_id = ? AND id = ?
+                        """,
+                        (
+                            connector.subject_id,
+                            connector.agent_id,
+                            vis_val,
+                            connector.uri_path,
+                            connector.credential_ref,
+                            config_json,
+                            status_val,
+                            _iso(connector.last_sync_at),
+                            connector.last_error,
+                            _iso(utc_now()),
+                            ctx.tenant_id,
+                            target_id,
+                        ),
+                    )
+                else:
+                    pk_row = conn.execute(
+                        "SELECT tenant_id FROM sync_connectors WHERE id = ? LIMIT 1",
+                        (connector.id,),
+                    ).fetchone()
+                    if pk_row is not None:
+                        if str(pk_row["tenant_id"]) != ctx.tenant_id:
+                            raise PermissionError("Cross-tenant connector overwrite denied")
+                        raise ConflictError(f"Sync connector {connector.id!r} already exists")
+                    target_id = connector.id
+                    conn.execute(
+                        """
+                        INSERT INTO sync_connectors (
+                            id, tenant_id, space_id, subject_id, agent_id, kind, name,
+                            visibility, uri_path, credential_ref, config_json, status,
+                            last_sync_at, last_error, created_by, created_at, updated_at
+                        ) VALUES (
+                            ?, ?, ?, ?, ?, ?, ?,
+                            ?, ?, ?, ?, ?,
+                            ?, ?, ?, ?, ?
+                        )
+                        """,
+                        (
+                            target_id,
+                            ctx.tenant_id,
+                            connector.space_id,
+                            connector.subject_id,
+                            connector.agent_id,
+                            kind_val,
+                            connector.name,
+                            vis_val,
+                            connector.uri_path,
+                            connector.credential_ref,
+                            config_json,
+                            status_val,
+                            _iso(connector.last_sync_at),
+                            connector.last_error,
+                            connector.created_by or ctx.user_id,
+                            _iso(connector.created_at),
+                            _iso(connector.updated_at),
+                        ),
+                    )
+
+                stored = conn.execute(
+                    """
+                    SELECT sc.*, (
+                        SELECT COUNT(*) FROM sync_cursors c
+                        WHERE c.tenant_id = sc.tenant_id
+                          AND c.connector_id = sc.id
+                          AND c.status = 'active'
+                    ) AS cursor_count
+                    FROM sync_connectors sc
+                    WHERE sc.tenant_id = ? AND sc.id = ?
+                    LIMIT 1
+                    """,
+                    (ctx.tenant_id, target_id),
+                ).fetchone()
+                assert stored is not None
+                return _row_to_sync_connector(stored)
+
+    async def get_sync_connector(
+        self, ctx: RequestContext, connector_id: str
+    ) -> SyncConnectorRecord | None:
+        acl_sql, acl_params = _scoped_acl_clause(ctx, "sc")
+        with self._read_conn() as conn:
+            row = conn.execute(
+                f"""
+                SELECT sc.*, (
+                    SELECT COUNT(*) FROM sync_cursors c
+                    WHERE c.tenant_id = sc.tenant_id
+                      AND c.connector_id = sc.id
+                      AND c.status = 'active'
+                ) AS cursor_count
+                FROM sync_connectors sc
+                WHERE sc.tenant_id = ? AND sc.id = ?
+                  AND {acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, connector_id, *acl_params],
+            ).fetchone()
+            return _row_to_sync_connector(row) if row is not None else None
+
+    async def list_sync_connectors(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        kind: ConnectorKind | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[SyncConnectorRecord], int]:
+        if limit <= 0:
+            return [], 0
+        safe_offset = max(0, offset)
+        acl_sql, acl_params = _scoped_acl_clause(ctx, "sc")
+        clauses = ["sc.tenant_id = ?", "sc.space_id = ?", acl_sql]
+        params: list[Any] = [ctx.tenant_id, space_id, *acl_params]
+        if kind is not None:
+            clauses.append("sc.kind = ?")
+            params.append(ConnectorKind(kind).value)
+        where_sql = " AND ".join(clauses)
+        with self._read_tx() as conn:
+            total_row = conn.execute(
+                f"SELECT COUNT(*) AS total FROM sync_connectors sc WHERE {where_sql}",
+                params,
+            ).fetchone()
+            total = int(total_row["total"]) if total_row is not None else 0
+            rows = conn.execute(
+                f"""
+                SELECT sc.*, (
+                    SELECT COUNT(*) FROM sync_cursors c
+                    WHERE c.tenant_id = sc.tenant_id
+                      AND c.connector_id = sc.id
+                      AND c.status = 'active'
+                ) AS cursor_count
+                FROM sync_connectors sc
+                WHERE {where_sql}
+                ORDER BY sc.created_at DESC, sc.id DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, safe_offset],
+            ).fetchall()
+            return [_row_to_sync_connector(r) for r in rows], total
+
+    async def delete_sync_connector(
+        self, ctx: RequestContext, connector_id: str
+    ) -> bool:
+        write_acl_sql, write_acl_params = _scoped_acl_clause(ctx, "sc", write=True)
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                existing = conn.execute(
+                    """
+                    SELECT id, space_id FROM sync_connectors
+                    WHERE tenant_id = ? AND id = ?
+                    LIMIT 1
+                    """,
+                    (ctx.tenant_id, connector_id),
+                ).fetchone()
+                if existing is None:
+                    return False
+                space_row = conn.execute(
+                    "SELECT kind, owner_id FROM spaces WHERE tenant_id = ? AND id = ? LIMIT 1",
+                    (ctx.tenant_id, str(existing["space_id"])),
+                ).fetchone()
+                if (
+                    space_row is not None
+                    and space_row["kind"] == SpaceKind.PERSONAL.value
+                    and space_row["owner_id"] != ctx.user_id
+                ):
+                    raise PermissionError(
+                        "Cannot delete connector in another user's personal space"
+                    )
+                authorized = conn.execute(
+                    f"""
+                    SELECT 1 FROM sync_connectors sc
+                    WHERE sc.tenant_id = ? AND sc.id = ?
+                      AND {write_acl_sql}
+                    LIMIT 1
+                    """,
+                    [ctx.tenant_id, connector_id, *write_acl_params],
+                ).fetchone()
+                if authorized is None:
+                    raise PermissionError("Write ACL denied for connector deletion")
+                conn.execute(
+                    "DELETE FROM sync_cursors WHERE tenant_id = ? AND connector_id = ?",
+                    (ctx.tenant_id, connector_id),
+                )
+                cur = conn.execute(
+                    "DELETE FROM sync_connectors WHERE tenant_id = ? AND id = ?",
+                    (ctx.tenant_id, connector_id),
+                )
+                return cur.rowcount > 0
+
+    async def upsert_sync_cursor(
+        self, ctx: RequestContext, cursor: SyncCursorRecord
+    ) -> SyncCursorRecord:
+        if cursor.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant cursor write denied")
+        if not cursor.external_id or not cursor.external_id.strip():
+            raise InvalidInputError("Cursor external_id must not be empty")
+        write_acl_sql, write_acl_params = _scoped_acl_clause(ctx, "sc", write=True)
+        meta_json = json.dumps(cursor.metadata, ensure_ascii=False)
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                parent = conn.execute(
+                    """
+                    SELECT id, space_id, subject_id FROM sync_connectors
+                    WHERE tenant_id = ? AND id = ?
+                    LIMIT 1
+                    """,
+                    (ctx.tenant_id, cursor.connector_id),
+                ).fetchone()
+                if parent is None:
+                    raise InvalidInputError(f"Sync connector {cursor.connector_id!r} not found")
+                parent_space_id = str(parent["space_id"])
+                space_row = conn.execute(
+                    "SELECT kind, owner_id FROM spaces WHERE tenant_id = ? AND id = ? LIMIT 1",
+                    (ctx.tenant_id, parent_space_id),
+                ).fetchone()
+                if (
+                    space_row is not None
+                    and space_row["kind"] == SpaceKind.PERSONAL.value
+                    and space_row["owner_id"] != ctx.user_id
+                ):
+                    raise PermissionError(
+                        "Cannot update cursor in another user's personal space"
+                    )
+                authorized = conn.execute(
+                    f"""
+                    SELECT 1 FROM sync_connectors sc
+                    WHERE sc.tenant_id = ? AND sc.id = ?
+                      AND {write_acl_sql}
+                    LIMIT 1
+                    """,
+                    [ctx.tenant_id, cursor.connector_id, *write_acl_params],
+                ).fetchone()
+                if authorized is None:
+                    raise PermissionError("Write ACL denied for parent sync connector")
+                if parent_space_id != cursor.space_id:
+                    raise InvalidInputError(
+                        f"Cursor space_id {cursor.space_id!r} does not match "
+                        f"connector space_id {parent_space_id!r}"
+                    )
+
+                eff_subject = cursor.subject_id or str(parent["subject_id"])
+                now_iso = _iso(utc_now())
+                synced_iso = _iso(cursor.last_synced_at)
+                existing_cur = conn.execute(
+                    """
+                    SELECT id FROM sync_cursors
+                    WHERE tenant_id = ? AND connector_id = ? AND external_id = ?
+                    LIMIT 1
+                    """,
+                    (ctx.tenant_id, cursor.connector_id, cursor.external_id),
+                ).fetchone()
+                if existing_cur is not None:
+                    target_id = str(existing_cur["id"])
+                    conn.execute(
+                        """
+                        UPDATE sync_cursors
+                        SET space_id = ?,
+                            subject_id = ?,
+                            external_etag = ?,
+                            content_sha256 = ?,
+                            resource_id = ?,
+                            attachment_id = ?,
+                            source_id = ?,
+                            uri_path = ?,
+                            status = 'active',
+                            last_synced_at = ?,
+                            tombstoned_at = NULL,
+                            metadata_json = ?
+                        WHERE tenant_id = ? AND id = ?
+                        """,
+                        (
+                            parent_space_id,
+                            eff_subject,
+                            cursor.external_etag,
+                            cursor.content_sha256,
+                            cursor.resource_id,
+                            cursor.attachment_id,
+                            cursor.source_id,
+                            cursor.uri_path,
+                            synced_iso,
+                            meta_json,
+                            ctx.tenant_id,
+                            target_id,
+                        ),
+                    )
+                else:
+                    pk_row = conn.execute(
+                        "SELECT tenant_id FROM sync_cursors WHERE id = ? LIMIT 1",
+                        (cursor.id,),
+                    ).fetchone()
+                    if pk_row is not None:
+                        if str(pk_row["tenant_id"]) != ctx.tenant_id:
+                            raise PermissionError("Cross-tenant cursor overwrite denied")
+                        raise ConflictError(f"Sync cursor {cursor.id!r} already exists")
+                    target_id = cursor.id
+                    conn.execute(
+                        """
+                        INSERT INTO sync_cursors (
+                            id, tenant_id, connector_id, space_id, subject_id,
+                            external_id, external_etag, content_sha256,
+                            resource_id, attachment_id, source_id, uri_path,
+                            status, last_synced_at, tombstoned_at, metadata_json
+                        ) VALUES (
+                            ?, ?, ?, ?, ?,
+                            ?, ?, ?,
+                            ?, ?, ?, ?,
+                            'active', ?, NULL, ?
+                        )
+                        """,
+                        (
+                            target_id,
+                            ctx.tenant_id,
+                            cursor.connector_id,
+                            parent_space_id,
+                            eff_subject,
+                            cursor.external_id,
+                            cursor.external_etag,
+                            cursor.content_sha256,
+                            cursor.resource_id,
+                            cursor.attachment_id,
+                            cursor.source_id,
+                            cursor.uri_path,
+                            synced_iso,
+                            meta_json,
+                        ),
+                    )
+                conn.execute(
+                    """
+                    UPDATE sync_connectors
+                    SET last_sync_at = ?, updated_at = ?
+                    WHERE tenant_id = ? AND id = ?
+                    """,
+                    (now_iso, now_iso, ctx.tenant_id, cursor.connector_id),
+                )
+                stored = conn.execute(
+                    "SELECT * FROM sync_cursors WHERE tenant_id = ? AND id = ? LIMIT 1",
+                    (ctx.tenant_id, target_id),
+                ).fetchone()
+                assert stored is not None
+                return _row_to_sync_cursor(stored)
+
+    async def list_sync_cursors(
+        self,
+        ctx: RequestContext,
+        connector_id: str,
+        *,
+        status: SyncCursorStatus | None = None,
+        limit: int = 500,
+        offset: int = 0,
+    ) -> tuple[list[SyncCursorRecord], int]:
+        if limit <= 0:
+            return [], 0
+        safe_offset = max(0, offset)
+        acl_sql, acl_params = _scoped_acl_clause(ctx, "sc")
+        with self._read_tx() as conn:
+            visible = conn.execute(
+                f"""
+                SELECT 1 FROM sync_connectors sc
+                WHERE sc.tenant_id = ? AND sc.id = ?
+                  AND {acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, connector_id, *acl_params],
+            ).fetchone()
+            if visible is None:
+                return [], 0
+            clauses = ["c.tenant_id = ?", "c.connector_id = ?"]
+            params: list[Any] = [ctx.tenant_id, connector_id]
+            if status is not None:
+                clauses.append("c.status = ?")
+                params.append(SyncCursorStatus(status).value)
+            where_sql = " AND ".join(clauses)
+            total_row = conn.execute(
+                f"SELECT COUNT(*) AS total FROM sync_cursors c WHERE {where_sql}",
+                params,
+            ).fetchone()
+            total = int(total_row["total"]) if total_row is not None else 0
+            rows = conn.execute(
+                f"""
+                SELECT c.* FROM sync_cursors c
+                WHERE {where_sql}
+                ORDER BY c.last_synced_at DESC, c.id DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, safe_offset],
+            ).fetchall()
+            return [_row_to_sync_cursor(r) for r in rows], total
+
+    async def tombstone_sync_cursors(
+        self, ctx: RequestContext, connector_id: str, external_ids: list[str]
+    ) -> list[SyncCursorRecord]:
+        clean_ids = list(dict.fromkeys(eid for eid in external_ids if eid))
+        write_acl_sql, write_acl_params = _scoped_acl_clause(ctx, "sc", write=True)
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                parent = conn.execute(
+                    """
+                    SELECT id, space_id FROM sync_connectors
+                    WHERE tenant_id = ? AND id = ?
+                    LIMIT 1
+                    """,
+                    (ctx.tenant_id, connector_id),
+                ).fetchone()
+                if parent is None:
+                    return []
+                space_row = conn.execute(
+                    "SELECT kind, owner_id FROM spaces WHERE tenant_id = ? AND id = ? LIMIT 1",
+                    (ctx.tenant_id, str(parent["space_id"])),
+                ).fetchone()
+                if (
+                    space_row is not None
+                    and space_row["kind"] == SpaceKind.PERSONAL.value
+                    and space_row["owner_id"] != ctx.user_id
+                ):
+                    raise PermissionError(
+                        "Cannot tombstone cursors in another user's personal space"
+                    )
+                authorized = conn.execute(
+                    f"""
+                    SELECT 1 FROM sync_connectors sc
+                    WHERE sc.tenant_id = ? AND sc.id = ?
+                      AND {write_acl_sql}
+                    LIMIT 1
+                    """,
+                    [ctx.tenant_id, connector_id, *write_acl_params],
+                ).fetchone()
+                if authorized is None:
+                    raise PermissionError("Write ACL denied for parent sync connector")
+                if not clean_ids:
+                    return []
+
+                id_ph = ",".join("?" for _ in clean_ids)
+                matched = conn.execute(
+                    f"""
+                    SELECT id FROM sync_cursors
+                    WHERE tenant_id = ? AND connector_id = ?
+                      AND status = 'active'
+                      AND external_id IN ({id_ph})
+                    ORDER BY last_synced_at DESC, id DESC
+                    """,
+                    [ctx.tenant_id, connector_id, *clean_ids],
+                ).fetchall()
+                matched_ids = [str(r["id"]) for r in matched]
+                if not matched_ids:
+                    return []
+
+                now_iso = _iso(utc_now())
+                m_ph = ",".join("?" for _ in matched_ids)
+                conn.execute(
+                    f"""
+                    UPDATE sync_cursors
+                    SET status = 'tombstoned', tombstoned_at = ?
+                    WHERE tenant_id = ? AND connector_id = ?
+                      AND status = 'active'
+                      AND id IN ({m_ph})
+                    """,
+                    [now_iso, ctx.tenant_id, connector_id, *matched_ids],
+                )
+                conn.execute(
+                    """
+                    UPDATE sync_connectors
+                    SET last_sync_at = ?, updated_at = ?
+                    WHERE tenant_id = ? AND id = ?
+                    """,
+                    (now_iso, now_iso, ctx.tenant_id, connector_id),
+                )
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM sync_cursors
+                    WHERE tenant_id = ? AND id IN ({m_ph})
+                    ORDER BY last_synced_at DESC, id DESC
+                    """,
+                    [ctx.tenant_id, *matched_ids],
+                ).fetchall()
+                return [_row_to_sync_cursor(r) for r in rows]
+
+    async def list_active_memories_by_source(
+        self, ctx: RequestContext, space_id: str, source_id: str
+    ) -> list[MemoryItem]:
+        if not source_id:
+            return []
+        acl_sql, acl_params = _acl_clause(ctx, write=False)
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT m.*
+                FROM memory_items m
+                WHERE m.tenant_id = ? AND m.space_id = ?
+                  AND m.status = 'active' AND m.valid_to IS NULL
+                  AND {acl_sql}
+                  AND EXISTS (
+                      SELECT 1 FROM memory_provenance p
+                      WHERE p.tenant_id = m.tenant_id
+                        AND p.memory_id = m.id
+                        AND p.source_id = ?
+                  )
+                ORDER BY m.recorded_at ASC, m.id ASC
+                """,
+                [ctx.tenant_id, space_id, *acl_params, source_id],
+            ).fetchall()
+            return self._hydrate_items(conn, ctx.tenant_id, rows)

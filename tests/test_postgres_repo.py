@@ -84,6 +84,8 @@ _TENANT_TABLES = (
     "entity_aliases",
     "scoped_api_keys",
     "memory_attachments",
+    "sync_connectors",
+    "sync_cursors",
 )
 
 
@@ -281,7 +283,7 @@ def test_postgres_migration_sql_has_parity_tables_rls_and_indexes() -> None:
     assert "WHERE external_ref IS NULL AND deleted_at IS NULL" in ddl
     assert "WHERE deleted_at IS NULL" in ddl
 
-    assert len(_TENANT_TABLES) == 23
+    assert len(_TENANT_TABLES) == 25
     assert PostgresRepository._TENANT_TABLES == _TENANT_TABLES
     for table in _TENANT_TABLES:
         assert re.search(rf"CREATE TABLE IF NOT EXISTS {table}\b", ddl), table
@@ -482,6 +484,68 @@ def test_postgres_migration_sql_has_parity_tables_rls_and_indexes() -> None:
     ):
         assert idx_name in sqlite_011_ddl, idx_name
 
+    # 012_v12_connectors_and_cursors: symmetric sync_connectors & sync_cursors + 25 PG FORCE RLS
+    sc_match = re.search(
+        r"CREATE TABLE IF NOT EXISTS sync_connectors\s*\((.*?)\);",
+        ddl,
+        flags=re.DOTALL,
+    )
+    assert sc_match is not None
+    sc_body = sc_match.group(1)
+    for col in (
+        "kind",
+        "name",
+        "visibility",
+        "uri_path",
+        "credential_ref",
+        "config_json",
+        "status",
+        "last_sync_at",
+        "last_error",
+        "created_by",
+    ):
+        assert col in sc_body, col
+    assert "UNIQUE (tenant_id, space_id, kind, name)" in sc_body
+
+    cur_match = re.search(
+        r"CREATE TABLE IF NOT EXISTS sync_cursors\s*\((.*?)\);",
+        ddl,
+        flags=re.DOTALL,
+    )
+    assert cur_match is not None
+    cur_body = cur_match.group(1)
+    for col in (
+        "connector_id",
+        "external_id",
+        "external_etag",
+        "content_sha256",
+        "resource_id",
+        "attachment_id",
+        "source_id",
+        "status",
+        "last_synced_at",
+        "tombstoned_at",
+        "metadata_json",
+    ):
+        assert col in cur_body, col
+    assert "UNIQUE (tenant_id, connector_id, external_id)" in cur_body
+
+    sqlite_012 = (
+        _REPO_ROOT
+        / "src"
+        / "memohub"
+        / "storage"
+        / "migrations"
+        / "sqlite"
+        / "012_v12_connectors_and_cursors.sql"
+    )
+    assert sqlite_012.is_file()
+    sqlite_012_ddl = sqlite_012.read_text(encoding="utf-8")
+    assert "CREATE TABLE IF NOT EXISTS sync_connectors" in sqlite_012_ddl
+    assert "CREATE TABLE IF NOT EXISTS sync_cursors" in sqlite_012_ddl
+    assert "UNIQUE (tenant_id, space_id, kind, name)" in sqlite_012_ddl
+    assert "UNIQUE (tenant_id, connector_id, external_id)" in sqlite_012_ddl
+
     with pytest.raises(ValueError):
         render_postgres_migration_sql(0)
     with pytest.raises(ValueError):
@@ -507,13 +571,13 @@ def test_docker_compose_uses_named_volume_and_no_host_bind_mount() -> None:
 
 
 async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -> None:
-    # All 93 abstract methods of StorageRepository must be concrete on PostgresRepository
+    # All 102 abstract methods of StorageRepository must be concrete on PostgresRepository
     abstract_methods = {
         name
         for name, val in inspect.getmembers(StorageRepository)
         if getattr(val, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 94
+    assert len(abstract_methods) == 102
     for method_name in abstract_methods:
         impl = getattr(PostgresRepository, method_name)
         assert impl is not getattr(StorageRepository, method_name)
@@ -588,7 +652,7 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     pool.next_rowcount = 1
     await repo.cascade_erase_subject(boss_admin, None, "alice")
     delete_sqls = [sql for sql, _ in pool.executed if "DELETE FROM" in sql]
-    assert len(delete_sqls) == 17
+    assert len(delete_sqls) == 19
     assert any("DELETE FROM memory_slots" in sql for sql in delete_sqls)
     assert any("DELETE FROM review_queue" in sql for sql in delete_sqls)
     assert any("DELETE FROM memory_links" in sql for sql in delete_sqls)
@@ -600,6 +664,11 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     assert any("DELETE FROM mental_models" in sql for sql in delete_sqls)
     assert any("DELETE FROM entity_aliases" in sql for sql in delete_sqls)
     assert any("DELETE FROM memory_attachments" in sql for sql in delete_sqls)
+    cur_del_idx = next(i for i, sql in enumerate(delete_sqls) if "DELETE FROM sync_cursors" in sql)
+    conn_del_idx = next(
+        i for i, sql in enumerate(delete_sqls) if "DELETE FROM sync_connectors" in sql
+    )
+    assert cur_del_idx < conn_del_idx
     assert any("UPDATE subject_keys" in sql for sql, _ in pool.executed)
     assert any(
         "DELETE FROM memory_revisions" in sql and "FROM memory_slots" in sql
@@ -778,6 +847,8 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
         "entity_aliases": 2,
         "scoped_api_keys": 2,
         "memory_attachments": 2,
+        "sync_cursors": 2,
+        "sync_connectors": 2,
         "destroyed_keys": 2,
     }
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_rls",))
@@ -3705,6 +3776,8 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
             {"cnt": 2},  # entity_aliases
             {"cnt": 1},  # scoped_api_keys
             {"cnt": 2, "enc_cnt": 1},  # memory_attachments
+            {"cnt": 3},  # sync_cursors
+            {"cnt": 1},  # sync_connectors
             {"cnt": 2},  # total_subject_blobs + encrypted attachments -> remaining == 0!
             {"cnt": 1},  # active subject_keys
         ]
@@ -3729,6 +3802,8 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
         "entity_aliases": 2,
         "scoped_api_keys": 1,
         "memory_attachments": 2,
+        "sync_cursors": 3,
+        "sync_connectors": 1,
         "active_keys": 1,
     }
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_m2",))
@@ -3759,6 +3834,8 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
             {"cnt": 0},  # entity_aliases
             {"cnt": 0},  # scoped_api_keys
             {"cnt": 0, "enc_cnt": 0},  # memory_attachments
+            {"cnt": 0},  # sync_cursors
+            {"cnt": 0},  # sync_connectors
             {"cnt": 2},  # total_subject_blobs > 1 -> remaining == 1!
         ]
     )
@@ -3768,7 +3845,7 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
     assert not any("FROM subject_keys" in sql for sql, _ in pool.executed)
     _assert_sql_placeholders_balanced(pool)
 
-    # 3. verify_subject_erasure_residue returns all 23 keys with SQLite vec/fts indexes = 0 on PG
+    # 3. verify_subject_erasure_residue returns all 25 keys with SQLite vec/fts indexes = 0 on PG
     pool.executed.clear()
     pool.fetchall_queue.extend([[], []])  # own_mem_rows, source_derived_rows
     pool.fetchone_queue.extend(
@@ -3789,12 +3866,14 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
             {"cnt": 0},  # entity_aliases
             {"cnt": 0},  # scoped_api_keys
             {"cnt": 0, "enc_cnt": 0},  # memory_attachments
+            {"cnt": 0},  # sync_cursors
+            {"cnt": 0},  # sync_connectors
             {"cnt": 0},  # total_subject_blobs
             {"cnt": 0},  # active_subject_keys
         ]
     )
     residue = await repo.verify_subject_erasure_residue(admin, None, "alice")
-    assert len(residue) == 23
+    assert len(residue) == 25
     assert residue["memory_vec"] == 0
     assert residue["memory_fts"] == 0
     assert residue["resource_chunks_vec"] == 0

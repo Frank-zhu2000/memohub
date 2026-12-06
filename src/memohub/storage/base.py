@@ -17,6 +17,7 @@ from memohub.models import (
     AttachmentParseStatus,
     AttachmentRecord,
     ColdArchiveBlob,
+    ConnectorKind,
     EntityAliasRecord,
     EntityRecord,
     ErasureRequestRecord,
@@ -41,6 +42,9 @@ from memohub.models import (
     SpaceKind,
     SpaceRecord,
     SubjectKeyRecord,
+    SyncConnectorRecord,
+    SyncCursorRecord,
+    SyncCursorStatus,
     TagCountItem,
     TenantQuotaRecord,
     TenantResourceUsage,
@@ -49,6 +53,8 @@ from memohub.models import (
     UsageOperation,
     UserProfile,
     Visibility,
+    validate_connector_config_no_secrets,
+    validate_credential_ref,
 )
 
 _CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
@@ -327,6 +333,25 @@ def validate_attachment_write_preconditions(
         raise PermissionError("Cannot write another user's private attachment")
     if att.visibility == Visibility.AGENT and att.agent_id != ctx.agent_id:
         raise PermissionError("Cannot write another agent's attachment")
+
+
+def validate_connector_write_preconditions(
+    ctx: RequestContext, connector: SyncConnectorRecord
+) -> None:
+    """Verify zero-plaintext secrets, tenant, PRIVATE subject, and AGENT caller identity."""
+    try:
+        validate_credential_ref(connector.credential_ref)
+        validate_connector_config_no_secrets(connector.config)
+    except ValueError as exc:
+        raise InvalidInputError(str(exc)) from exc
+    if not connector.name or not connector.name.strip():
+        raise InvalidInputError("Connector name must not be empty")
+    if connector.tenant_id != ctx.tenant_id:
+        raise PermissionError("Cross-tenant connector write denied")
+    if connector.visibility == Visibility.PRIVATE and connector.subject_id != ctx.user_id:
+        raise PermissionError("Cannot write another user's private connector")
+    if connector.visibility == Visibility.AGENT and connector.agent_id != ctx.agent_id:
+        raise PermissionError("Cannot write another agent's connector")
 
 
 def eval_space_write_access(
@@ -1059,7 +1084,7 @@ class StorageRepository(ABC):
     async def verify_subject_erasure_residue(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
-        """Independent read-only post-scan verifying zero remaining rows across all 23 tables."""
+        """Independent read-only post-scan verifying zero remaining rows across all 25 tables."""
 
     @abstractmethod
     async def list_active_subject_key_ids(
@@ -1425,3 +1450,63 @@ class StorageRepository(ABC):
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> list[AttachmentRecord]:
         """List subject AttachmentRecords slated for erasure under eval_subject_erase_access."""
+
+    @abstractmethod
+    async def upsert_sync_connector(
+        self, ctx: RequestContext, connector: SyncConnectorRecord
+    ) -> SyncConnectorRecord:
+        """Upsert a governed SyncConnectorRecord by (tenant, space, kind, name) with ACL checks."""
+
+    @abstractmethod
+    async def get_sync_connector(
+        self, ctx: RequestContext, connector_id: str
+    ) -> SyncConnectorRecord | None:
+        """Fetch a SyncConnectorRecord enforcing SQL-pushed 4-tier ACL with live cursor_count."""
+
+    @abstractmethod
+    async def list_sync_connectors(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        kind: ConnectorKind | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[SyncConnectorRecord], int]:
+        """List authorized SyncConnectorRecords in space_id with SQL 4-tier ACL and cursor_count."""
+
+    @abstractmethod
+    async def delete_sync_connector(
+        self, ctx: RequestContext, connector_id: str
+    ) -> bool:
+        """Enforce write ACL and atomically delete child sync_cursors and the connector row."""
+
+    @abstractmethod
+    async def upsert_sync_cursor(
+        self, ctx: RequestContext, cursor: SyncCursorRecord
+    ) -> SyncCursorRecord:
+        """Verify parent connector write ACL, upsert cursor active state, and bump last_sync_at."""
+
+    @abstractmethod
+    async def list_sync_cursors(
+        self,
+        ctx: RequestContext,
+        connector_id: str,
+        *,
+        status: SyncCursorStatus | None = None,
+        limit: int = 500,
+        offset: int = 0,
+    ) -> tuple[list[SyncCursorRecord], int]:
+        """List cursors for a readable parent connector ordered by last_synced_at DESC, id DESC."""
+
+    @abstractmethod
+    async def tombstone_sync_cursors(
+        self, ctx: RequestContext, connector_id: str, external_ids: list[str]
+    ) -> list[SyncCursorRecord]:
+        """Verify parent connector write ACL, tombstone active cursors, and return newly marked."""
+
+    @abstractmethod
+    async def list_active_memories_by_source(
+        self, ctx: RequestContext, space_id: str, source_id: str
+    ) -> list[MemoryItem]:
+        """List active (valid_to IS NULL) MemoryItems linked to source_id under SQL 4-tier ACL."""

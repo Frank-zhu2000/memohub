@@ -46,7 +46,21 @@ const API_ROUTES = Object.freeze({
   reExtract: "/v1/spaces/{space_id}/re-extract",
   scopedKeys: "/v1/spaces/{space_id}/keys",
   scopedKeyRevoke: "/v1/spaces/{space_id}/keys/{key_id}",
+  attachmentsList: "/v1/spaces/{space_id}/attachments",
+  attachmentGet: "/v1/attachments/{attachment_id}",
+  attachmentContent: "/v1/attachments/{attachment_id}/content",
+  attachmentDelete: "/v1/attachments/{attachment_id}",
+  attachmentReparse: "/v1/attachments/{attachment_id}:reparse",
+  connectorsList: "/v1/spaces/{space_id}/connectors",
+  connectorGet: "/v1/connectors/{connector_id}",
+  connectorDelete: "/v1/connectors/{connector_id}",
+  connectorCursors: "/v1/connectors/{connector_id}/cursors",
+  connectorTombstone: "/v1/connectors/{connector_id}:tombstone",
 });
+
+const SAFE_RASTER_IMAGE_MIMES = Object.freeze(
+  new Set(["image/png", "image/jpeg", "image/webp"])
+);
 
 function byId(id) {
   return document.getElementById(id);
@@ -109,25 +123,65 @@ function statusTone(status) {
     case "active":
     case "approved":
     case "completed":
+    case "done":
     case "valid":
     case "verified":
       return "ok";
     case "pending":
+    case "paused":
     case "degraded":
     case "restricted":
       return "warn";
     case "rejected":
     case "retracted":
     case "failed":
+    case "error":
     case "tampered":
     case "invalidated":
       return "danger";
     case "team":
     case "agent":
+    case "processing":
       return "info";
     default:
       return "muted";
   }
+}
+
+function formatShortTime(value) {
+  if (!value) {
+    return "—";
+  }
+  const text = String(value);
+  return text.length >= 19 ? text.slice(0, 19).replace("T", " ") : text;
+}
+
+function normalizeMime(rawMime) {
+  return String(rawMime || "").split(";")[0].trim().toLowerCase();
+}
+
+function readBlobAsSafeRasterDataUrl(blob, expectedMime) {
+  return new Promise((resolve, reject) => {
+    if (!SAFE_RASTER_IMAGE_MIMES.has(expectedMime)) {
+      reject(new Error("Unsupported image preview MIME"));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const lower = result.toLowerCase();
+      const allowed = Array.from(SAFE_RASTER_IMAGE_MIMES).some((mime) =>
+        lower.startsWith(`data:${mime};base64,`)
+      );
+      if (!allowed || lower.includes("svg")) {
+        reject(new Error("Rejected non-raster image preview payload"));
+        return;
+      }
+      resolve(result);
+    };
+    reader.onerror = () => reject(new Error("Failed to read attachment preview blob"));
+    reader.readAsDataURL(blob);
+  });
 }
 
 function getContext() {
@@ -190,7 +244,14 @@ function setStatus(message, tone = "info") {
 }
 
 async function apiRequest(method, routeKey, options = {}) {
-  const { pathParams = {}, query = {}, body = undefined, acceptText = false } = options;
+  const {
+    pathParams = {},
+    query = {},
+    body = undefined,
+    formData = null,
+    acceptText = false,
+    acceptBlob = false,
+  } = options;
   const ctx = getContext();
   const url = buildPath(routeKey, pathParams, query);
   const headers = {
@@ -207,7 +268,9 @@ async function apiRequest(method, routeKey, options = {}) {
     headers,
     credentials: "same-origin",
   };
-  if (body !== undefined) {
+  if (formData instanceof FormData) {
+    init.body = formData;
+  } else if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
   }
@@ -217,9 +280,9 @@ async function apiRequest(method, routeKey, options = {}) {
   const elapsedMs = Math.round(performance.now() - t0);
   const contentType = response.headers.get("content-type") || "";
   const isJson = contentType.includes("application/json");
-  const payload = isJson ? await response.json() : await response.text();
 
   if (!response.ok) {
+    const payload = isJson ? await response.json() : await response.text();
     let detail = typeof payload === "string" ? payload : payload?.detail || response.statusText;
     if (response.status === 401) {
       setContextDrawerOpen(true);
@@ -240,6 +303,11 @@ async function apiRequest(method, routeKey, options = {}) {
   }
 
   setStatus(`${method} ${url} -> ${response.status} (${elapsedMs} ms)`, "ok");
+  if (acceptBlob) {
+    const blob = await response.blob();
+    return { blob, contentType };
+  }
+  const payload = isJson ? await response.json() : await response.text();
   if (acceptText) {
     return typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
   }
@@ -1533,6 +1601,455 @@ async function handleCreateScopedKey() {
 }
 
 /* ============================================================================
+ * Panel 7: Multimodal Attachments
+ * ========================================================================== */
+
+let selectedAttachmentId = null;
+
+function clearAttachmentPreview() {
+  selectedAttachmentId = null;
+  byId("btn-att-reparse").disabled = true;
+  byId("btn-att-delete").disabled = true;
+  byId("att-preview-meta").replaceChildren();
+  const imgWrap = byId("att-image-wrap");
+  const imgEl = byId("att-image-preview");
+  imgWrap.hidden = true;
+  imgEl.removeAttribute("src");
+  byId("att-text-preview").textContent = "选择附件查看解析正文。";
+}
+
+async function handleUploadAttachment() {
+  const ctx = getContext();
+  const fileInput = byId("att-file");
+  const file = fileInput.files && fileInput.files[0];
+  if (!file) {
+    setStatus("请先选择待上传文件。", "warn");
+    return;
+  }
+
+  const formData = new FormData();
+  formData.append("file", file);
+  if (ctx.subjectId) {
+    formData.append("subject_id", ctx.subjectId);
+  }
+  const visibility = byId("att-visibility").value;
+  if (visibility) {
+    formData.append("visibility", visibility);
+  }
+  const ingestMode = byId("att-ingest-mode").value;
+  if (ingestMode && ingestMode !== "auto") {
+    formData.append("ingest_mode", ingestMode);
+  }
+  const parseMode = byId("att-parse-mode").value;
+  if (parseMode) {
+    formData.append("parse_mode", parseMode);
+  }
+  const uriHint = byId("att-uri-hint").value.trim();
+  if (uriHint) {
+    formData.append("uri_hint", uriHint);
+  }
+  const tags = byId("att-tags").value.trim();
+  if (tags) {
+    formData.append("tags", tags);
+  }
+
+  const res = await apiRequest("POST", "attachmentsList", {
+    pathParams: { space_id: ctx.spaceId },
+    formData,
+  });
+
+  const att = res.attachment || {};
+  const uploadMeta = byId("att-upload-meta");
+  uploadMeta.replaceChildren(
+    badge(att.filename || file.name, "info"),
+    badge(att.parse_status || "done", statusTone(att.parse_status || "done")),
+    badge(`chunks=${res.chunk_count ?? 0}`, "muted")
+  );
+  if (res.deduplicated) {
+    uploadMeta.appendChild(badge("deduplicated", "warn"));
+  }
+
+  fileInput.value = "";
+  await handleLoadAttachments();
+  if (att.id) {
+    await handlePreviewAttachment(att.id);
+  }
+}
+
+async function handleLoadAttachments() {
+  const ctx = getContext();
+  const data = await apiRequest("GET", "attachmentsList", {
+    pathParams: { space_id: ctx.spaceId },
+    query: {
+      modality: byId("att-filter-modality").value,
+      parse_status: byId("att-filter-status").value,
+      limit: 100,
+    },
+  });
+  const items = data.attachments || [];
+  byId("att-count").textContent = String(items.length);
+
+  const tbody = byId("att-table-body");
+  tbody.replaceChildren();
+  if (!items.length) {
+    tbody.appendChild(emptyRow(5, "暂无附件"));
+    return;
+  }
+
+  for (const att of items) {
+    const tr = document.createElement("tr");
+
+    const tdName = document.createElement("td");
+    const nameLine = el("div", "", att.filename || shortId(att.id, 18));
+    nameLine.title = att.id || "";
+    const metaLine = el("div", "mono small muted", `${shortId(att.id, 14)} · ${att.visibility || "private"}`);
+    tdName.append(nameLine, metaLine);
+
+    const tdModality = document.createElement("td");
+    tdModality.appendChild(badge(att.modality || "document", "info"));
+
+    const tdStatus = document.createElement("td");
+    tdStatus.appendChild(badge(att.parse_status || "pending", statusTone(att.parse_status)));
+    if (att.pii_redacted) {
+      tdStatus.append(document.createTextNode(" "), badge("pii_redacted", "warn"));
+    }
+
+    const tdSize = el("td", "mono", formatBytes(att.byte_size));
+
+    const tdAct = el("td", "action-cell");
+    const btnPreview = el("button", "btn btn-secondary btn-sm", "预览");
+    btnPreview.type = "button";
+    btnPreview.addEventListener("click", () => runAction(() => handlePreviewAttachment(att.id)));
+
+    const btnReparse = el("button", "btn btn-secondary btn-sm", "重解析");
+    btnReparse.type = "button";
+    btnReparse.addEventListener("click", () => runAction(() => handleReparseAttachment(att.id)));
+
+    const btnDelete = el("button", "btn btn-danger btn-sm", "删除");
+    btnDelete.type = "button";
+    btnDelete.addEventListener("click", () => runAction(() => handleDeleteAttachment(att.id)));
+
+    tdAct.append(btnPreview, btnReparse, btnDelete);
+    tr.append(tdName, tdModality, tdStatus, tdSize, tdAct);
+    tbody.appendChild(tr);
+  }
+}
+
+async function handlePreviewAttachment(attachmentId) {
+  selectedAttachmentId = attachmentId;
+  const att = await apiRequest("GET", "attachmentGet", {
+    pathParams: { attachment_id: attachmentId },
+  });
+  if (selectedAttachmentId !== attachmentId) {
+    return;
+  }
+
+  byId("btn-att-reparse").disabled = false;
+  byId("btn-att-delete").disabled = false;
+
+  const mime = normalizeMime(att.media_type);
+  const meta = byId("att-preview-meta");
+  meta.replaceChildren(
+    badge(att.filename || shortId(att.id, 16), "info"),
+    badge(att.modality || "document", "muted"),
+    badge(mime || "application/octet-stream", "muted"),
+    badge(att.parse_status || "pending", statusTone(att.parse_status)),
+    badge(att.visibility || "private", statusTone(att.visibility)),
+    badge(formatBytes(att.byte_size), "muted")
+  );
+  if (att.pii_redacted) {
+    meta.appendChild(badge("pii_redacted", "warn"));
+  }
+  if (att.uri_path) {
+    meta.appendChild(el("span", "mono small muted", att.uri_path));
+  }
+
+  const textPre = byId("att-text-preview");
+  if (att.extracted_text) {
+    textPre.textContent = att.extracted_text;
+  } else if (att.summary_l0) {
+    textPre.textContent = att.summary_l0;
+  } else if (att.parse_error) {
+    textPre.textContent = `解析失败：${att.parse_error}`;
+  } else {
+    textPre.textContent = "(暂无解析正文)";
+  }
+
+  const imgWrap = byId("att-image-wrap");
+  const imgEl = byId("att-image-preview");
+  imgWrap.hidden = true;
+  imgEl.removeAttribute("src");
+
+  if (!SAFE_RASTER_IMAGE_MIMES.has(mime)) {
+    return;
+  }
+
+  const { blob, contentType } = await apiRequest("GET", "attachmentContent", {
+    pathParams: { attachment_id: attachmentId },
+    acceptBlob: true,
+  });
+  if (selectedAttachmentId !== attachmentId) {
+    return;
+  }
+  const respMime = normalizeMime(contentType) || mime;
+  if (!SAFE_RASTER_IMAGE_MIMES.has(respMime)) {
+    return;
+  }
+  const safeBlob = blob.type && normalizeMime(blob.type) === respMime
+    ? blob
+    : new Blob([blob], { type: respMime });
+  const dataUrl = await readBlobAsSafeRasterDataUrl(safeBlob, respMime);
+  if (selectedAttachmentId !== attachmentId) {
+    return;
+  }
+  imgEl.src = dataUrl;
+  imgWrap.hidden = false;
+}
+
+async function handleReparseAttachment(attachmentId) {
+  if (!attachmentId) {
+    return;
+  }
+  await apiRequest("POST", "attachmentReparse", {
+    pathParams: { attachment_id: attachmentId },
+    body: { parse_mode: "sync" },
+  });
+  await handleLoadAttachments();
+  if (selectedAttachmentId === attachmentId) {
+    await handlePreviewAttachment(attachmentId);
+  }
+}
+
+async function handleDeleteAttachment(attachmentId) {
+  if (!attachmentId) {
+    return;
+  }
+  await apiRequest("DELETE", "attachmentDelete", {
+    pathParams: { attachment_id: attachmentId },
+  });
+  if (selectedAttachmentId === attachmentId) {
+    clearAttachmentPreview();
+  }
+  await handleLoadAttachments();
+}
+
+/* ============================================================================
+ * Panel 8: External Sync Connectors & Tombstone Ledger
+ * ========================================================================== */
+
+let selectedConnectorId = null;
+
+function clearSelectedConnector() {
+  selectedConnectorId = null;
+  byId("btn-conn-delete-selected").disabled = true;
+  byId("btn-cursors-load").disabled = true;
+  byId("btn-tombstone-run").disabled = true;
+  byId("conn-selected-meta").replaceChildren();
+  byId("tombstone-result-meta").replaceChildren();
+  byId("cursors-table-body").replaceChildren(emptyRow(5, "选择连接器查看同步游标"));
+}
+
+async function handleLoadConnectors() {
+  const ctx = getContext();
+  const data = await apiRequest("GET", "connectorsList", {
+    pathParams: { space_id: ctx.spaceId },
+    query: {
+      kind: byId("conn-filter-kind").value,
+      limit: 100,
+    },
+  });
+  const connectors = data.connectors || [];
+  byId("conn-count").textContent = String(connectors.length);
+
+  const tbody = byId("conn-table-body");
+  tbody.replaceChildren();
+  if (!connectors.length) {
+    tbody.appendChild(emptyRow(7, "暂无连接器"));
+    return;
+  }
+
+  for (const conn of connectors) {
+    const tr = document.createElement("tr");
+
+    const tdName = document.createElement("td");
+    const nameLine = el("div", "", conn.name || shortId(conn.id, 18));
+    nameLine.title = conn.id || "";
+    const idLine = el("div", "mono small muted", shortId(conn.id, 16));
+    tdName.append(nameLine, idLine);
+
+    const tdKind = document.createElement("td");
+    tdKind.appendChild(badge(conn.kind || "watch", "info"));
+
+    const tdVis = document.createElement("td");
+    tdVis.appendChild(badge(conn.visibility || "private", statusTone(conn.visibility)));
+
+    const tdStatus = document.createElement("td");
+    tdStatus.appendChild(badge(conn.status || "active", statusTone(conn.status)));
+
+    const tdCred = document.createElement("td");
+    tdCred.appendChild(badge(conn.credential_ref || "—", conn.credential_ref ? "info" : "muted"));
+
+    const tdSync = document.createElement("td");
+    tdSync.append(
+      badge(`${conn.cursor_count ?? 0} cursors`, "muted"),
+      el("div", "mono small muted", formatShortTime(conn.last_sync_at || conn.updated_at))
+    );
+
+    const tdAct = el("td", "action-cell");
+    const btnCursors = el("button", "btn btn-secondary btn-sm", "游标");
+    btnCursors.type = "button";
+    btnCursors.addEventListener("click", () => runAction(() => handleSelectConnector(conn.id)));
+
+    const btnDelete = el("button", "btn btn-danger btn-sm", "删除");
+    btnDelete.type = "button";
+    btnDelete.addEventListener("click", () => runAction(() => handleDeleteConnector(conn.id)));
+
+    tdAct.append(btnCursors, btnDelete);
+    tr.append(tdName, tdKind, tdVis, tdStatus, tdCred, tdSync, tdAct);
+    tbody.appendChild(tr);
+  }
+}
+
+async function handleSelectConnector(connectorId) {
+  selectedConnectorId = connectorId;
+  byId("tombstone-result-meta").replaceChildren();
+  byId("btn-conn-delete-selected").disabled = false;
+  byId("btn-cursors-load").disabled = false;
+  byId("btn-tombstone-run").disabled = false;
+  await handleLoadConnectorCursors();
+}
+
+async function handleLoadConnectorCursors() {
+  if (!selectedConnectorId) {
+    setStatus("请先选择连接器。", "warn");
+    return;
+  }
+  const connectorId = selectedConnectorId;
+  const [conn, data] = await Promise.all([
+    apiRequest("GET", "connectorGet", { pathParams: { connector_id: connectorId } }),
+    apiRequest("GET", "connectorCursors", {
+      pathParams: { connector_id: connectorId },
+      query: {
+        status: byId("cursor-filter-status").value,
+        limit: 200,
+      },
+    }),
+  ]);
+  if (selectedConnectorId !== connectorId) {
+    return;
+  }
+
+  const meta = byId("conn-selected-meta");
+  meta.replaceChildren(
+    badge(conn.name || shortId(conn.id, 16), "info"),
+    badge(conn.kind || "watch", "muted"),
+    badge(conn.status || "active", statusTone(conn.status)),
+    badge(conn.credential_ref || "—", "muted"),
+    badge(`total=${data.total ?? (data.cursors || []).length}`, "muted")
+  );
+  if (conn.last_error) {
+    meta.appendChild(badge(shortId(conn.last_error, 40), "danger"));
+  }
+
+  const cursors = data.cursors || [];
+  const tbody = byId("cursors-table-body");
+  tbody.replaceChildren();
+  if (!cursors.length) {
+    tbody.appendChild(emptyRow(5, "暂无同步游标"));
+    return;
+  }
+
+  for (const cur of cursors) {
+    const tr = document.createElement("tr");
+
+    const tdExt = el("td", "mono", cur.external_id || "");
+    tdExt.title = cur.external_id || "";
+
+    const tdStatus = document.createElement("td");
+    tdStatus.appendChild(badge(cur.status || "active", statusTone(cur.status)));
+
+    const tdSha = el("td", "mono", cur.content_sha256 ? shortId(cur.content_sha256, 12) : "—");
+    tdSha.title = cur.content_sha256 || "";
+
+    const tdRef = document.createElement("td");
+    const refs = [];
+    if (cur.resource_id) {
+      refs.push(badge(`res:${shortId(cur.resource_id, 10)}`, "muted"));
+    }
+    if (cur.attachment_id) {
+      refs.push(badge(`att:${shortId(cur.attachment_id, 10)}`, "info"));
+    }
+    if (!refs.length && cur.source_id) {
+      refs.push(badge(`src:${shortId(cur.source_id, 10)}`, "muted"));
+    }
+    if (!refs.length) {
+      tdRef.appendChild(el("span", "muted", "—"));
+    } else {
+      for (let i = 0; i < refs.length; i += 1) {
+        if (i > 0) {
+          tdRef.appendChild(document.createTextNode(" "));
+        }
+        tdRef.appendChild(refs[i]);
+      }
+    }
+
+    const tdAct = el("td", "action-cell");
+    if (cur.status !== "tombstoned") {
+      const btnTomb = el("button", "btn btn-danger btn-sm", "删源");
+      btnTomb.type = "button";
+      btnTomb.addEventListener("click", () =>
+        runAction(() => handleTombstoneExternalIds(connectorId, [cur.external_id]))
+      );
+      tdAct.appendChild(btnTomb);
+    } else {
+      tdAct.appendChild(badge("已删源", "muted"));
+    }
+
+    tr.append(tdExt, tdStatus, tdSha, tdRef, tdAct);
+    tbody.appendChild(tr);
+  }
+}
+
+async function handleTombstoneExternalIds(connectorId, externalIds) {
+  if (!connectorId) {
+    setStatus("请先选择连接器。", "warn");
+    return;
+  }
+  const cleanIds = externalIds.map((item) => String(item || "").trim()).filter(Boolean);
+  if (!cleanIds.length) {
+    setStatus("请输入待删源的 external_id。", "warn");
+    return;
+  }
+  const reason = byId("tombstone-reason").value.trim() || "upstream_deleted";
+  const res = await apiRequest("POST", "connectorTombstone", {
+    pathParams: { connector_id: connectorId },
+    body: { external_ids: cleanIds, reason },
+  });
+
+  byId("tombstone-result-meta").replaceChildren(
+    badge(`cursors=${res.tombstoned_cursors ?? 0}`, "ok"),
+    badge(`resources=${res.deleted_resources ?? 0}`, "muted"),
+    badge(`attachments=${res.deleted_attachments ?? 0}`, "muted"),
+    badge(`memories=${res.invalidated_memories ?? 0}`, "muted"),
+    badge(`retracted=${res.retracted_observations ?? 0}`, "warn")
+  );
+  await Promise.all([handleLoadConnectors(), handleLoadConnectorCursors()]);
+}
+
+async function handleDeleteConnector(connectorId) {
+  if (!connectorId) {
+    return;
+  }
+  await apiRequest("DELETE", "connectorDelete", {
+    pathParams: { connector_id: connectorId },
+  });
+  if (selectedConnectorId === connectorId) {
+    clearSelectedConnector();
+  }
+  await handleLoadConnectors();
+}
+
+/* ============================================================================
  * Bootstrap Wiring
  * ========================================================================== */
 
@@ -1580,6 +2097,33 @@ function bindEvents() {
   byId("btn-save-quotas").addEventListener("click", () => runAction(handleSaveQuotas));
   byId("btn-load-usage").addEventListener("click", () => runAction(handleLoadUsage));
   byId("btn-load-metrics").addEventListener("click", () => runAction(handleLoadMetrics));
+
+  // Panel 7: Multimodal Attachments
+  byId("btn-att-upload").addEventListener("click", () => runAction(handleUploadAttachment));
+  byId("btn-att-load").addEventListener("click", () => runAction(handleLoadAttachments));
+  byId("btn-att-reparse").addEventListener("click", () =>
+    runAction(() => handleReparseAttachment(selectedAttachmentId))
+  );
+  byId("btn-att-delete").addEventListener("click", () =>
+    runAction(() => handleDeleteAttachment(selectedAttachmentId))
+  );
+
+  // Panel 8: External Sync Connectors & Tombstones
+  byId("btn-conn-load").addEventListener("click", () => runAction(handleLoadConnectors));
+  byId("btn-cursors-load").addEventListener("click", () => runAction(handleLoadConnectorCursors));
+  byId("btn-conn-delete-selected").addEventListener("click", () =>
+    runAction(() => handleDeleteConnector(selectedConnectorId))
+  );
+  byId("btn-tombstone-run").addEventListener("click", () =>
+    runAction(async () => {
+      const extInput = byId("tombstone-external-id");
+      const extId = extInput.value.trim();
+      await handleTombstoneExternalIds(selectedConnectorId, extId ? [extId] : []);
+      if (extId) {
+        extInput.value = "";
+      }
+    })
+  );
 }
 
 document.addEventListener("DOMContentLoaded", () => {

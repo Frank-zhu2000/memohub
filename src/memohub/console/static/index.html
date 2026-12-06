@@ -112,6 +112,12 @@
           <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-erasure" data-tab="erasure">被遗忘权</button>
           <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-quotas" data-tab="quotas">配额与成本</button>
         </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">多模态与同步</div>
+          <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-attachments" data-tab="attachments">多模态附件</button>
+          <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-connectors" data-tab="connectors">外部连接器</button>
+        </div>
       </nav>
 
       <main class="console-main">
@@ -873,6 +879,222 @@
                   </table>
                 </div>
               </div>
+            </div>
+          </article>
+        </section>
+
+        <!-- Panel 7: Multimodal Attachments -->
+        <section id="panel-attachments" data-panel="attachments" class="panel" role="tabpanel" hidden>
+          <div class="panel-head">
+            <h2>多模态附件</h2>
+          </div>
+
+          <div class="card-grid">
+            <article class="card">
+              <div class="card-head">
+                <h3>上传附件</h3>
+              </div>
+              <div class="form-row">
+                <label class="field grow">
+                  <span>选择文件</span>
+                  <input id="att-file" type="file">
+                </label>
+              </div>
+              <div class="form-row">
+                <label class="field compact">
+                  <span>可见范围</span>
+                  <select id="att-visibility">
+                    <option value="private" selected>private</option>
+                    <option value="team">team</option>
+                    <option value="agent">agent</option>
+                    <option value="restricted">restricted</option>
+                  </select>
+                </label>
+                <label class="field compact">
+                  <span>入库模式</span>
+                  <select id="att-ingest-mode">
+                    <option value="auto" selected>auto</option>
+                    <option value="both">both</option>
+                    <option value="rag_only">rag_only</option>
+                    <option value="memory">memory</option>
+                  </select>
+                </label>
+                <label class="field compact">
+                  <span>解析模式</span>
+                  <select id="att-parse-mode">
+                    <option value="auto" selected>auto</option>
+                    <option value="sync">sync</option>
+                    <option value="async">async</option>
+                  </select>
+                </label>
+              </div>
+              <div class="form-row">
+                <label class="field grow">
+                  <span>URI 提示</span>
+                  <input id="att-uri-hint" type="text" placeholder="可选" spellcheck="false">
+                </label>
+                <label class="field grow">
+                  <span>标签</span>
+                  <input id="att-tags" type="text" placeholder="逗号分隔" spellcheck="false">
+                </label>
+              </div>
+              <div class="btn-row">
+                <button id="btn-att-upload" type="button" class="btn btn-primary">上传附件</button>
+              </div>
+              <div id="att-upload-meta" class="meta-strip"></div>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <h3>原件与解析预览</h3>
+                <div class="btn-row">
+                  <button id="btn-att-reparse" type="button" class="btn btn-secondary btn-sm" disabled>重解析</button>
+                  <button id="btn-att-delete" type="button" class="btn btn-danger btn-sm" disabled>删除</button>
+                </div>
+              </div>
+              <div id="att-preview-meta" class="meta-strip"></div>
+              <div id="att-image-wrap" class="att-image-stage" hidden>
+                <img id="att-image-preview" class="att-image-preview" alt="附件图像预览">
+              </div>
+              <pre id="att-text-preview" class="code-well tall">选择附件查看解析正文。</pre>
+            </article>
+          </div>
+
+          <article class="card">
+            <div class="card-head">
+              <h3>附件列表</h3>
+              <span id="att-count" class="badge badge-muted">0</span>
+            </div>
+            <div class="form-row align-end">
+              <label class="field compact">
+                <span>模态</span>
+                <select id="att-filter-modality">
+                  <option value="" selected>全部</option>
+                  <option value="image">image</option>
+                  <option value="document">document</option>
+                  <option value="audio">audio</option>
+                  <option value="video">video</option>
+                </select>
+              </label>
+              <label class="field compact">
+                <span>解析状态</span>
+                <select id="att-filter-status">
+                  <option value="" selected>全部</option>
+                  <option value="pending">pending</option>
+                  <option value="processing">processing</option>
+                  <option value="done">done</option>
+                  <option value="failed">failed</option>
+                </select>
+              </label>
+              <button id="btn-att-load" type="button" class="btn btn-primary">刷新列表</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>文件名</th>
+                    <th>模态</th>
+                    <th>状态</th>
+                    <th>大小</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="att-table-body">
+                  <tr><td colspan="5" class="empty-cell">暂无附件</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+
+        <!-- Panel 8: External Sync Connectors -->
+        <section id="panel-connectors" data-panel="connectors" class="panel" role="tabpanel" hidden>
+          <div class="panel-head">
+            <h2>外部连接器</h2>
+          </div>
+
+          <article class="card">
+            <div class="card-head">
+              <h3>连接器状态</h3>
+              <span id="conn-count" class="badge badge-muted">0</span>
+            </div>
+            <div class="form-row align-end">
+              <label class="field compact">
+                <span>类型</span>
+                <select id="conn-filter-kind">
+                  <option value="" selected>全部</option>
+                  <option value="watch">watch</option>
+                  <option value="git">git</option>
+                  <option value="github">github</option>
+                  <option value="feishu">feishu</option>
+                  <option value="cloudevents">cloudevents</option>
+                </select>
+              </label>
+              <button id="btn-conn-load" type="button" class="btn btn-primary">刷新列表</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>名称</th>
+                    <th>类型</th>
+                    <th>可见范围</th>
+                    <th>状态</th>
+                    <th>凭据引用</th>
+                    <th>游标 / 更新</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="conn-table-body">
+                  <tr><td colspan="7" class="empty-cell">暂无连接器</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <h3>同步游标与删源</h3>
+              <button id="btn-conn-delete-selected" type="button" class="btn btn-danger btn-sm" disabled>删除连接器</button>
+            </div>
+            <div id="conn-selected-meta" class="meta-strip"></div>
+            <div class="form-row align-end">
+              <label class="field compact">
+                <span>游标状态</span>
+                <select id="cursor-filter-status">
+                  <option value="" selected>全部</option>
+                  <option value="active">active</option>
+                  <option value="tombstoned">tombstoned</option>
+                  <option value="error">error</option>
+                </select>
+              </label>
+              <button id="btn-cursors-load" type="button" class="btn btn-secondary" disabled>刷新游标</button>
+              <label class="field grow">
+                <span>外部 ID</span>
+                <input id="tombstone-external-id" type="text" placeholder="external_id" spellcheck="false">
+              </label>
+              <label class="field">
+                <span>原因</span>
+                <input id="tombstone-reason" type="text" placeholder="upstream_deleted" spellcheck="false">
+              </label>
+              <button id="btn-tombstone-run" type="button" class="btn btn-danger" disabled>执行删源</button>
+            </div>
+            <div id="tombstone-result-meta" class="meta-strip"></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>外部 ID</th>
+                    <th>状态</th>
+                    <th>内容哈希</th>
+                    <th>关联对象</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="cursors-table-body">
+                  <tr><td colspan="5" class="empty-cell">选择连接器查看同步游标</td></tr>
+                </tbody>
+              </table>
             </div>
           </article>
         </section>

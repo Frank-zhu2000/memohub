@@ -646,7 +646,8 @@
           "order",
           "ticket",
           "github_ci",
-          "generic"
+          "generic",
+          "cloudevents"
         ],
         "title": "BusinessEventKind",
         "type": "string"
@@ -724,10 +725,37 @@
             "title": "Applied Slots",
             "type": "array"
           },
+          "causal_links_created": {
+            "default": 0,
+            "title": "Causal Links Created",
+            "type": "integer"
+          },
+          "cloudevent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cloudevent Id"
+          },
           "deduplicated": {
             "default": false,
             "title": "Deduplicated",
             "type": "boolean"
+          },
+          "event_memory_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Memory Id"
           },
           "external_event_id": {
             "title": "External Event Id",
@@ -815,6 +843,128 @@
           "signing_key_id"
         ],
         "title": "CertificateVerifyResponse",
+        "type": "object"
+      },
+      "CloudEventEnvelope": {
+        "description": "CNCF CloudEvents 1.0 structured JSON envelope with optional causal extensions.",
+        "properties": {
+          "causationid": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Causationid"
+          },
+          "correlationid": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Correlationid"
+          },
+          "data": {
+            "additionalProperties": true,
+            "title": "Data",
+            "type": "object"
+          },
+          "datacontenttype": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": "application/json",
+            "title": "Datacontenttype"
+          },
+          "enqueue_narrative": {
+            "default": false,
+            "title": "Enqueue Narrative",
+            "type": "boolean"
+          },
+          "id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "source": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Source",
+            "type": "string"
+          },
+          "specversion": {
+            "const": "1.0",
+            "default": "1.0",
+            "title": "Specversion",
+            "type": "string"
+          },
+          "subject": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Subject"
+          },
+          "time": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Time"
+          },
+          "type": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Type",
+            "type": "string"
+          },
+          "visibility": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Visibility"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "id",
+          "source",
+          "type"
+        ],
+        "title": "CloudEventEnvelope",
         "type": "object"
       },
       "CompactContextRequest": {
@@ -1131,6 +1281,138 @@
         ],
         "title": "ConflictErrorResponse",
         "type": "object"
+      },
+      "ConnectorCreateRequest": {
+        "description": "Request payload for POST /v1/spaces/{space_id}/connectors.",
+        "properties": {
+          "config": {
+            "additionalProperties": true,
+            "title": "Config",
+            "type": "object"
+          },
+          "credential_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Credential Ref"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ConnectorKind"
+          },
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "subject_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject Id"
+          },
+          "uri_path": {
+            "default": "mem://connectors/",
+            "maxLength": 512,
+            "title": "Uri Path",
+            "type": "string"
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/Visibility",
+            "default": "private"
+          }
+        },
+        "required": [
+          "kind",
+          "name"
+        ],
+        "title": "ConnectorCreateRequest",
+        "type": "object"
+      },
+      "ConnectorDeleteResponse": {
+        "description": "Response payload for DELETE /v1/connectors/{connector_id}.",
+        "properties": {
+          "connector_id": {
+            "title": "Connector Id",
+            "type": "string"
+          },
+          "deleted": {
+            "title": "Deleted",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "connector_id",
+          "deleted"
+        ],
+        "title": "ConnectorDeleteResponse",
+        "type": "object"
+      },
+      "ConnectorKind": {
+        "enum": [
+          "watch",
+          "git",
+          "github",
+          "feishu",
+          "cloudevents"
+        ],
+        "title": "ConnectorKind",
+        "type": "string"
+      },
+      "ConnectorListResponse": {
+        "description": "Response payload for GET /v1/spaces/{space_id}/connectors.",
+        "properties": {
+          "connectors": {
+            "items": {
+              "$ref": "#/components/schemas/SyncConnectorRecord"
+            },
+            "title": "Connectors",
+            "type": "array"
+          },
+          "limit": {
+            "default": 100,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "title": "Offset",
+            "type": "integer"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          },
+          "total": {
+            "default": 0,
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "space_id"
+        ],
+        "title": "ConnectorListResponse",
+        "type": "object"
+      },
+      "ConnectorStatus": {
+        "enum": [
+          "active",
+          "paused",
+          "error"
+        ],
+        "title": "ConnectorStatus",
+        "type": "string"
       },
       "DeletionCertificate": {
         "description": "Tamper-evident HMAC-SHA256 signed Right-to-be-Forgotten compliance certificate (zero PII).",
@@ -6617,6 +6899,420 @@
         "title": "SpaceRecord",
         "type": "object"
       },
+      "SyncConnectorRecord": {
+        "description": "Governed external sync connector registration (zero plaintext secrets in DB).",
+        "properties": {
+          "agent_id": {
+            "default": "default",
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "config": {
+            "additionalProperties": true,
+            "title": "Config",
+            "type": "object"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "created_by": {
+            "default": "",
+            "title": "Created By",
+            "type": "string"
+          },
+          "credential_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Credential Ref"
+          },
+          "cursor_count": {
+            "default": 0,
+            "title": "Cursor Count",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ConnectorKind"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          },
+          "last_sync_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Sync At"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ConnectorStatus",
+            "default": "active"
+          },
+          "subject_id": {
+            "title": "Subject Id",
+            "type": "string"
+          },
+          "tenant_id": {
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "uri_path": {
+            "default": "mem://connectors/",
+            "title": "Uri Path",
+            "type": "string"
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/Visibility",
+            "default": "private"
+          }
+        },
+        "required": [
+          "id",
+          "tenant_id",
+          "space_id",
+          "subject_id",
+          "kind",
+          "name"
+        ],
+        "title": "SyncConnectorRecord",
+        "type": "object"
+      },
+      "SyncCursorListResponse": {
+        "description": "Response payload for GET /v1/connectors/{connector_id}/cursors.",
+        "properties": {
+          "connector_id": {
+            "title": "Connector Id",
+            "type": "string"
+          },
+          "cursors": {
+            "items": {
+              "$ref": "#/components/schemas/SyncCursorRecord"
+            },
+            "title": "Cursors",
+            "type": "array"
+          },
+          "limit": {
+            "default": 500,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "title": "Offset",
+            "type": "integer"
+          },
+          "total": {
+            "default": 0,
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connector_id"
+        ],
+        "title": "SyncCursorListResponse",
+        "type": "object"
+      },
+      "SyncCursorRecord": {
+        "description": "Per-external-item incremental sync cursor & tombstone ledger entry.",
+        "properties": {
+          "attachment_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attachment Id"
+          },
+          "connector_id": {
+            "title": "Connector Id",
+            "type": "string"
+          },
+          "content_sha256": {
+            "default": "",
+            "title": "Content Sha256",
+            "type": "string"
+          },
+          "external_etag": {
+            "default": "",
+            "title": "External Etag",
+            "type": "string"
+          },
+          "external_id": {
+            "title": "External Id",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "last_synced_at": {
+            "format": "date-time",
+            "title": "Last Synced At",
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "title": "Metadata",
+            "type": "object"
+          },
+          "resource_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resource Id"
+          },
+          "source_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Id"
+          },
+          "space_id": {
+            "title": "Space Id",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/SyncCursorStatus",
+            "default": "active"
+          },
+          "subject_id": {
+            "title": "Subject Id",
+            "type": "string"
+          },
+          "tenant_id": {
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "tombstoned_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tombstoned At"
+          },
+          "uri_path": {
+            "default": "",
+            "title": "Uri Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "tenant_id",
+          "connector_id",
+          "space_id",
+          "subject_id",
+          "external_id"
+        ],
+        "title": "SyncCursorRecord",
+        "type": "object"
+      },
+      "SyncCursorStatus": {
+        "enum": [
+          "active",
+          "tombstoned",
+          "error"
+        ],
+        "title": "SyncCursorStatus",
+        "type": "string"
+      },
+      "SyncCursorUpsertRequest": {
+        "description": "Request payload for PUT /v1/connectors/{connector_id}/cursors.",
+        "properties": {
+          "attachment_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attachment Id"
+          },
+          "content_sha256": {
+            "default": "",
+            "maxLength": 128,
+            "title": "Content Sha256",
+            "type": "string"
+          },
+          "external_etag": {
+            "default": "",
+            "maxLength": 256,
+            "title": "External Etag",
+            "type": "string"
+          },
+          "external_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "External Id",
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "title": "Metadata",
+            "type": "object"
+          },
+          "resource_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resource Id"
+          },
+          "source_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Id"
+          },
+          "uri_path": {
+            "default": "",
+            "maxLength": 512,
+            "title": "Uri Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "external_id"
+        ],
+        "title": "SyncCursorUpsertRequest",
+        "type": "object"
+      },
+      "SyncTombstoneRequest": {
+        "description": "Request payload for POST /v1/connectors/{connector_id}:tombstone.",
+        "properties": {
+          "external_ids": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 500,
+            "minItems": 1,
+            "title": "External Ids",
+            "type": "array"
+          },
+          "reason": {
+            "default": "upstream_deleted",
+            "maxLength": 256,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "external_ids"
+        ],
+        "title": "SyncTombstoneRequest",
+        "type": "object"
+      },
+      "SyncTombstoneResponse": {
+        "description": "Response payload for POST /v1/connectors/{connector_id}:tombstone.",
+        "properties": {
+          "connector_id": {
+            "title": "Connector Id",
+            "type": "string"
+          },
+          "deleted_attachments": {
+            "default": 0,
+            "title": "Deleted Attachments",
+            "type": "integer"
+          },
+          "deleted_resources": {
+            "default": 0,
+            "title": "Deleted Resources",
+            "type": "integer"
+          },
+          "invalidated_memories": {
+            "default": 0,
+            "title": "Invalidated Memories",
+            "type": "integer"
+          },
+          "recalculated_observations": {
+            "default": 0,
+            "title": "Recalculated Observations",
+            "type": "integer"
+          },
+          "retracted_observations": {
+            "default": 0,
+            "title": "Retracted Observations",
+            "type": "integer"
+          },
+          "tombstoned_cursors": {
+            "default": 0,
+            "title": "Tombstoned Cursors",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connector_id"
+        ],
+        "title": "SyncTombstoneResponse",
+        "type": "object"
+      },
       "TagCountItem": {
         "properties": {
           "count": {
@@ -9416,6 +10112,681 @@
         ]
       }
     },
+    "/v1/connectors/{connector_id}": {
+      "delete": {
+        "description": "Enforce item-level write ACL and delete the sync connector together with its cursor rows.",
+        "operationId": "delete_connector_endpoint_v1_connectors__connector_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "title": "Connector Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorDeleteResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target memory item not found or invisible under caller ACL."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Delete a sync connector and its cursor ledger",
+        "tags": [
+          "connectors"
+        ]
+      },
+      "get": {
+        "description": "Return a single sync connector record enforcing SQL four-tier ACL and space-scoped API key isolation.",
+        "operationId": "get_connector_endpoint_v1_connectors__connector_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "title": "Connector Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncConnectorRecord"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target memory item not found or invisible under caller ACL."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Get sync connector metadata and status",
+        "tags": [
+          "connectors"
+        ]
+      }
+    },
+    "/v1/connectors/{connector_id}/cursors": {
+      "get": {
+        "description": "List incremental sync cursors for an authorized connector with optional `status` filter (`active`, `tombstoned`, `error`).",
+        "operationId": "list_cursors_endpoint_v1_connectors__connector_id__cursors_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "title": "Connector Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/SyncCursorStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 500,
+              "maximum": 1000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncCursorListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target memory item not found or invisible under caller ACL."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List sync cursor entries for a connector",
+        "tags": [
+          "connectors"
+        ]
+      },
+      "put": {
+        "description": "Record or update an external item's SHA-256 / ETag cursor and linked resource, attachment, or L0 source identifier under connector write ACL.",
+        "operationId": "upsert_cursor_endpoint_v1_connectors__connector_id__cursors_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "title": "Connector Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SyncCursorUpsertRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncCursorRecord"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target memory item not found or invisible under caller ACL."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Upsert an incremental sync cursor entry",
+        "tags": [
+          "connectors"
+        ]
+      }
+    },
+    "/v1/connectors/{connector_id}:tombstone": {
+      "post": {
+        "description": "Mark deleted upstream `external_ids` as `tombstoned`, delete linked RAG resources and attachments, invalidate derived L1 memories, and trigger `RetractionService` to retract or recalculate affected `L2_observation` records.",
+        "operationId": "tombstone_connector_items_endpoint_v1_connectors__connector_id__tombstone_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "connector_id",
+            "required": true,
+            "schema": {
+              "title": "Connector Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SyncTombstoneRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncTombstoneResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target memory item not found or invisible under caller ACL."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Tombstone deleted upstream items and cascade observation retraction",
+        "tags": [
+          "connectors"
+        ]
+      }
+    },
     "/v1/erasure-requests": {
       "get": {
         "description": "List immutable zero-PII `erasure_requests` records visible to the caller (SQL-isolated by tenant plus `admin` role, `requested_by`, or `subject_id_hash`).",
@@ -11661,6 +13032,301 @@
         ]
       }
     },
+    "/v1/spaces/{space_id}/connectors": {
+      "get": {
+        "description": "List sync connectors visible to the caller in `space_id` under SQL four-tier ACL and PostgreSQL `FORCE RLS`, including active cursor counts.",
+        "operationId": "list_connectors_endpoint_v1_spaces__space_id__connectors_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ConnectorKind"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Kind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List authorized sync connectors in a space",
+        "tags": [
+          "connectors"
+        ]
+      },
+      "post": {
+        "description": "Upsert a governed external sync connector under `space_id`. Credentials MUST be `env:<VAR_NAME>` references (zero plaintext secrets in DB), and `team` visibility requires space `owner` or tenant `admin` role.",
+        "operationId": "create_connector_endpoint_v1_spaces__space_id__connectors_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "space_id",
+            "required": true,
+            "schema": {
+              "title": "Space Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "local",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-user-id",
+            "required": false,
+            "schema": {
+              "default": "owner",
+              "title": "X-User-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-agent-id",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "title": "X-Agent-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-roles",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Roles"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncConnectorRecord"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or missing Team Bearer API key (`Authorization: Bearer <MEMOHUB_API_KEY>`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, URI syntax, or query parameter."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuotaExceededErrorResponse"
+                }
+              }
+            },
+            "description": "Tenant quota exceeded (`Retry-After` response header included)."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Register or update an external sync connector",
+        "tags": [
+          "connectors"
+        ]
+      }
+    },
     "/v1/spaces/{space_id}/dream": {
       "post": {
         "description": "Execute same-bucket redundant L1 deduplication, deterministic time-decay weight refresh, and L2_observation consolidation across caller-writable visibility buckets in `space_id`.",
@@ -12058,7 +13724,7 @@
     },
     "/v1/spaces/{space_id}/events": {
       "post": {
-        "description": "Verify optional `X-MemoHub-Signature-256` / `X-Hub-Signature-256` HMAC-SHA256 against exact raw request bytes before payload parsing, enforce L0 idempotency by `(kind, external_event_id)`, and atomically project adapted structured slots.",
+        "description": "Verify optional `X-MemoHub-Signature-256` / `X-Hub-Signature-256` HMAC-SHA256 against exact raw request bytes before payload parsing. Accepts standard `BusinessEventRequest` or CNCF CloudEvents 1.0 (`application/cloudevents+json` / `specversion='1.0'`), enforcing L0 idempotency, structured slot projection, and automatic same-bucket `LinkType.CAUSAL` edges ordered by `occurred_at`.",
         "operationId": "ingest_event_v1_spaces__space_id__events_post",
         "parameters": [
           {
@@ -12155,9 +13821,21 @@
         ],
         "requestBody": {
           "content": {
+            "application/cloudevents+json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloudEventEnvelope"
+              }
+            },
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/BusinessEventRequest"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/BusinessEventRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/CloudEventEnvelope"
+                  }
+                ]
               }
             }
           },
@@ -12220,7 +13898,7 @@
             "BearerAuth": []
           }
         ],
-        "summary": "Ingest signed idempotent business event",
+        "summary": "Ingest signed idempotent business event or CloudEvents 1.0 envelope",
         "tags": [
           "events"
         ]
@@ -18414,6 +20092,10 @@
     {
       "description": "Dual-profile encrypted multimodal attachments (image VLM, PDF MinerU, audio/video ASR, Markdown/code), modality-aware ingestion, ACL playback, and zero-residue RTBF.",
       "name": "attachments"
+    },
+    {
+      "description": "External sync connector registry (env-ref credentials only), incremental cursors, and upstream deletion tombstones with cascade observation retraction.",
+      "name": "connectors"
     }
   ]
 }

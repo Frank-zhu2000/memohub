@@ -1,6 +1,7 @@
 """FastAPI main application for MemoHub Core (Dual-Mode Personal & Team/Infra)."""
 
 import inspect
+import json
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -64,8 +65,13 @@ from memohub.models import (
     BusinessEventRequest,
     BusinessEventResponse,
     CertificateVerifyResponse,
+    CloudEventEnvelope,
     CompactContextRequest,
     CompactContextResponse,
+    ConnectorCreateRequest,
+    ConnectorDeleteResponse,
+    ConnectorKind,
+    ConnectorListResponse,
     DreamRequest,
     DreamResponse,
     EntityAliasCreateRequest,
@@ -125,6 +131,13 @@ from memohub.models import (
     SlotUpsertRequest,
     SpaceConfigUpdateRequest,
     SpaceRecord,
+    SyncConnectorRecord,
+    SyncCursorListResponse,
+    SyncCursorRecord,
+    SyncCursorStatus,
+    SyncCursorUpsertRequest,
+    SyncTombstoneRequest,
+    SyncTombstoneResponse,
     TagListResponse,
     TenantQuotaRecord,
     TenantQuotaUpdateRequest,
@@ -230,6 +243,13 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
         "description": (
             "Dual-profile encrypted multimodal attachments (image VLM, PDF MinerU, audio/video "
             "ASR, Markdown/code), modality-aware ingestion, ACL playback, and zero-residue RTBF."
+        ),
+    },
+    {
+        "name": "connectors",
+        "description": (
+            "External sync connector registry (env-ref credentials only), incremental cursors, "
+            "and upstream deletion tombstones with cascade observation retraction."
         ),
     },
 ]
@@ -1114,11 +1134,13 @@ def _sanitize_validation_errors(exc: ValidationError) -> list[Any]:
     "/v1/spaces/{space_id}/events",
     tags=["events"],
     response_model=BusinessEventResponse,
-    summary="Ingest signed idempotent business event",
+    summary="Ingest signed idempotent business event or CloudEvents 1.0 envelope",
     description=(
         "Verify optional `X-MemoHub-Signature-256` / `X-Hub-Signature-256` HMAC-SHA256 against "
-        "exact raw request bytes before payload parsing, enforce L0 idempotency by "
-        "`(kind, external_event_id)`, and atomically project adapted structured slots."
+        "exact raw request bytes before payload parsing. Accepts standard `BusinessEventRequest` "
+        "or CNCF CloudEvents 1.0 (`application/cloudevents+json` / `specversion='1.0'`), "
+        "enforcing L0 idempotency, structured slot projection, and automatic same-bucket "
+        "`LinkType.CAUSAL` edges ordered by `occurred_at`."
     ),
     responses={
         401: _ERR_401_WEBHOOK,
@@ -1131,8 +1153,16 @@ def _sanitize_validation_errors(exc: ValidationError) -> list[Any]:
             "required": True,
             "content": {
                 "application/json": {
-                    "schema": {"$ref": "#/components/schemas/BusinessEventRequest"}
-                }
+                    "schema": {
+                        "oneOf": [
+                            {"$ref": "#/components/schemas/BusinessEventRequest"},
+                            {"$ref": "#/components/schemas/CloudEventEnvelope"},
+                        ]
+                    }
+                },
+                "application/cloudevents+json": {
+                    "schema": {"$ref": "#/components/schemas/CloudEventEnvelope"}
+                },
             },
         }
     },
@@ -1183,8 +1213,23 @@ async def ingest_event(
                 }
             ]
         ) from exc
+    content_type = (request.headers.get("content-type") or "").lower()
+    is_cloudevent = "application/cloudevents+json" in content_type
+    if not is_cloudevent:
+        try:
+            peek = json.loads(raw_text)
+        except ValueError:
+            peek = None
+        if isinstance(peek, dict) and peek.get("specversion") == "1.0":
+            is_cloudevent = True
+
+    ce_envelope: CloudEventEnvelope | None = None
+    req: BusinessEventRequest | None = None
     try:
-        req = BusinessEventRequest.model_validate_json(raw_text)
+        if is_cloudevent:
+            ce_envelope = CloudEventEnvelope.model_validate_json(raw_text)
+        else:
+            req = BusinessEventRequest.model_validate_json(raw_text)
     except ValidationError as exc:
         raise RequestValidationError(_sanitize_validation_errors(exc)) from exc
     except ValueError as exc:
@@ -1198,6 +1243,9 @@ async def ingest_event(
                 }
             ]
         ) from exc
+    if ce_envelope is not None:
+        return await engine.ingest_cloudevent(ctx, space_id, ce_envelope)
+    assert req is not None
     return await engine.ingest_event(ctx, space_id, req)
 
 
@@ -2584,6 +2632,169 @@ async def delete_attachment_endpoint(
     return res
 
 
+@app.post(
+    "/v1/spaces/{space_id}/connectors",
+    tags=["connectors"],
+    response_model=SyncConnectorRecord,
+    summary="Register or update an external sync connector",
+    description=(
+        "Upsert a governed external sync connector under `space_id`. Credentials MUST be "
+        "`env:<VAR_NAME>` references (zero plaintext secrets in DB), and `team` visibility "
+        "requires space `owner` or tenant `admin` role."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422, 429: _ERR_429},
+)
+async def create_connector_endpoint(
+    space_id: str,
+    req: ConnectorCreateRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> SyncConnectorRecord:
+    return await engine.create_connector(ctx, space_id, req)
+
+
+@app.get(
+    "/v1/spaces/{space_id}/connectors",
+    tags=["connectors"],
+    response_model=ConnectorListResponse,
+    summary="List authorized sync connectors in a space",
+    description=(
+        "List sync connectors visible to the caller in `space_id` under SQL four-tier ACL and "
+        "PostgreSQL `FORCE RLS`, including active cursor counts."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 429: _ERR_429},
+)
+async def list_connectors_endpoint(
+    space_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    kind: Annotated[ConnectorKind | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> ConnectorListResponse:
+    return await engine.list_connectors(
+        ctx, space_id, kind=kind, limit=limit, offset=offset
+    )
+
+
+@app.get(
+    "/v1/connectors/{connector_id}",
+    tags=["connectors"],
+    response_model=SyncConnectorRecord,
+    summary="Get sync connector metadata and status",
+    description=(
+        "Return a single sync connector record enforcing SQL four-tier ACL and space-scoped "
+        "API key isolation."
+    ),
+    responses={401: _ERR_401, 404: _ERR_404},
+)
+async def get_connector_endpoint(
+    connector_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> SyncConnectorRecord:
+    conn = await engine.get_connector(ctx, connector_id)
+    if conn is None:
+        raise HTTPException(status_code=404, detail="Connector not found")
+    return conn
+
+
+@app.delete(
+    "/v1/connectors/{connector_id}",
+    tags=["connectors"],
+    response_model=ConnectorDeleteResponse,
+    summary="Delete a sync connector and its cursor ledger",
+    description=(
+        "Enforce item-level write ACL and delete the sync connector together with its "
+        "cursor rows."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 404: _ERR_404},
+)
+async def delete_connector_endpoint(
+    connector_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> ConnectorDeleteResponse:
+    res = await engine.delete_connector(ctx, connector_id)
+    if not res.deleted:
+        raise HTTPException(status_code=404, detail="Connector not found")
+    return res
+
+
+@app.put(
+    "/v1/connectors/{connector_id}/cursors",
+    tags=["connectors"],
+    response_model=SyncCursorRecord,
+    summary="Upsert an incremental sync cursor entry",
+    description=(
+        "Record or update an external item's SHA-256 / ETag cursor and linked resource, "
+        "attachment, or L0 source identifier under connector write ACL."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 404: _ERR_404, 422: _ERR_422, 429: _ERR_429},
+)
+async def upsert_cursor_endpoint(
+    connector_id: str,
+    req: SyncCursorUpsertRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> SyncCursorRecord:
+    rec = await engine.upsert_cursor(ctx, connector_id, req)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Connector not found")
+    return rec
+
+
+@app.get(
+    "/v1/connectors/{connector_id}/cursors",
+    tags=["connectors"],
+    response_model=SyncCursorListResponse,
+    summary="List sync cursor entries for a connector",
+    description=(
+        "List incremental sync cursors for an authorized connector with optional `status` filter "
+        "(`active`, `tombstoned`, `error`)."
+    ),
+    responses={401: _ERR_401, 404: _ERR_404},
+)
+async def list_cursors_endpoint(
+    connector_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    status: Annotated[SyncCursorStatus | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 500,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> SyncCursorListResponse:
+    res = await engine.list_cursors(
+        ctx, connector_id, status=status, limit=limit, offset=offset
+    )
+    if res is None:
+        raise HTTPException(status_code=404, detail="Connector not found")
+    return res
+
+
+@app.post(
+    "/v1/connectors/{connector_id}:tombstone",
+    tags=["connectors"],
+    response_model=SyncTombstoneResponse,
+    summary="Tombstone deleted upstream items and cascade observation retraction",
+    description=(
+        "Mark deleted upstream `external_ids` as `tombstoned`, delete linked RAG resources and "
+        "attachments, invalidate derived L1 memories, and trigger `RetractionService` to "
+        "retract or recalculate affected `L2_observation` records."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 404: _ERR_404, 422: _ERR_422, 429: _ERR_429},
+)
+async def tombstone_connector_items_endpoint(
+    connector_id: str,
+    req: SyncTombstoneRequest,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> SyncTombstoneResponse:
+    res = await engine.tombstone_connector_items(ctx, connector_id, req)
+    if res is None:
+        raise HTTPException(status_code=404, detail="Connector not found")
+    return res
+
+
 def _custom_openapi() -> dict[str, Any]:
     if app.openapi_schema:
         return app.openapi_schema
@@ -2598,9 +2809,12 @@ def _custom_openapi() -> dict[str, Any]:
     )
     components = schema.setdefault("components", {})
     schemas = components.setdefault("schemas", {})
-    if "BusinessEventRequest" not in schemas:
+    if "BusinessEventRequest" not in schemas or "CloudEventEnvelope" not in schemas:
         _, extra_defs = models_json_schema(
-            [(BusinessEventRequest, "validation")],
+            [
+                (BusinessEventRequest, "validation"),
+                (CloudEventEnvelope, "validation"),
+            ],
             ref_template="#/components/schemas/{model}",
         )
         for def_name, def_schema in extra_defs.get("$defs", {}).items():

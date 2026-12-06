@@ -106,6 +106,7 @@ def test_all_thin_shells_obey_ast_boundaries_including_redis() -> None:
         (REPO_ROOT / "src" / "memohub" / "adapters", ("agentscope",)),
         (REPO_ROOT / "src" / "memohub" / "console", ("memohub.api", "memohub.models")),
         (REPO_ROOT / "src" / "memohub" / "bash_shell", ()),
+        (REPO_ROOT / "src" / "memohub" / "connectors", ()),
     ):
         py_files = sorted(shell_dir.rglob("*.py"))
         assert py_files, f"Expected thin-shell Python files under {shell_dir}"

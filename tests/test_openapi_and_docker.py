@@ -48,6 +48,7 @@ _EXPECTED_TAGS = {
     "reflect",
     "mem0-compat",
     "attachments",
+    "connectors",
 }
 
 _EXPECTED_CORE_PATHS = {

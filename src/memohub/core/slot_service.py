@@ -16,6 +16,7 @@ from memohub.exceptions import InvalidInputError, SignatureVerificationError
 from memohub.models import (
     BusinessEventKind,
     BusinessEventRequest,
+    CloudEventEnvelope,
     SlotSchemaSpec,
     SlotUpsertRequest,
     SlotValueType,
@@ -572,6 +573,118 @@ def _adapt_generic_event(
     )
 
 
+def cloudevent_to_business_request(envelope: CloudEventEnvelope) -> BusinessEventRequest:
+    """Convert a validated CNCF CloudEvents 1.0 envelope into a BusinessEventRequest."""
+    ce_id = envelope.id.strip()
+    ce_source = envelope.source.strip()
+    ce_type = envelope.type.strip()
+    if not ce_id or not ce_source or not ce_type:
+        raise InvalidInputError("CloudEvent requires non-empty id, source, and type")
+    return BusinessEventRequest(
+        adapter=BusinessEventKind.CLOUDEVENTS,
+        external_event_id=f"ce:{ce_source}:{ce_id}",
+        subject_id=(envelope.subject.strip() if envelope.subject else None) or None,
+        visibility=envelope.visibility,
+        occurred_at=envelope.time,
+        enqueue_narrative=envelope.enqueue_narrative,
+        payload={
+            "ce_id": ce_id,
+            "ce_source": ce_source,
+            "ce_type": ce_type,
+            "ce_causationid": (
+                envelope.causationid.strip() if envelope.causationid else None
+            )
+            or None,
+            "ce_correlationid": (
+                envelope.correlationid.strip() if envelope.correlationid else None
+            )
+            or None,
+            "data": dict(envelope.data),
+        },
+    )
+
+
+def _adapt_cloudevents_event(
+    req: BusinessEventRequest,
+    default_subject_id: str,
+) -> NormalizedEventResult:
+    payload = req.payload
+    ce_id = _require_non_empty_str(payload, "ce_id", adapter="cloudevents")
+    ce_source = _require_non_empty_str(payload, "ce_source", adapter="cloudevents")
+    ce_type = _require_non_empty_str(payload, "ce_type", adapter="cloudevents")
+    data = payload.get("data")
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise InvalidInputError("cloudevents payload 'data' must be a JSON object")
+
+    subject_id = _resolve_subject_id(req, data.get("subject_id"), default_subject_id)
+    slot_keys: list[str] = []
+    slot_updates: list[SlotUpsertRequest] = []
+
+    _append_slot_update(
+        slot_keys,
+        slot_updates,
+        slot_key="ce.last_type",
+        value=ce_type,
+        value_type=SlotValueType.STRING,
+        req=req,
+        subject_id=subject_id,
+    )
+    _append_slot_update(
+        slot_keys,
+        slot_updates,
+        slot_key="ce.last_source",
+        value=ce_source,
+        value_type=SlotValueType.STRING,
+        req=req,
+        subject_id=subject_id,
+    )
+    _append_slot_update(
+        slot_keys,
+        slot_updates,
+        slot_key="ce.last_event_id",
+        value=ce_id,
+        value_type=SlotValueType.STRING,
+        req=req,
+        subject_id=subject_id,
+    )
+
+    raw_updates = data.get("slot_updates")
+    if raw_updates is not None:
+        if not isinstance(raw_updates, dict):
+            raise InvalidInputError("cloudevents data.slot_updates must be a dictionary")
+        for raw_key, raw_val in raw_updates.items():
+            value_type = infer_slot_value_type(raw_val)
+            _append_slot_update(
+                slot_keys,
+                slot_updates,
+                slot_key=raw_key,
+                value=raw_val,
+                value_type=value_type,
+                req=req,
+                subject_id=subject_id,
+            )
+
+    summary_override = _optional_non_empty_str(data, "summary", adapter="cloudevents")
+    if summary_override:
+        summary_text = f"CloudEvent [{ce_type}] from {ce_source}: {summary_override}"
+    else:
+        summary_text = _format_summary(
+            f"CloudEvent [{ce_type}] from {ce_source}",
+            [("id", ce_id), ("subject", subject_id)],
+        )
+
+    uri_subpath = _validate_uri_subpath(data.get("uri_subpath"), default="events/cloudevents")
+    return NormalizedEventResult(
+        subject_id=subject_id,
+        summary_text=summary_text,
+        slot_updates=slot_updates,
+        slot_keys=slot_keys,
+        uri_subpath=uri_subpath,
+    )
+
+
 _EventAdapterFn = Callable[[BusinessEventRequest, str], NormalizedEventResult]
 
 _EVENT_ADAPTERS: dict[BusinessEventKind, _EventAdapterFn] = {
@@ -579,6 +692,7 @@ _EVENT_ADAPTERS: dict[BusinessEventKind, _EventAdapterFn] = {
     BusinessEventKind.TICKET: _adapt_ticket_event,
     BusinessEventKind.GITHUB_CI: _adapt_github_ci_event,
     BusinessEventKind.GENERIC: _adapt_generic_event,
+    BusinessEventKind.CLOUDEVENTS: _adapt_cloudevents_event,
 }
 
 

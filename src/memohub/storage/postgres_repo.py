@@ -30,6 +30,8 @@ from memohub.models import (
     AttachmentParseStatus,
     AttachmentRecord,
     ColdArchiveBlob,
+    ConnectorKind,
+    ConnectorStatus,
     EntityAliasRecord,
     EntityRecord,
     ErasureRequestRecord,
@@ -61,6 +63,9 @@ from memohub.models import (
     SpaceRecord,
     SubjectKeyRecord,
     SubjectKeyStatus,
+    SyncConnectorRecord,
+    SyncCursorRecord,
+    SyncCursorStatus,
     TagCountItem,
     TenantQuotaRecord,
     TenantResourceUsage,
@@ -90,6 +95,7 @@ from memohub.storage.base import (
     normalize_restricted_uri_bucket,
     recall_filters_are_empty,
     validate_attachment_write_preconditions,
+    validate_connector_write_preconditions,
     validate_resource_write_preconditions,
     validate_slot_write_preconditions,
 )
@@ -1134,6 +1140,54 @@ def _row_to_attachment(row: dict[str, Any]) -> AttachmentRecord:
     )
 
 
+def _row_to_sync_connector(row: dict[str, Any]) -> SyncConnectorRecord:
+    raw_cfg = _parse_json(row.get("config_json"), {})
+    config = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+    return SyncConnectorRecord(
+        id=str(row["id"]),
+        tenant_id=str(row["tenant_id"]),
+        space_id=str(row["space_id"]),
+        subject_id=str(row["subject_id"]),
+        agent_id=str(row.get("agent_id") or "default"),
+        kind=ConnectorKind(str(row["kind"])),
+        name=str(row["name"]),
+        visibility=Visibility(str(row["visibility"])),
+        uri_path=str(row.get("uri_path") or "mem://connectors/"),
+        credential_ref=row.get("credential_ref"),
+        config=config,
+        status=ConnectorStatus(str(row.get("status") or "active")),
+        last_sync_at=_parse_dt(row.get("last_sync_at")),
+        last_error=row.get("last_error"),
+        cursor_count=int(row.get("cursor_count") or 0),
+        created_by=str(row.get("created_by") or ""),
+        created_at=_parse_dt(row.get("created_at")) or utc_now(),
+        updated_at=_parse_dt(row.get("updated_at")) or utc_now(),
+    )
+
+
+def _row_to_sync_cursor(row: dict[str, Any]) -> SyncCursorRecord:
+    raw_meta = _parse_json(row.get("metadata_json"), {})
+    metadata = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+    return SyncCursorRecord(
+        id=str(row["id"]),
+        tenant_id=str(row["tenant_id"]),
+        connector_id=str(row["connector_id"]),
+        space_id=str(row["space_id"]),
+        subject_id=str(row["subject_id"]),
+        external_id=str(row["external_id"]),
+        external_etag=str(row.get("external_etag") or ""),
+        content_sha256=str(row.get("content_sha256") or ""),
+        resource_id=row.get("resource_id"),
+        attachment_id=row.get("attachment_id"),
+        source_id=row.get("source_id"),
+        uri_path=str(row.get("uri_path") or ""),
+        status=SyncCursorStatus(str(row.get("status") or "active")),
+        last_synced_at=_parse_dt(row.get("last_synced_at")) or utc_now(),
+        tombstoned_at=_parse_dt(row.get("tombstoned_at")),
+        metadata=metadata,
+    )
+
+
 class PostgresRepository(StorageRepository):
     """Single-stack PostgreSQL repository enforcing tenant RLS & 4-tier memory ACL."""
 
@@ -1161,6 +1215,8 @@ class PostgresRepository(StorageRepository):
         "entity_aliases",
         "scoped_api_keys",
         "memory_attachments",
+        "sync_connectors",
+        "sync_cursors",
     )
 
     def __init__(
@@ -2829,6 +2885,37 @@ class PostgresRepository(StorageRepository):
             )
             attachments_count = max(0, int(cur.rowcount or 0))
 
+            cursors_filter = build_erase_space_filter(
+                "sync_cursors", space_id, exclude_personal=exclude_personal, pg=True
+            )
+            connectors_filter = build_erase_space_filter(
+                "sync_connectors", space_id, exclude_personal=exclude_personal, pg=True
+            )
+            await cur.execute(
+                f"""
+                DELETE FROM sync_cursors
+                WHERE tenant_id = %s{cursors_filter}
+                  AND (
+                      subject_id = %s
+                      OR connector_id IN (
+                          SELECT id FROM sync_connectors
+                          WHERE tenant_id = %s AND subject_id = %s{connectors_filter}
+                      )
+                  )
+                """,
+                [*scoped_prefix_params, subject_id, *subject_params],
+            )
+            cursors_count = max(0, int(cur.rowcount or 0))
+
+            await cur.execute(
+                f"""
+                DELETE FROM sync_connectors
+                WHERE tenant_id = %s AND subject_id = %s{connectors_filter}
+                """,
+                subject_params,
+            )
+            connectors_count = max(0, int(cur.rowcount or 0))
+
             await cur.execute(
                 """
                 SELECT (
@@ -2883,6 +2970,8 @@ class PostgresRepository(StorageRepository):
                 "entity_aliases": aliases_count,
                 "scoped_api_keys": scoped_keys_count,
                 "memory_attachments": attachments_count,
+                "sync_cursors": cursors_count,
+                "sync_connectors": connectors_count,
                 "destroyed_keys": destroyed_keys_count,
             }
 
@@ -6453,6 +6542,39 @@ class PostgresRepository(StorageRepository):
             int(attachments_row.get("enc_cnt") or 0) if attachments_row is not None else 0
         )
 
+        cursors_filter = build_erase_space_filter(
+            "sync_cursors", space_id, exclude_personal=exclude_personal, pg=True
+        )
+        connectors_filter = build_erase_space_filter(
+            "sync_connectors", space_id, exclude_personal=exclude_personal, pg=True
+        )
+        await cur.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM sync_cursors
+            WHERE tenant_id = %s{cursors_filter}
+              AND (
+                  subject_id = %s
+                  OR connector_id IN (
+                      SELECT id FROM sync_connectors
+                      WHERE tenant_id = %s AND subject_id = %s{connectors_filter}
+                  )
+              )
+            """,
+            [*scoped_prefix_params, subject_id, *subject_params],
+        )
+        cursors_row = await cur.fetchone()
+        cursors_count = int(cursors_row["cnt"]) if cursors_row is not None else 0
+
+        await cur.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM sync_connectors
+            WHERE tenant_id = %s AND subject_id = %s{connectors_filter}
+            """,
+            subject_params,
+        )
+        connectors_row = await cur.fetchone()
+        connectors_count = int(connectors_row["cnt"]) if connectors_row is not None else 0
+
         await cur.execute(
             """
             SELECT (
@@ -6506,6 +6628,8 @@ class PostgresRepository(StorageRepository):
             "entity_aliases": aliases_count,
             "scoped_api_keys": scoped_keys_count,
             "memory_attachments": attachments_count,
+            "sync_cursors": cursors_count,
+            "sync_connectors": connectors_count,
         }
         if include_orphans:
             counts["active_subject_keys"] = active_keys_count
@@ -8806,3 +8930,754 @@ class PostgresRepository(StorageRepository):
             )
             rows = await cur.fetchall()
             return [_row_to_attachment(r) for r in rows]
+
+    async def upsert_sync_connector(
+        self, ctx: RequestContext, connector: SyncConnectorRecord
+    ) -> SyncConnectorRecord:
+        validate_connector_write_preconditions(ctx, connector)
+        kind_val = ConnectorKind(connector.kind).value
+        vis_val = Visibility(connector.visibility).value
+        status_val = ConnectorStatus(connector.status).value
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            space_row = await self._fetch_space_write_row(cur, ctx, connector.space_id)
+            if not eval_space_write_access(ctx, connector.space_id, space_row):
+                raise PermissionError(f"Write access denied for space '{connector.space_id}'")
+            if connector.visibility == Visibility.TEAM and not eval_acl_manage_access(
+                ctx, connector.space_id, space_row
+            ):
+                raise PermissionError(
+                    "Only space owner or tenant admin may create or update "
+                    "a team-visible connector"
+                )
+            if connector.visibility == Visibility.RESTRICTED:
+                await self._assert_restricted_slot_writable(
+                    cur, ctx, connector.space_id, connector.uri_path
+                )
+
+            await cur.execute(
+                """
+                SELECT id, subject_id, agent_id, visibility, uri_path
+                FROM sync_connectors
+                WHERE tenant_id = %s AND space_id = %s AND kind = %s AND name = %s
+                LIMIT 1
+                FOR UPDATE
+                """,
+                (ctx.tenant_id, connector.space_id, kind_val, connector.name),
+            )
+            existing = await cur.fetchone()
+            if existing is not None:
+                ex_vis = str(existing["visibility"])
+                if ex_vis == Visibility.PRIVATE.value and (
+                    str(existing["subject_id"]) != ctx.user_id
+                ):
+                    raise PermissionError("Cannot modify another user's private connector")
+                if ex_vis == Visibility.AGENT.value and str(existing["agent_id"]) != ctx.agent_id:
+                    raise PermissionError("Cannot modify another agent's connector")
+                if ex_vis == Visibility.TEAM.value and not eval_acl_manage_access(
+                    ctx, connector.space_id, space_row
+                ):
+                    raise PermissionError(
+                        "Only space owner or tenant admin may modify a team-visible connector"
+                    )
+                if ex_vis == Visibility.RESTRICTED.value and not (
+                    connector.visibility == Visibility.RESTRICTED
+                    and str(existing["uri_path"]) == connector.uri_path
+                ):
+                    await self._assert_restricted_slot_writable(
+                        cur, ctx, connector.space_id, str(existing["uri_path"])
+                    )
+                target_id = str(existing["id"])
+                await cur.execute(
+                    """
+                    UPDATE sync_connectors
+                    SET subject_id = %s,
+                        agent_id = %s,
+                        visibility = %s,
+                        uri_path = %s,
+                        credential_ref = %s,
+                        config_json = %s,
+                        status = %s,
+                        last_sync_at = COALESCE(%s, last_sync_at),
+                        last_error = %s,
+                        updated_at = %s
+                    WHERE tenant_id = %s AND id = %s
+                    """,
+                    (
+                        connector.subject_id,
+                        connector.agent_id,
+                        vis_val,
+                        connector.uri_path,
+                        connector.credential_ref,
+                        Jsonb(connector.config),
+                        status_val,
+                        _ensure_utc(connector.last_sync_at),
+                        connector.last_error,
+                        utc_now(),
+                        ctx.tenant_id,
+                        target_id,
+                    ),
+                )
+            else:
+                target_id = connector.id
+                try:
+                    await cur.execute(
+                        """
+                        INSERT INTO sync_connectors (
+                            id, tenant_id, space_id, subject_id, agent_id, kind, name,
+                            visibility, uri_path, credential_ref, config_json, status,
+                            last_sync_at, last_error, created_by, created_at, updated_at
+                        ) VALUES (
+                            %s, %s, %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s, %s
+                        )
+                        """,
+                        (
+                            target_id,
+                            ctx.tenant_id,
+                            connector.space_id,
+                            connector.subject_id,
+                            connector.agent_id,
+                            kind_val,
+                            connector.name,
+                            vis_val,
+                            connector.uri_path,
+                            connector.credential_ref,
+                            Jsonb(connector.config),
+                            status_val,
+                            _ensure_utc(connector.last_sync_at),
+                            connector.last_error,
+                            connector.created_by or ctx.user_id,
+                            _ensure_utc(connector.created_at) or utc_now(),
+                            _ensure_utc(connector.updated_at) or utc_now(),
+                        ),
+                    )
+                except psycopg.errors.InsufficientPrivilege as exc:
+                    raise PermissionError("Cross-tenant connector write denied by RLS") from exc
+                except psycopg.errors.UniqueViolation as exc:
+                    raise ConflictError(f"Sync connector {connector.id!r} already exists") from exc
+
+            await cur.execute(
+                """
+                SELECT sc.*, (
+                    SELECT COUNT(*) FROM sync_cursors c
+                    WHERE c.tenant_id = sc.tenant_id
+                      AND c.connector_id = sc.id
+                      AND c.status = 'active'
+                ) AS cursor_count
+                FROM sync_connectors sc
+                WHERE sc.tenant_id = %s AND sc.id = %s
+                LIMIT 1
+                """,
+                (ctx.tenant_id, target_id),
+            )
+            stored = await cur.fetchone()
+            assert stored is not None
+            return _row_to_sync_connector(stored)
+
+    async def get_sync_connector(
+        self, ctx: RequestContext, connector_id: str
+    ) -> SyncConnectorRecord | None:
+        acl_sql, acl_params = _scoped_acl_clause(ctx, "sc")
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT sc.*, (
+                    SELECT COUNT(*) FROM sync_cursors c
+                    WHERE c.tenant_id = sc.tenant_id
+                      AND c.connector_id = sc.id
+                      AND c.status = 'active'
+                ) AS cursor_count
+                FROM sync_connectors sc
+                WHERE sc.tenant_id = %s AND sc.id = %s
+                  AND {acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, connector_id, *acl_params],
+            )
+            row = await cur.fetchone()
+            return _row_to_sync_connector(row) if row is not None else None
+
+    async def list_sync_connectors(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        kind: ConnectorKind | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[SyncConnectorRecord], int]:
+        if limit <= 0:
+            return [], 0
+        safe_offset = max(0, offset)
+        acl_sql, acl_params = _scoped_acl_clause(ctx, "sc")
+        clauses = ["sc.tenant_id = %s", "sc.space_id = %s", acl_sql]
+        params: list[Any] = [ctx.tenant_id, space_id, *acl_params]
+        if kind is not None:
+            clauses.append("sc.kind = %s")
+            params.append(ConnectorKind(kind).value)
+        where_sql = " AND ".join(clauses)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"SELECT COUNT(*) AS total FROM sync_connectors sc WHERE {where_sql}",
+                params,
+            )
+            total_row = await cur.fetchone()
+            total = int(total_row["total"]) if total_row is not None else 0
+            await cur.execute(
+                f"""
+                SELECT sc.*, (
+                    SELECT COUNT(*) FROM sync_cursors c
+                    WHERE c.tenant_id = sc.tenant_id
+                      AND c.connector_id = sc.id
+                      AND c.status = 'active'
+                ) AS cursor_count
+                FROM sync_connectors sc
+                WHERE {where_sql}
+                ORDER BY sc.created_at DESC, sc.id DESC
+                LIMIT %s OFFSET %s
+                """,
+                [*params, limit, safe_offset],
+            )
+            rows = await cur.fetchall()
+            return [_row_to_sync_connector(r) for r in rows], total
+
+    async def delete_sync_connector(
+        self, ctx: RequestContext, connector_id: str
+    ) -> bool:
+        write_acl_sql, write_acl_params = _scoped_acl_clause(ctx, "sc", write=True)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                """
+                SELECT id, space_id, visibility FROM sync_connectors
+                WHERE tenant_id = %s AND id = %s
+                LIMIT 1
+                FOR UPDATE
+                """,
+                (ctx.tenant_id, connector_id),
+            )
+            existing = await cur.fetchone()
+            if existing is None:
+                return False
+            existing_space_id = str(existing["space_id"])
+            await cur.execute(
+                "SELECT kind, owner_id FROM spaces WHERE tenant_id = %s AND id = %s LIMIT 1",
+                (ctx.tenant_id, existing_space_id),
+            )
+            space_row = await cur.fetchone()
+            if (
+                space_row is not None
+                and space_row["kind"] == SpaceKind.PERSONAL.value
+                and space_row["owner_id"] != ctx.user_id
+            ):
+                raise PermissionError("Cannot delete connector in another user's personal space")
+            if str(existing["visibility"]) == Visibility.TEAM.value and not (
+                eval_acl_manage_access(ctx, existing_space_id, space_row)
+            ):
+                raise PermissionError(
+                    "Only space owner or tenant admin may delete a team-visible connector"
+                )
+            await cur.execute(
+                f"""
+                SELECT 1 FROM sync_connectors sc
+                WHERE sc.tenant_id = %s AND sc.id = %s
+                  AND {write_acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, connector_id, *write_acl_params],
+            )
+            if await cur.fetchone() is None:
+                raise PermissionError("Write ACL denied for connector deletion")
+            await cur.execute(
+                "DELETE FROM sync_cursors WHERE tenant_id = %s AND connector_id = %s",
+                (ctx.tenant_id, connector_id),
+            )
+            await cur.execute(
+                "DELETE FROM sync_connectors WHERE tenant_id = %s AND id = %s",
+                (ctx.tenant_id, connector_id),
+            )
+            return int(cur.rowcount or 0) > 0
+
+    async def upsert_sync_cursor(
+        self,
+        ctx: RequestContext,
+        cursor: SyncCursorRecord,
+        *,
+        validate_refs: bool = False,
+    ) -> SyncCursorRecord:
+        if cursor.tenant_id != ctx.tenant_id:
+            raise PermissionError("Cross-tenant cursor write denied")
+        if not cursor.external_id or not cursor.external_id.strip():
+            raise InvalidInputError("Cursor external_id must not be empty")
+        write_acl_sql, write_acl_params = _scoped_acl_clause(ctx, "sc", write=True)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                """
+                SELECT id, space_id, subject_id, agent_id, visibility, uri_path
+                FROM sync_connectors
+                WHERE tenant_id = %s AND id = %s
+                LIMIT 1
+                FOR UPDATE
+                """,
+                (ctx.tenant_id, cursor.connector_id),
+            )
+            parent = await cur.fetchone()
+            if parent is None:
+                raise InvalidInputError(f"Sync connector {cursor.connector_id!r} not found")
+            parent_space_id = str(parent["space_id"])
+            parent_vis = str(parent["visibility"])
+            parent_subj = str(parent["subject_id"])
+            parent_agent = str(parent.get("agent_id") or "default")
+            parent_uri = str(parent.get("uri_path") or "mem://")
+            await cur.execute(
+                "SELECT kind, owner_id FROM spaces WHERE tenant_id = %s AND id = %s LIMIT 1",
+                (ctx.tenant_id, parent_space_id),
+            )
+            space_row = await cur.fetchone()
+            if (
+                space_row is not None
+                and space_row["kind"] == SpaceKind.PERSONAL.value
+                and space_row["owner_id"] != ctx.user_id
+            ):
+                raise PermissionError("Cannot update cursor in another user's personal space")
+            if parent_vis == Visibility.TEAM.value and not eval_acl_manage_access(
+                ctx, parent_space_id, space_row
+            ):
+                raise PermissionError(
+                    "Only space owner or tenant admin may update a team-visible connector"
+                )
+            await cur.execute(
+                f"""
+                SELECT 1 FROM sync_connectors sc
+                WHERE sc.tenant_id = %s AND sc.id = %s
+                  AND {write_acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, cursor.connector_id, *write_acl_params],
+            )
+            if await cur.fetchone() is None:
+                raise PermissionError("Write ACL denied for parent sync connector")
+            if parent_space_id != cursor.space_id:
+                raise InvalidInputError(
+                    f"Cursor space_id {cursor.space_id!r} does not match "
+                    f"connector space_id {parent_space_id!r}"
+                )
+            if validate_refs:
+                await self._validate_cursor_refs_pg(
+                    cur,
+                    ctx,
+                    cursor=cursor,
+                    parent_space_id=parent_space_id,
+                    parent_vis=parent_vis,
+                    parent_subj=parent_subj,
+                    parent_agent=parent_agent,
+                    parent_uri=parent_uri,
+                )
+
+            eff_subject = cursor.subject_id or str(parent["subject_id"])
+            now_utc = utc_now()
+            synced_utc = _ensure_utc(cursor.last_synced_at) or now_utc
+            await cur.execute(
+                """
+                SELECT id FROM sync_cursors
+                WHERE tenant_id = %s AND connector_id = %s AND external_id = %s
+                LIMIT 1
+                FOR UPDATE
+                """,
+                (ctx.tenant_id, cursor.connector_id, cursor.external_id),
+            )
+            existing_cur = await cur.fetchone()
+            if existing_cur is not None:
+                target_id = str(existing_cur["id"])
+                await cur.execute(
+                    """
+                    UPDATE sync_cursors
+                    SET space_id = %s,
+                        subject_id = %s,
+                        external_etag = %s,
+                        content_sha256 = %s,
+                        resource_id = %s,
+                        attachment_id = %s,
+                        source_id = %s,
+                        uri_path = %s,
+                        status = 'active',
+                        last_synced_at = %s,
+                        tombstoned_at = NULL,
+                        metadata_json = %s
+                    WHERE tenant_id = %s AND id = %s
+                    RETURNING *
+                    """,
+                    (
+                        parent_space_id,
+                        eff_subject,
+                        cursor.external_etag,
+                        cursor.content_sha256,
+                        cursor.resource_id,
+                        cursor.attachment_id,
+                        cursor.source_id,
+                        cursor.uri_path,
+                        synced_utc,
+                        Jsonb(cursor.metadata),
+                        ctx.tenant_id,
+                        target_id,
+                    ),
+                )
+            else:
+                try:
+                    await cur.execute(
+                        """
+                        INSERT INTO sync_cursors (
+                            id, tenant_id, connector_id, space_id, subject_id,
+                            external_id, external_etag, content_sha256,
+                            resource_id, attachment_id, source_id, uri_path,
+                            status, last_synced_at, tombstoned_at, metadata_json
+                        ) VALUES (
+                            %s, %s, %s, %s, %s,
+                            %s, %s, %s,
+                            %s, %s, %s, %s,
+                            'active', %s, NULL, %s
+                        )
+                        RETURNING *
+                        """,
+                        (
+                            cursor.id,
+                            ctx.tenant_id,
+                            cursor.connector_id,
+                            parent_space_id,
+                            eff_subject,
+                            cursor.external_id,
+                            cursor.external_etag,
+                            cursor.content_sha256,
+                            cursor.resource_id,
+                            cursor.attachment_id,
+                            cursor.source_id,
+                            cursor.uri_path,
+                            synced_utc,
+                            Jsonb(cursor.metadata),
+                        ),
+                    )
+                except psycopg.errors.InsufficientPrivilege as exc:
+                    raise PermissionError("Cross-tenant cursor write denied by RLS") from exc
+                except psycopg.errors.UniqueViolation as exc:
+                    raise ConflictError(f"Sync cursor {cursor.id!r} already exists") from exc
+            stored = await cur.fetchone()
+            assert stored is not None
+            await cur.execute(
+                """
+                UPDATE sync_connectors
+                SET last_sync_at = %s, updated_at = %s
+                WHERE tenant_id = %s AND id = %s
+                """,
+                (now_utc, now_utc, ctx.tenant_id, cursor.connector_id),
+            )
+            return _row_to_sync_cursor(stored)
+
+    @staticmethod
+    def _matches_parent_bucket(
+        *,
+        row_space_id: str,
+        row_vis: str,
+        row_subj: str,
+        row_agent: str,
+        row_uri: str,
+        parent_space_id: str,
+        parent_vis: str,
+        parent_subj: str,
+        parent_agent: str,
+        parent_uri: str,
+    ) -> bool:
+        if row_space_id != parent_space_id or row_vis != parent_vis:
+            return False
+        if parent_vis == Visibility.PRIVATE.value and row_subj != parent_subj:
+            return False
+        if parent_vis == Visibility.AGENT.value and row_agent != parent_agent:
+            return False
+        if parent_vis == Visibility.RESTRICTED.value:
+            p_norm = parent_uri.rstrip("/")
+            if p_norm and p_norm != "mem://":
+                r_norm = row_uri.rstrip("/")
+                if r_norm != p_norm and not r_norm.startswith(f"{p_norm}/"):
+                    return False
+        return True
+
+    async def _validate_cursor_refs_pg(
+        self,
+        cur: Any,
+        ctx: RequestContext,
+        *,
+        cursor: SyncCursorRecord,
+        parent_space_id: str,
+        parent_vis: str,
+        parent_subj: str,
+        parent_agent: str,
+        parent_uri: str,
+    ) -> None:
+        if cursor.attachment_id:
+            att_acl_sql, att_acl_params = _scoped_acl_clause(ctx, "att", write=True)
+            await cur.execute(
+                f"""
+                SELECT att.space_id, att.subject_id, att.agent_id, att.visibility, att.uri_path
+                FROM memory_attachments att
+                WHERE att.tenant_id = %s AND att.id = %s
+                  AND att.status = 'active' AND att.deleted_at IS NULL
+                  AND {att_acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, cursor.attachment_id, *att_acl_params],
+            )
+            att_row = await cur.fetchone()
+            if att_row is None or not self._matches_parent_bucket(
+                row_space_id=str(att_row["space_id"]),
+                row_vis=str(att_row["visibility"]),
+                row_subj=str(att_row["subject_id"]),
+                row_agent=str(att_row["agent_id"]),
+                row_uri=str(att_row["uri_path"]),
+                parent_space_id=parent_space_id,
+                parent_vis=parent_vis,
+                parent_subj=parent_subj,
+                parent_agent=parent_agent,
+                parent_uri=parent_uri,
+            ):
+                raise PermissionError(
+                    "Referenced attachment_id does not belong to connector space/visibility bucket"
+                )
+
+        if cursor.resource_id:
+            res_acl_sql, res_acl_params = _scoped_acl_clause(ctx, "r", write=True)
+            await cur.execute(
+                f"""
+                SELECT r.space_id, r.subject_id, r.agent_id, r.visibility, r.uri_path
+                FROM memory_resources r
+                WHERE r.tenant_id = %s AND r.id = %s
+                  AND r.status = 'active' AND r.deleted_at IS NULL
+                  AND {res_acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, cursor.resource_id, *res_acl_params],
+            )
+            res_row = await cur.fetchone()
+            if res_row is None or not self._matches_parent_bucket(
+                row_space_id=str(res_row["space_id"]),
+                row_vis=str(res_row["visibility"]),
+                row_subj=str(res_row["subject_id"]),
+                row_agent=str(res_row["agent_id"]),
+                row_uri=str(res_row["uri_path"]),
+                parent_space_id=parent_space_id,
+                parent_vis=parent_vis,
+                parent_subj=parent_subj,
+                parent_agent=parent_agent,
+                parent_uri=parent_uri,
+            ):
+                raise PermissionError(
+                    "Referenced resource_id does not belong to connector space/visibility bucket"
+                )
+
+        if cursor.source_id and cursor.source_id != cursor.resource_id:
+            await cur.execute(
+                """
+                SELECT space_id, subject_id, agent_id, visibility, uri_hint
+                FROM memory_sources
+                WHERE tenant_id = %s AND id = %s
+                LIMIT 1
+                """,
+                (ctx.tenant_id, cursor.source_id),
+            )
+            src_row = await cur.fetchone()
+            if src_row is not None:
+                if not self._matches_parent_bucket(
+                    row_space_id=str(src_row["space_id"]),
+                    row_vis=str(src_row["visibility"]),
+                    row_subj=str(src_row["subject_id"]),
+                    row_agent=str(src_row["agent_id"]),
+                    row_uri=str(src_row["uri_hint"] or parent_uri),
+                    parent_space_id=parent_space_id,
+                    parent_vis=parent_vis,
+                    parent_subj=parent_subj,
+                    parent_agent=parent_agent,
+                    parent_uri=parent_uri,
+                ):
+                    raise PermissionError(
+                        "Referenced source_id does not belong to connector space/visibility bucket"
+                    )
+            else:
+                res_acl_sql, res_acl_params = _scoped_acl_clause(ctx, "r", write=True)
+                await cur.execute(
+                    f"""
+                    SELECT r.space_id, r.subject_id, r.agent_id, r.visibility, r.uri_path
+                    FROM memory_resources r
+                    WHERE r.tenant_id = %s AND r.id = %s
+                      AND r.status = 'active' AND r.deleted_at IS NULL
+                      AND {res_acl_sql}
+                    LIMIT 1
+                    """,
+                    [ctx.tenant_id, cursor.source_id, *res_acl_params],
+                )
+                res_row = await cur.fetchone()
+                if res_row is None or not self._matches_parent_bucket(
+                    row_space_id=str(res_row["space_id"]),
+                    row_vis=str(res_row["visibility"]),
+                    row_subj=str(res_row["subject_id"]),
+                    row_agent=str(res_row["agent_id"]),
+                    row_uri=str(res_row["uri_path"]),
+                    parent_space_id=parent_space_id,
+                    parent_vis=parent_vis,
+                    parent_subj=parent_subj,
+                    parent_agent=parent_agent,
+                    parent_uri=parent_uri,
+                ):
+                    raise PermissionError(
+                        "Referenced source_id does not belong to connector space/visibility bucket"
+                    )
+
+    async def list_sync_cursors(
+        self,
+        ctx: RequestContext,
+        connector_id: str,
+        *,
+        status: SyncCursorStatus | None = None,
+        limit: int = 500,
+        offset: int = 0,
+    ) -> tuple[list[SyncCursorRecord], int]:
+        if limit <= 0:
+            return [], 0
+        safe_offset = max(0, offset)
+        acl_sql, acl_params = _scoped_acl_clause(ctx, "sc")
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT 1 FROM sync_connectors sc
+                WHERE sc.tenant_id = %s AND sc.id = %s
+                  AND {acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, connector_id, *acl_params],
+            )
+            if await cur.fetchone() is None:
+                return [], 0
+            clauses = ["c.tenant_id = %s", "c.connector_id = %s"]
+            params: list[Any] = [ctx.tenant_id, connector_id]
+            if status is not None:
+                clauses.append("c.status = %s")
+                params.append(SyncCursorStatus(status).value)
+            where_sql = " AND ".join(clauses)
+            await cur.execute(
+                f"SELECT COUNT(*) AS total FROM sync_cursors c WHERE {where_sql}",
+                params,
+            )
+            total_row = await cur.fetchone()
+            total = int(total_row["total"]) if total_row is not None else 0
+            await cur.execute(
+                f"""
+                SELECT c.* FROM sync_cursors c
+                WHERE {where_sql}
+                ORDER BY c.last_synced_at DESC, c.id DESC
+                LIMIT %s OFFSET %s
+                """,
+                [*params, limit, safe_offset],
+            )
+            rows = await cur.fetchall()
+            return [_row_to_sync_cursor(r) for r in rows], total
+
+    async def tombstone_sync_cursors(
+        self, ctx: RequestContext, connector_id: str, external_ids: list[str]
+    ) -> list[SyncCursorRecord]:
+        clean_ids = list(dict.fromkeys(eid for eid in external_ids if eid))
+        write_acl_sql, write_acl_params = _scoped_acl_clause(ctx, "sc", write=True)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                """
+                SELECT id, space_id, visibility FROM sync_connectors
+                WHERE tenant_id = %s AND id = %s
+                LIMIT 1
+                FOR UPDATE
+                """,
+                (ctx.tenant_id, connector_id),
+            )
+            parent = await cur.fetchone()
+            if parent is None:
+                return []
+            parent_space_id = str(parent["space_id"])
+            await cur.execute(
+                "SELECT kind, owner_id FROM spaces WHERE tenant_id = %s AND id = %s LIMIT 1",
+                (ctx.tenant_id, parent_space_id),
+            )
+            space_row = await cur.fetchone()
+            if (
+                space_row is not None
+                and space_row["kind"] == SpaceKind.PERSONAL.value
+                and space_row["owner_id"] != ctx.user_id
+            ):
+                raise PermissionError("Cannot tombstone cursors in another user's personal space")
+            if str(parent["visibility"]) == Visibility.TEAM.value and not (
+                eval_acl_manage_access(ctx, parent_space_id, space_row)
+            ):
+                raise PermissionError(
+                    "Only space owner or tenant admin may tombstone a team-visible connector"
+                )
+            await cur.execute(
+                f"""
+                SELECT 1 FROM sync_connectors sc
+                WHERE sc.tenant_id = %s AND sc.id = %s
+                  AND {write_acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, connector_id, *write_acl_params],
+            )
+            if await cur.fetchone() is None:
+                raise PermissionError("Write ACL denied for parent sync connector")
+            if not clean_ids:
+                return []
+
+            now_utc = utc_now()
+            await cur.execute(
+                """
+                UPDATE sync_cursors
+                SET status = 'tombstoned', tombstoned_at = %s
+                WHERE tenant_id = %s AND connector_id = %s
+                  AND status = 'active'
+                  AND external_id = ANY(%s)
+                RETURNING *
+                """,
+                (now_utc, ctx.tenant_id, connector_id, clean_ids),
+            )
+            rows = await cur.fetchall()
+            if not rows:
+                return []
+            await cur.execute(
+                """
+                UPDATE sync_connectors
+                SET last_sync_at = %s, updated_at = %s
+                WHERE tenant_id = %s AND id = %s
+                """,
+                (now_utc, now_utc, ctx.tenant_id, connector_id),
+            )
+            records = [_row_to_sync_cursor(r) for r in rows]
+            records.sort(key=lambda r: (r.last_synced_at, r.id), reverse=True)
+            return records
+
+    async def list_active_memories_by_source(
+        self, ctx: RequestContext, space_id: str, source_id: str
+    ) -> list[MemoryItem]:
+        if not source_id:
+            return []
+        acl_sql, acl_params = _acl_clause(ctx, write=False)
+        async with self._tenant_tx(ctx.tenant_id) as cur:
+            await cur.execute(
+                f"""
+                SELECT m.*
+                FROM memory_items m
+                WHERE m.tenant_id = %s AND m.space_id = %s
+                  AND m.status = 'active' AND m.valid_to IS NULL
+                  AND {acl_sql}
+                  AND EXISTS (
+                      SELECT 1 FROM memory_provenance p
+                      WHERE p.tenant_id = m.tenant_id
+                        AND p.memory_id = m.id
+                        AND p.source_id = %s
+                  )
+                ORDER BY m.recorded_at ASC, m.id ASC
+                """,
+                [ctx.tenant_id, space_id, *acl_params, source_id],
+            )
+            rows = await cur.fetchall()
+            return await self._hydrate_items(cur, ctx.tenant_id, rows)

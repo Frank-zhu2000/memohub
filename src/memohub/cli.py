@@ -1350,7 +1350,197 @@ def build_parser() -> argparse.ArgumentParser:
     )
     grep_parser.add_argument("grep_args", nargs=argparse.REMAINDER)
 
+    watch_parser = subparsers.add_parser(
+        "watch",
+        help="Watch a local directory and incrementally sync changes via /v1/* HTTP APIs",
+    )
+    watch_parser.add_argument("directory", help="Local directory to watch and sync")
+    watch_parser.add_argument("--space", default="personal:owner", help="Target space_id")
+    watch_parser.add_argument("--connector-name", default="", help="Optional connector name")
+    watch_parser.add_argument(
+        "--visibility",
+        choices=("private", "agent", "team", "restricted"),
+        default="private",
+    )
+    watch_parser.add_argument("--uri-prefix", default="mem://connectors/watch")
+    watch_parser.add_argument("--interval", type=float, default=2.0, help="Poll interval seconds")
+    watch_parser.add_argument(
+        "--once", action="store_true", default=False, help="Run a single sync scan and exit"
+    )
+    watch_parser.add_argument(
+        "--include-media",
+        action="store_true",
+        default=False,
+        help="Also upload images/PDF/audio via /v1/spaces/{space_id}/attachments",
+    )
+    watch_parser.add_argument("--base-url", default=None, help="MemoHub API base URL")
+    watch_parser.add_argument("--api-key", default=None, help="Optional Team Bearer API key")
+    watch_parser.add_argument("--tenant-id", default=None, help="Tenant identifier header")
+    watch_parser.add_argument("--user-id", default=None, help="User identifier header")
+    watch_parser.add_argument("--agent-id", default=None, help="Agent identifier header")
+    watch_parser.add_argument("--roles", default=None, help="Comma-separated roles header")
+    watch_parser.add_argument("--json", action="store_true", default=False, dest="as_json")
+
+    git_parser = subparsers.add_parser(
+        "ingest-git",
+        help="Incrementally ingest Git commits and tracked docs/code via /v1/* HTTP APIs",
+    )
+    git_parser.add_argument("repo_path", metavar="repo", help="Path to local Git repository")
+    git_parser.add_argument("--space", default="personal:owner", help="Target space_id")
+    git_parser.add_argument("--connector-name", default="", help="Optional connector name")
+    git_parser.add_argument(
+        "--visibility",
+        choices=("private", "agent", "team", "restricted"),
+        default="private",
+    )
+    git_parser.add_argument("--uri-prefix", default="mem://connectors/git")
+    git_parser.add_argument("--max-commits", type=int, default=50)
+    git_parser.add_argument(
+        "--include-files",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Also incrementally sync tracked text/code files (default: true)",
+    )
+    git_parser.add_argument("--base-url", default=None, help="MemoHub API base URL")
+    git_parser.add_argument("--api-key", default=None, help="Optional Team Bearer API key")
+    git_parser.add_argument("--tenant-id", default=None, help="Tenant identifier header")
+    git_parser.add_argument("--user-id", default=None, help="User identifier header")
+    git_parser.add_argument("--agent-id", default=None, help="Agent identifier header")
+    git_parser.add_argument("--roles", default=None, help="Comma-separated roles header")
+    git_parser.add_argument("--json", action="store_true", default=False, dest="as_json")
+
     return parser
+
+
+def _build_connector_conn_cfg(args: argparse.Namespace) -> Any:
+    from memohub.connectors import ConnectorConnectionConfig
+
+    cfg = Settings()
+    base_url = (
+        args.base_url
+        or os.getenv("MEMOHUB_URL")
+        or f"http://{_loopback_connect_host(cfg.host)}:{cfg.port}"
+    ).rstrip("/")
+    api_key = (args.api_key if args.api_key is not None else cfg.api_key).strip()
+    tenant_id = (args.tenant_id or os.getenv("MEMOHUB_TENANT_ID") or "local").strip()
+    user_id = (args.user_id or os.getenv("MEMOHUB_USER_ID") or "owner").strip()
+    agent_id = (args.agent_id or os.getenv("MEMOHUB_AGENT_ID") or "connector").strip()
+    raw_roles = args.roles if args.roles is not None else os.getenv("MEMOHUB_ROLES", "owner")
+    roles = tuple(r.strip() for r in raw_roles.split(",") if r.strip()) or ("owner",)
+    return ConnectorConnectionConfig(
+        base_url=base_url,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        agent_id=agent_id,
+        roles=roles,
+        api_key=api_key,
+    )
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    from dataclasses import asdict
+
+    from memohub.connectors import (
+        DirectoryWatchConnector,
+        MemoHubConnectorClient,
+        WatchConfig,
+    )
+    from memohub.models import Visibility
+
+    conn_cfg = _build_connector_conn_cfg(args)
+    secrets = (*_env_fallback_secrets(), conn_cfg.api_key)
+    watch_cfg = WatchConfig(
+        root_dir=Path(args.directory),
+        space_id=args.space.strip(),
+        connector_name=args.connector_name.strip(),
+        visibility=Visibility(args.visibility),
+        uri_prefix=args.uri_prefix.strip(),
+        include_media=bool(args.include_media),
+    )
+
+    async def _run() -> dict[str, Any]:
+        client = MemoHubConnectorClient(conn_cfg)
+        connector = DirectoryWatchConnector(client, watch_cfg)
+        try:
+            if args.once:
+                report = await connector.sync_once()
+                return asdict(report)
+            reports = await connector.watch_loop(interval_s=max(0.2, float(args.interval)))
+            return asdict(reports[-1]) if reports else {}
+        finally:
+            await client.aclose()
+
+    try:
+        payload = asyncio.run(_run())
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:
+        safe = redact_secrets(redact_dsn(str(exc) or type(exc).__name__), secrets)
+        print(f"Error: watch failed: {safe}", file=sys.stderr)
+        return 1
+
+    if args.as_json:
+        print(redact_secrets(json.dumps(payload, ensure_ascii=False, indent=2), secrets))
+        return 0
+    print(
+        f"MemoHub watch synced (connector={payload.get('connector_id')}, "
+        f"scanned={payload.get('scanned_files', 0)}, "
+        f"ingested={payload.get('ingested_files', 0)}, "
+        f"skipped={payload.get('skipped_unchanged', 0)}, "
+        f"tombstoned={payload.get('tombstoned_files', 0)})"
+    )
+    return 0
+
+
+def _cmd_ingest_git(args: argparse.Namespace) -> int:
+    from dataclasses import asdict
+
+    from memohub.connectors import (
+        GitIngestConfig,
+        GitIngestConnector,
+        MemoHubConnectorClient,
+    )
+    from memohub.models import Visibility
+
+    conn_cfg = _build_connector_conn_cfg(args)
+    secrets = (*_env_fallback_secrets(), conn_cfg.api_key)
+    git_cfg = GitIngestConfig(
+        repo_dir=Path(args.repo_path),
+        space_id=args.space.strip(),
+        connector_name=args.connector_name.strip(),
+        visibility=Visibility(args.visibility),
+        uri_prefix=args.uri_prefix.strip(),
+        max_commits=max(1, int(args.max_commits)),
+        include_files=bool(args.include_files),
+    )
+
+    async def _run() -> dict[str, Any]:
+        client = MemoHubConnectorClient(conn_cfg)
+        connector = GitIngestConnector(client, git_cfg)
+        try:
+            report = await connector.sync_once()
+            return asdict(report)
+        finally:
+            await client.aclose()
+
+    try:
+        payload = asyncio.run(_run())
+    except Exception as exc:
+        safe = redact_secrets(redact_dsn(str(exc) or type(exc).__name__), secrets)
+        print(f"Error: ingest-git failed: {safe}", file=sys.stderr)
+        return 1
+
+    if args.as_json:
+        print(redact_secrets(json.dumps(payload, ensure_ascii=False, indent=2), secrets))
+        return 0
+    print(
+        f"MemoHub ingest-git synced (connector={payload.get('connector_id')}, "
+        f"head={str(payload.get('head_sha', ''))[:12]}, "
+        f"commits={payload.get('ingested_commits', 0)}, "
+        f"files={payload.get('ingested_files', 0)}, "
+        f"tombstoned={payload.get('tombstoned_files', 0)})"
+    )
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1381,6 +1571,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_eval(args)
     if args.command == "eval-memorybench":
         return _cmd_eval_memorybench(args)
+    if args.command == "watch":
+        return _cmd_watch(args)
+    if args.command == "ingest-git":
+        return _cmd_ingest_git(args)
     parser.error(f"Unknown command: {args.command}")
     return 2
 

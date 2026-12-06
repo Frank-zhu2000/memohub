@@ -7,11 +7,12 @@ from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
-from memohub.exceptions import ConflictError
+from memohub.exceptions import ConflictError, InvalidInputError
 from memohub.models import (
     AclEntry,
     AclPermission,
     ColdArchiveBlob,
+    ConnectorKind,
     EntityAliasRecord,
     EntityRecord,
     ErasureRequestRecord,
@@ -41,6 +42,9 @@ from memohub.models import (
     SpaceRecord,
     SubjectKeyRecord,
     SubjectKeyStatus,
+    SyncConnectorRecord,
+    SyncCursorRecord,
+    SyncCursorStatus,
     TenantQuotaRecord,
     UsageLedgerEntry,
     UsageOperation,
@@ -6309,6 +6313,8 @@ async def assert_v10_m2_erasure_preview_verify_and_audit_contract(
         "entity_aliases",
         "scoped_api_keys",
         "memory_attachments",
+        "sync_cursors",
+        "sync_connectors",
         "active_keys",
     }
     assert admin_preview["items"] == 3  # mem_alice_team + obs_hop1 + obs_hop2
@@ -6363,11 +6369,13 @@ async def assert_v10_m2_erasure_preview_verify_and_audit_contract(
         "entity_aliases",
         "scoped_api_keys",
         "memory_attachments",
+        "sync_cursors",
+        "sync_connectors",
     ):
         assert admin_preview[key] == admin_erased[key], f"Mismatch on {key}"
     assert admin_preview["active_keys"] == admin_erased["destroyed_keys"] == 0
 
-    # Independent post-scan confirms strictly ZERO residue across all 21 keys
+    # Independent post-scan confirms strictly ZERO residue across all 25 keys
     post_admin_residue = await repo.verify_subject_erasure_residue(admin, None, "alice")
     expected_verify_keys = {
         "items",
@@ -6388,6 +6396,8 @@ async def assert_v10_m2_erasure_preview_verify_and_audit_contract(
         "entity_aliases",
         "scoped_api_keys",
         "memory_attachments",
+        "sync_cursors",
+        "sync_connectors",
         "active_subject_keys",
         "memory_vec",
         "memory_fts",
@@ -7915,6 +7925,224 @@ async def assert_v11_m3_scoped_api_keys_contract(
     assert sum(res.values()) == 0, res
 
 
+async def assert_v12_m2_connectors_cursors_and_source_memories_contract(
+    repo: StorageRepository, dim: int
+) -> None:
+    """Dual-DB contract for 012 sync_connectors/sync_cursors, ACL, source lookup & 25-table RTBF."""
+    tenant_id = "tenant_v12_m2_erase"
+    other_tenant = RequestContext(
+        tenant_id="tenant_v12_m2_other", user_id="boss", agent_id="ag_boss", roles=["admin"]
+    )
+    owner = RequestContext(
+        tenant_id=tenant_id, user_id="lead", agent_id="ag_lead", roles=["member"]
+    )
+    admin = RequestContext(
+        tenant_id=tenant_id, user_id="boss", agent_id="ag_boss", roles=["admin"]
+    )
+    alice = RequestContext(
+        tenant_id=tenant_id, user_id="alice", agent_id="ag_alice", roles=["member"]
+    )
+    bob_ro = RequestContext(
+        tenant_id=tenant_id, user_id="bob", agent_id="ag_bob", roles=["member"]
+    )
+    space = "team:m2_sync"
+
+    await repo.ensure_space(
+        owner,
+        SpaceRecord(
+            id=space,
+            tenant_id=tenant_id,
+            kind=SpaceKind.TEAM,
+            owner_id="lead",
+            default_visibility=Visibility.TEAM,
+        ),
+    )
+    await repo.grant_acl(
+        owner,
+        AclEntry(
+            id="acl_v12m2_alice_w",
+            tenant_id=tenant_id,
+            space_id=space,
+            resource_uri_prefix="mem://",
+            principal_id="alice",
+            permission=AclPermission.WRITE,
+        ),
+    )
+    await repo.grant_acl(
+        owner,
+        AclEntry(
+            id="acl_v12m2_bob_r",
+            tenant_id=tenant_id,
+            space_id=space,
+            resource_uri_prefix="mem://",
+            principal_id="bob",
+            permission=AclPermission.READ,
+        ),
+    )
+
+    # Anti-laundering: write-ACL member CANNOT create a TEAM connector
+    with pytest.raises(PermissionError):
+        await repo.upsert_sync_connector(
+            alice,
+            SyncConnectorRecord(
+                id="conn_v12m2_launder",
+                tenant_id=tenant_id,
+                space_id=space,
+                subject_id="alice",
+                agent_id="ag_alice",
+                kind=ConnectorKind.WATCH,
+                name="launder",
+                visibility=Visibility.TEAM,
+            ),
+        )
+
+    # Alice creates PRIVATE connector; space owner creates TEAM connector
+    c_priv = await repo.upsert_sync_connector(
+        alice,
+        SyncConnectorRecord(
+            id="conn_v12m2_priv",
+            tenant_id=tenant_id,
+            space_id=space,
+            subject_id="alice",
+            agent_id="ag_alice",
+            kind=ConnectorKind.WATCH,
+            name="alice-notes",
+            visibility=Visibility.PRIVATE,
+            uri_path="mem://private/alice/connectors/watch/",
+            credential_ref="env:ALICE_SYNC_TOKEN",
+            config={"interval_s": 5},
+        ),
+    )
+    c_team = await repo.upsert_sync_connector(
+        owner,
+        SyncConnectorRecord(
+            id="conn_v12m2_team",
+            tenant_id=tenant_id,
+            space_id=space,
+            subject_id="lead",
+            agent_id="ag_lead",
+            kind=ConnectorKind.GIT,
+            name="team-repo",
+            visibility=Visibility.TEAM,
+            uri_path="mem://team/m2_sync/connectors/git/",
+            config={"max_commits": 25},
+        ),
+    )
+    assert c_priv.cursor_count == 0 and c_team.cursor_count == 0
+
+    # ACL isolation: admin cannot read Alice's PRIVATE connector; cross-tenant sees 0
+    assert await repo.get_sync_connector(admin, c_priv.id) is None
+    assert await repo.get_sync_connector(other_tenant, c_team.id) is None
+    assert await repo.get_sync_connector(bob_ro, c_team.id) is not None
+
+    # Cursor upsert, wrong-space guard, read/write ACL, tombstone & reactivation
+    with pytest.raises(InvalidInputError):
+        await repo.upsert_sync_cursor(
+            alice,
+            SyncCursorRecord(
+                id="cur_v12m2_bad_space",
+                tenant_id=tenant_id,
+                connector_id=c_priv.id,
+                space_id="team:wrong",
+                subject_id="alice",
+                external_id="file:bad.md",
+            ),
+        )
+    with pytest.raises(PermissionError):
+        await repo.upsert_sync_cursor(
+            bob_ro,
+            SyncCursorRecord(
+                id="cur_v12m2_bob_denied",
+                tenant_id=tenant_id,
+                connector_id=c_team.id,
+                space_id=space,
+                subject_id="bob",
+                external_id="commit:abc",
+            ),
+        )
+
+    cur1 = await repo.upsert_sync_cursor(
+        alice,
+        SyncCursorRecord(
+            id="cur_v12m2_1",
+            tenant_id=tenant_id,
+            connector_id=c_priv.id,
+            space_id=space,
+            subject_id="alice",
+            external_id="file:README.md",
+            content_sha256="1" * 64,
+            source_id="src_v12m2_1",
+            uri_path="mem://private/alice/connectors/watch/README.md",
+        ),
+    )
+    assert cur1.status == SyncCursorStatus.ACTIVE
+    reloaded = await repo.get_sync_connector(alice, c_priv.id)
+    assert reloaded is not None and reloaded.cursor_count == 1 and reloaded.last_sync_at is not None
+
+    tombstoned = await repo.tombstone_sync_cursors(alice, c_priv.id, ["file:README.md"])
+    assert len(tombstoned) == 1 and tombstoned[0].status == SyncCursorStatus.TOMBSTONED
+    assert tombstoned[0].tombstoned_at is not None
+    assert await repo.tombstone_sync_cursors(alice, c_priv.id, ["file:README.md"]) == []
+
+    # list_active_memories_by_source enforces SQL 4-tier ACL + active valid_to IS NULL
+    src_doc = MemorySource(
+        id="src_v12m2_1",
+        tenant_id=tenant_id,
+        space_id=space,
+        subject_id="alice",
+        content="README 内容",
+        content_hash="h_src_v12m2_1",
+        operation_id="op_v12m2_1",
+    )
+    await repo.save_source(alice, src_doc)
+    mem_priv = MemoryItem(
+        id="mem_v12m2_priv",
+        tenant_id=tenant_id,
+        space_id=space,
+        user_id="alice",
+        agent_id="ag_alice",
+        visibility=Visibility.PRIVATE,
+        uri_path="mem://private/alice/doc.md",
+        text="私有源记忆",
+        content_hash="h_mem_v12m2_priv",
+        source_ids=["src_v12m2_1"],
+    )
+    mem_team = MemoryItem(
+        id="mem_v12m2_team",
+        tenant_id=tenant_id,
+        space_id=space,
+        user_id="alice",
+        agent_id="ag_alice",
+        visibility=Visibility.TEAM,
+        uri_path="mem://team/m2_sync/doc.md",
+        text="团队源记忆",
+        content_hash="h_mem_v12m2_team",
+        source_ids=["src_v12m2_1"],
+    )
+    await repo.upsert_memory(alice, mem_priv, deterministic_embed(mem_priv.text, dim))
+    await repo.upsert_memory(alice, mem_team, deterministic_embed(mem_team.text, dim))
+    assert {
+        m.id for m in await repo.list_active_memories_by_source(alice, space, "src_v12m2_1")
+    } == {"mem_v12m2_priv", "mem_v12m2_team"}
+    assert [
+        m.id for m in await repo.list_active_memories_by_source(admin, space, "src_v12m2_1")
+    ] == ["mem_v12m2_team"]
+    assert await repo.list_active_memories_by_source(other_tenant, space, "src_v12m2_1") == []
+
+    # 25-table RTBF erasure leaves 0 residue for alice (and clean up lead for SQLite audit)
+    prev = await repo.preview_subject_erasure(alice, space, "alice")
+    assert prev["sync_connectors"] == 1 and prev["sync_cursors"] == 1
+    erased = await repo.cascade_erase_subject(alice, space, "alice")
+    assert erased["sync_connectors"] == 1 and erased["sync_cursors"] == 1
+    residue = await repo.verify_subject_erasure_residue(alice, space, "alice")
+    assert len(residue) == 25
+    assert residue["sync_connectors"] == 0 and residue["sync_cursors"] == 0
+    assert sum(residue.values()) == 0, residue
+
+    assert await repo.delete_sync_connector(owner, c_team.id) is True
+    assert await repo.delete_sync_connector(owner, c_team.id) is False
+
+
 async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_bitemporal_and_hybrid_search(repo, dim)
     await assert_zero_acl_and_cross_tenant_leakage(repo, dim)
@@ -7934,3 +8162,4 @@ async def run_storage_contract_suite(repo: StorageRepository, dim: int) -> None:
     await assert_v11_m1_resources_tags_grep_and_erasure_contract(repo, dim)
     await assert_v11_m2_evolution_mental_models_and_aliases_contract(repo, dim)
     await assert_v11_m3_scoped_api_keys_contract(repo, dim)
+    await assert_v12_m2_connectors_cursors_and_source_memories_contract(repo, dim)

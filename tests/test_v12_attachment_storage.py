@@ -182,7 +182,7 @@ def _attachment_to_pg_row(att: AttachmentRecord) -> dict[str, Any]:
 def test_storage_repository_attachment_contract_and_23_pg_force_rls_tables() -> None:
     """Verify 93 abstract StorageRepository methods & 23 FORCE RLS tables in PG DDL."""
     abstracts = StorageRepository.__abstractmethods__
-    assert len(abstracts) == 94
+    assert len(abstracts) == 102
 
     expected_attachment_methods = (
         "insert_attachment",
@@ -236,7 +236,7 @@ def test_storage_repository_attachment_contract_and_23_pg_force_rls_tables() -> 
     ]
     assert sig_upd.parameters["parse_status"].kind is inspect.Parameter.KEYWORD_ONLY
 
-    assert len(PostgresRepository._TENANT_TABLES) == 23
+    assert len(PostgresRepository._TENANT_TABLES) == 25
     assert "memory_attachments" in PostgresRepository._TENANT_TABLES
     ddl = render_postgres_migration_sql(1024)
     assert "CREATE TABLE IF NOT EXISTS memory_attachments" in ddl
@@ -825,7 +825,7 @@ async def test_sqlite_storage_bytes_accounting_and_23_table_zero_residue_erasure
         assert admin_erased["destroyed_keys"] == 0
 
         admin_residue = await repo.verify_subject_erasure_residue(admin, None, "alice")
-        assert len(admin_residue) == 23
+        assert len(admin_residue) == 25
         assert admin_residue["memory_attachments"] == 0
         assert sum(admin_residue.values()) == 0
 
@@ -843,7 +843,7 @@ async def test_sqlite_storage_bytes_accounting_and_23_table_zero_residue_erasure
         assert pers_erased["destroyed_keys"] == 1
 
         pers_residue = await repo.verify_subject_erasure_residue(alice, "personal:alice", "alice")
-        assert len(pers_residue) == 23
+        assert len(pers_residue) == 25
         assert pers_residue["memory_attachments"] == 0
         assert pers_residue["active_subject_keys"] == 0
         assert sum(pers_residue.values()) == 0

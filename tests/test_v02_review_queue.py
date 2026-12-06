@@ -201,7 +201,7 @@ def test_v02_m2_review_models_policy_helpers_and_dual_003_migrations() -> None:
         "decide_review",
     ):
         assert method in abstracts, method
-    assert len(abstracts) == 94
+    assert len(abstracts) == 102
     with pytest.raises(TypeError):
         StorageRepository()  # type: ignore[abstract]
 

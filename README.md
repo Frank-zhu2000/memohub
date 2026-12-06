@@ -143,7 +143,7 @@ uv run memohub up --mode personal --with-mcp
 | 服务入口 | 默认地址 | 说明 |
 | :--- | :--- | :--- |
 | **Web 治理控制台** | `http://127.0.0.1:8765/console` | 零 Node/Vite 构建、零外部 CDN，支持 `?embed=1&theme=dark` 宿主嵌入 |
-| **REST API & Swagger** | `http://127.0.0.1:8765/docs` | OpenAPI 3.1（63 路径 / 80 操作 / 14 标签），静态快照见 [`docs/openapi.json`](./docs/openapi.json) |
+| **REST API & Swagger** | `http://127.0.0.1:8765/docs` | OpenAPI 3.1（67 路径 / 87 操作 / 15 标签），静态快照见 [`docs/openapi.json`](./docs/openapi.json) |
 | **Mem0 协议兼容基址** | `http://127.0.0.1:8765/compat/mem0` | 兼容 `/v1/ping`、`/v1/memories`、`/v3/memories/*`，现有客户端平滑迁移 |
 | **Streamable HTTP MCP** | `http://127.0.0.1:8766/mcp` | 加 `--with-mcp` 拉起，暴露 12 个纯 HTTP 薄壳 MCP 工具 |
 | **零代码 LLM Proxy** | `http://127.0.0.1:8767` | 运行 `memohub proxy` 拉起，透明代理 OpenAI 与 Anthropic 接口（Fail-Open） |

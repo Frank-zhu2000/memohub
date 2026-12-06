@@ -507,7 +507,7 @@ def test_storage_repository_dream_abstract_contract_has_44_methods() -> None:
         method = getattr(StorageRepository, method_name)
         assert inspect.iscoroutinefunction(method), f"{method_name} must be async def"
 
-    assert len(abstracts) == 86
+    assert len(abstracts) == 93
 
     # Verify exact signatures and defaults
     sig_list_l1 = inspect.signature(StorageRepository.list_active_l1_for_dream)

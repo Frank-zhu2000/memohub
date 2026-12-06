@@ -446,6 +446,10 @@ class AttachmentBlobStore(ABC):
     async def delete_subject_blobs(self, tenant_id: str, subject_id: str) -> int:
         """Delete all attachment blobs owned by (tenant_id, subject_id) for RTBF."""
 
+    async def blob_exists(self, ctx: RequestContext, *, blob_uri: str) -> bool:
+        """Return True if the physical attachment blob still exists under tenant scope."""
+        return False
+
     async def aclose(self) -> None:
         """Release any exclusively owned I/O resources cleanly."""
         return None
@@ -652,6 +656,13 @@ class LocalAttachmentBlobStore(AttachmentBlobStore):
         return await asyncio.to_thread(
             self._unlink_file_and_prune, target_path, self._resolved_root()
         )
+
+    async def blob_exists(self, ctx: RequestContext, *, blob_uri: str) -> bool:
+        tenant_seg = _validate_path_segment(ctx.tenant_id, "tenant_id")
+        target_path, (uri_tenant, _, _) = self._resolve_blob_uri(blob_uri)
+        if uri_tenant != tenant_seg:
+            raise PermissionError("Cross-tenant attachment blob probe denied.")
+        return await asyncio.to_thread(target_path.is_file)
 
     async def count_subject_blobs(self, tenant_id: str, subject_id: str) -> int:
         subject_dir = self._subject_dir(tenant_id, subject_id)
@@ -922,6 +933,13 @@ class S3AttachmentBlobStore(AttachmentBlobStore):
             if not bucket_set:
                 self._known_keys.pop((tenant_seg, uri_subj_hash), None)
         return deleted
+
+    async def blob_exists(self, ctx: RequestContext, *, blob_uri: str) -> bool:
+        tenant_seg = _validate_path_segment(ctx.tenant_id, "tenant_id")
+        object_key, uri_tenant, _, _ = self._parse_blob_uri(blob_uri)
+        if uri_tenant != tenant_seg:
+            raise PermissionError("Cross-tenant S3 attachment blob probe denied.")
+        return await self._archive.head_object(object_key)
 
     async def count_subject_blobs(self, tenant_id: str, subject_id: str) -> int:
         keys = await self.list_subject_keys(tenant_id, subject_id)

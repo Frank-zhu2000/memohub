@@ -12,12 +12,14 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 from pydantic import ValidationError
 
 from memohub.config import Settings
+from memohub.core.attachment_store import AttachmentBlobStore, build_attachment_blob_store
 from memohub.core.buffer_worker import (
     ExtractionBufferWorker,
     _fact_md5,
@@ -51,6 +53,7 @@ from memohub.core.kms import KmsProvider, build_kms_provider
 from memohub.core.llm_router import ModelRouter
 from memohub.core.mental_model_service import MentalModelService
 from memohub.core.metrics import MetricsRegistry
+from memohub.core.multimodal_parsers import ParserRegistry, validate_and_sniff_attachment
 from memohub.core.query_router import route_query
 from memohub.core.quota_cost import (
     CapturedModelUsage,
@@ -93,6 +96,15 @@ from memohub.models import (
     AclGrantRequest,
     ArchiveRequest,
     ArchiveResponse,
+    AttachmentDeleteResponse,
+    AttachmentIngestMode,
+    AttachmentIngestResponse,
+    AttachmentListResponse,
+    AttachmentModality,
+    AttachmentParseMode,
+    AttachmentParseStatus,
+    AttachmentRecord,
+    AttachmentReparseRequest,
     BusinessEventKind,
     BusinessEventRequest,
     BusinessEventResponse,
@@ -187,6 +199,7 @@ from memohub.models import (
     UserProfile,
     Visibility,
     compute_subject_key_hash,
+    normalize_tags,
     utc_now,
 )
 from memohub.storage.base import (
@@ -200,6 +213,7 @@ from memohub.storage.base import (
     normalize_restricted_uri_bucket,
     recall_filters_are_empty,
     requires_review,
+    validate_attachment_write_preconditions,
 )
 
 logger = logging.getLogger(__name__)
@@ -355,6 +369,8 @@ class MemoHubEngine:
         archive: ColdArchiveBackend | None = None,
         metrics: MetricsRegistry | None = None,
         tracer: TracerBackend | None = None,
+        attachment_store: AttachmentBlobStore | None = None,
+        parser_registry: ParserRegistry | None = None,
     ) -> None:
         self.cfg = cfg
         self.repo = repo
@@ -378,6 +394,12 @@ class MemoHubEngine:
             archive if archive is not None else build_archive_backend(cfg)
         )
         self.tracer: TracerBackend = tracer if tracer is not None else build_tracer(cfg)
+        # Lazy initialization preserves Team-mode boot compatibility when archive/KMS is off.
+        self._attachment_store: AttachmentBlobStore | None = attachment_store
+        self.parser_registry: ParserRegistry = (
+            parser_registry if parser_registry is not None else ParserRegistry(cfg=cfg)
+        )
+        self._attachment_tasks: set[asyncio.Task[Any]] = set()
         self.compactor = ContextCompactionService(
             cfg=cfg,
             repo=repo,
@@ -412,6 +434,36 @@ class MemoHubEngine:
             mental_model_service=self.mental_models,
         )
 
+    def _get_attachment_store(self) -> AttachmentBlobStore:
+        """Lazily build and cache the dual-profile AttachmentBlobStore."""
+        if self._attachment_store is None:
+            self._attachment_store = build_attachment_blob_store(
+                self.cfg,
+                repo=self.repo,
+                kms=self.kms,
+                archive=self.archive,
+            )
+        return self._attachment_store
+
+    def _validate_parser_ready(
+        self, media_type: str, modality: AttachmentModality
+    ) -> None:
+        """Fail fast with ConfigurationError before writing blobs when provider config is absent."""
+        if modality == AttachmentModality.IMAGE:
+            validate_fn = getattr(self.parser_registry.vlm_client, "validate_config", None)
+            if callable(validate_fn):
+                validate_fn()
+            return
+        if modality == AttachmentModality.DOCUMENT and media_type == "application/pdf":
+            validate_fn = getattr(self.parser_registry.mineru_client, "validate_config", None)
+            if callable(validate_fn):
+                validate_fn()
+            return
+        if modality in {AttachmentModality.AUDIO, AttachmentModality.VIDEO}:
+            validate_fn = getattr(self.parser_registry.asr_client, "validate_config", None)
+            if callable(validate_fn):
+                validate_fn()
+
     def _default_model_for_operation(self, operation: UsageOperation) -> str:
         if operation == UsageOperation.EMBED:
             return self.cfg.embedding_model
@@ -422,6 +474,12 @@ class MemoHubEngine:
                 else ""
             )
             return rerank_model or self.cfg.rerank_model or "rerank"
+        if operation == UsageOperation.VLM:
+            return self.cfg.vlm_model or "vlm"
+        if operation == UsageOperation.PARSE:
+            return f"mineru-{self.cfg.mineru_mode}"
+        if operation == UsageOperation.ASR:
+            return self.cfg.asr_model or "asr"
         return getattr(self.router, "model_name", "") or self.cfg.llm_model
 
     async def record_model_usage(
@@ -703,14 +761,34 @@ class MemoHubEngine:
         await self.dream_worker.start()
 
     async def stop(self) -> None:
-        """Gracefully stop background Dream scheduler and drain pending extraction buffers."""
+        """Gracefully stop background schedulers, drain attachment tasks, and flush buffers."""
+        pending = [t for t in list(self._attachment_tasks) if not t.done()]
+        if pending:
+            done, still_pending = await asyncio.wait(pending, timeout=5.0)
+            for task in done:
+                if not task.cancelled():
+                    task.exception()
+            for task in still_pending:
+                task.cancel()
+            if still_pending:
+                await asyncio.gather(*still_pending, return_exceptions=True)
         await self.dream_worker.stop()
         await self.worker.stop()
 
     async def aclose(self) -> None:
-        """Close pluggable cache, distributed lock, KMS, archive, and tracer backends cleanly."""
+        """Close pluggable cache, lock, KMS, archive, tracer, blob store, and parsers cleanly."""
         errors: list[Exception] = []
-        for resource in (self.cache, self.lock, self.kms, self.archive, self.tracer):
+        resources: list[Any] = [
+            self.cache,
+            self.lock,
+            self.kms,
+            self.archive,
+            self.tracer,
+            self.parser_registry,
+        ]
+        if self._attachment_store is not None:
+            resources.append(self._attachment_store)
+        for resource in resources:
             aclose_fn = getattr(resource, "aclose", None)
             if callable(aclose_fn):
                 try:
@@ -771,10 +849,12 @@ class MemoHubEngine:
         subject: str,
         space_kind: SpaceKind,
         default_vis: Visibility,
+        attachment_uri: str | None = None,
+        check_qps: bool = True,
     ) -> RetainResponse:
         await self.enforce_quota(
             ctx.tenant_id,
-            check_qps=True,
+            check_qps=check_qps,
             check_monthly_tokens=True,
             check_write_capacity=False,
             incoming_bytes=len(req.content.encode("utf-8")),
@@ -837,6 +917,7 @@ class MemoHubEngine:
             metadata=res_metadata,
             tags=list(req.tags),
             media_type=req.media_type,
+            attachment_uri=attachment_uri,
             external_ref=(req.external_ref.strip() if req.external_ref else None) or None,
             created_at=now,
             updated_at=now,
@@ -887,7 +968,12 @@ class MemoHubEngine:
             return await self._retain_impl(ctx, space_id, req)
 
     async def _retain_impl(
-        self, ctx: RequestContext, space_id: str, req: RetainRequest
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        req: RetainRequest,
+        *,
+        check_qps: bool = True,
     ) -> RetainResponse:
         if not await self.repo.can_write_space(ctx, space_id):
             raise PermissionError(f"Write access denied for space {space_id!r}")
@@ -908,11 +994,12 @@ class MemoHubEngine:
                 subject=subject,
                 space_kind=space_kind,
                 default_vis=default_vis,
+                check_qps=check_qps,
             )
 
         await self.enforce_quota(
             ctx.tenant_id,
-            check_qps=True,
+            check_qps=check_qps,
             check_monthly_tokens=True,
             check_write_capacity=True,
             incoming_bytes=len(req.content.encode()),
@@ -3402,6 +3489,11 @@ class MemoHubEngine:
         resources, _ = await self.repo.list_resources(
             ctx, space_id, uri_prefix=query_prefix, as_of=normalized_as_of, limit=500
         )
+        attachments, _ = await self.repo.list_attachments(ctx, space_id, limit=500)
+        if normalized_as_of is not None:
+            attachments = [
+                a for a in attachments if _normalize_utc(a.created_at) <= normalized_as_of
+            ]
         target_subject = self._resolve_profile_target(space_id, normalized, ctx)
         profile = (
             await self._get_cached_profile(ctx, space_id, target_subject)
@@ -3409,7 +3501,12 @@ class MemoHubEngine:
             else None
         )
         return self.projector.list_uri_children(
-            normalized, items, profile=profile, slots=slots, resources=resources
+            normalized,
+            items,
+            profile=profile,
+            slots=slots,
+            resources=resources,
+            attachments=attachments,
         )
 
     async def browse_uri(
@@ -3498,6 +3595,14 @@ class MemoHubEngine:
             ctx, space_id, uri_prefix=query_prefix, as_of=normalized_as_of, limit=500
         )
         scoped_resources = self.projector.filter_resources_for_uri(query_prefix, raw_resources)
+        raw_attachments, _ = await self.repo.list_attachments(ctx, space_id, limit=500)
+        if normalized_as_of is not None:
+            raw_attachments = [
+                a for a in raw_attachments if _normalize_utc(a.created_at) <= normalized_as_of
+            ]
+        scoped_attachments = self.projector.filter_attachments_for_uri(
+            query_prefix, raw_attachments
+        )
         provenance_map: dict[str, list[MemorySource]] | None = None
         if effective_tier == UriTier.L2 and scoped_items:
             provenance_map = {}
@@ -3511,6 +3616,7 @@ class MemoHubEngine:
             provenance_map=provenance_map,
             slots=scoped_slots,
             resources=scoped_resources,
+            attachments=scoped_attachments,
         )
 
     async def _collect_personal_ref_pairs(
@@ -3761,6 +3867,7 @@ class MemoHubEngine:
                 + db_counts.get("entities", 0)
                 + db_counts.get("memory_links", 0)
                 + db_counts.get("archive_blobs", 0)
+                + db_counts.get("memory_attachments", 0)
             )
             > 0
         ):
@@ -3774,13 +3881,16 @@ class MemoHubEngine:
         subject_id: str,
         *,
         should_erase_md: bool,
-    ) -> tuple[dict[str, int], list[ColdArchiveBlob], bool]:
+    ) -> tuple[dict[str, int], list[ColdArchiveBlob], list[AttachmentRecord], bool]:
         has_personal_in_tenant = (
             await self._has_personal_md_in_tenant(ctx, space_id, subject_id)
             if should_erase_md
             else False
         )
         blobs_to_delete = await self.repo.list_subject_archive_blobs(
+            ctx, space_id, subject_id
+        )
+        attachments_to_delete = await self.repo.list_subject_attachments_for_erasure(
             ctx, space_id, subject_id
         )
         unique_blob_keys = list(
@@ -3792,13 +3902,24 @@ class MemoHubEngine:
                 "MEMOHUB_ENABLE_ARCHIVE=false; enable cold archive backend to purge "
                 "S3 objects safely."
             )
-        # Purge physical S3 objects BEFORE mutating DB so transient S3 errors leave
-        # cold_archive_blobs intact for lossless idempotent retries.
+        unique_att_uris = list(
+            dict.fromkeys(a.blob_uri for a in attachments_to_delete if a.blob_uri)
+        )
+        att_store: AttachmentBlobStore | None = (
+            self._get_attachment_store() if unique_att_uris else None
+        )
+        # Purge physical S3 & attachment blobs BEFORE mutating DB so transient I/O errors
+        # leave DB metadata intact for lossless idempotent retries.
         deleted_s3 = (
             await self.archive.delete_objects(unique_blob_keys)
             if unique_blob_keys
             else 0
         )
+        deleted_att_blobs = 0
+        if att_store is not None:
+            for att_uri in unique_att_uris:
+                if await att_store.delete_blob(ctx, blob_uri=att_uri):
+                    deleted_att_blobs += 1
         counts = await self.repo.cascade_erase_subject(ctx, space_id, subject_id)
         await self.cache.invalidate_subject(ctx.tenant_id, space_id, subject_id)
         await self.cache.invalidate_session_seen(ctx.tenant_id, space_id)
@@ -3817,6 +3938,7 @@ class MemoHubEngine:
                 + counts.get("entities", 0)
                 + counts.get("memory_links", 0)
                 + counts.get("archive_blobs", 0)
+                + counts.get("memory_attachments", 0)
             )
             > 0
         ):
@@ -3828,7 +3950,8 @@ class MemoHubEngine:
             else 0
         )
         counts["archived_objects_deleted"] = deleted_s3
-        return counts, blobs_to_delete, has_personal_in_tenant
+        counts["attachment_blobs_deleted"] = deleted_att_blobs
+        return counts, blobs_to_delete, attachments_to_delete, has_personal_in_tenant
 
     async def preview_erasure(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
@@ -3943,7 +4066,7 @@ class MemoHubEngine:
                 pre_active_key_ids = await self.repo.list_active_subject_key_ids(
                     ctx, validated_subject
                 )
-                counts, pre_blobs, has_personal_in_tenant = (
+                counts, pre_blobs, pre_attachments, has_personal_in_tenant = (
                     await self._perform_erasure_unlocked(
                         ctx,
                         target_space_id,
@@ -3978,6 +4101,21 @@ class MemoHubEngine:
                         for object_key in unique_blob_keys:
                             if await self.archive.head_object(object_key):
                                 s3_residue += 1
+                att_blob_residue = 0
+                if pre_attachments:
+                    att_store = self._get_attachment_store()
+                    seen_att_uris: set[str] = set()
+                    for att in pre_attachments:
+                        if not att.blob_uri or att.blob_uri in seen_att_uris:
+                            continue
+                        seen_att_uris.add(att.blob_uri)
+                        if await att_store.blob_exists(ctx, blob_uri=att.blob_uri):
+                            if att.storage_backend == "s3":
+                                s3_residue += 1
+                            else:
+                                att_blob_residue += 1
+                    if att_blob_residue > 0:
+                        db_residue["attachment_blobs"] = att_blob_residue
                 md_residue = (
                     self._count_personal_md_files(ctx, target_space_id, validated_subject)
                     if (should_erase_md and has_personal_in_tenant)
@@ -4198,7 +4336,7 @@ class MemoHubEngine:
 
         async def _erase_all() -> dict[str, int]:
             async with self.lock.acquire(f"subject:{ctx.tenant_id}:{subject_id}"):
-                counts, _, _ = await self._perform_erasure_unlocked(
+                counts, _, _, _ = await self._perform_erasure_unlocked(
                     ctx, space_id, subject_id, should_erase_md=should_erase_md
                 )
                 return counts
@@ -5607,4 +5745,566 @@ class MemoHubEngine:
             superseded_memory_ids=superseded_ids,
             created_memory_ids=created_ids,
             skipped_count=skipped_count,
+        )
+
+    # ── v1.2-M1: Multimodal Attachments (Dual-Profile Encrypted + VLM/MinerU/ASR) ──
+
+    async def ingest_attachment(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        filename: str,
+        content: bytes,
+        declared_media_type: str | None = None,
+        subject_id: str | None = None,
+        visibility: Visibility | None = None,
+        ingest_mode: AttachmentIngestMode | None = None,
+        parse_mode: AttachmentParseMode = "auto",
+        tags: list[str] | None = None,
+        prompt_hint: str | None = None,
+        uri_hint: str | None = None,
+    ) -> AttachmentIngestResponse:
+        """Validate, store, parse (sync/async), WriteGuard-sanitize, and index an attachment."""
+        async with self.tracer.span(
+            "memohub.attachment.ingest",
+            {"tenant_id": ctx.tenant_id, "space_id": space_id},
+        ):
+            if ctx.scoped_space_id is not None and ctx.scoped_space_id != space_id:
+                raise PermissionError(
+                    f"Scoped API key is restricted to space {ctx.scoped_space_id!r}"
+                )
+            if not await self.repo.can_write_space(ctx, space_id):
+                raise PermissionError(f"Write access denied for space {space_id!r}")
+
+            subject = _validate_subject_id(subject_id or ctx.user_id)
+            existing_space = await self.repo.get_space(ctx, space_id)
+            space_kind, default_vis = _infer_space_defaults(space_id)
+            effective_kind = existing_space.kind if existing_space is not None else space_kind
+            effective_vis = (
+                visibility
+                if visibility is not None
+                else (
+                    existing_space.default_visibility
+                    if existing_space is not None
+                    else default_vis
+                )
+            )
+            if effective_kind == SpaceKind.PERSONAL and subject != ctx.user_id:
+                raise PermissionError(
+                    "Personal space attachment ingest requires subject_id == caller user_id"
+                )
+            if effective_vis == Visibility.PRIVATE and subject != ctx.user_id:
+                raise PermissionError(
+                    "PRIVATE attachment visibility requires subject_id == caller user_id"
+                )
+
+            try:
+                clean_tags = normalize_tags(tags)
+            except ValueError as exc:
+                raise InvalidInputError(str(exc)) from None
+
+            media_type, modality = validate_and_sniff_attachment(
+                filename,
+                content,
+                declared_media_type,
+                max_bytes=self.cfg.attachment_max_bytes,
+            )
+
+            await self.enforce_quota(
+                ctx.tenant_id,
+                check_qps=True,
+                check_monthly_tokens=True,
+                check_write_capacity=True,
+                incoming_bytes=len(content),
+            )
+
+            sha256 = hashlib.sha256(content).hexdigest()
+            existing = await self.repo.get_attachment_by_sha256(
+                ctx, space_id, subject, sha256
+            )
+            if existing is not None:
+                return AttachmentIngestResponse(
+                    attachment=existing,
+                    deduplicated=True,
+                    chunk_count=0,
+                    operation_id=None,
+                )
+
+            effective_ingest_mode: AttachmentIngestMode = (
+                ingest_mode
+                if ingest_mode is not None
+                else ("both" if modality == AttachmentModality.IMAGE else "rag_only")
+            )
+            effective_parse_mode: Literal["sync", "async"] = (
+                "async"
+                if (
+                    parse_mode == "async"
+                    or (
+                        parse_mode == "auto"
+                        and len(content) >= self.cfg.attachment_async_threshold_bytes
+                    )
+                )
+                else "sync"
+            )
+
+            # Fail fast BEFORE persisting blob/DB rows if store or cloud parser is unconfigured.
+            blob_store = self._get_attachment_store()
+            self._validate_parser_ready(media_type, modality)
+
+            await self.repo.ensure_space(
+                ctx,
+                SpaceRecord(
+                    id=space_id,
+                    tenant_id=ctx.tenant_id,
+                    kind=space_kind,
+                    owner_id=ctx.user_id,
+                    default_visibility=default_vis,
+                ),
+            )
+
+            attachment_id = f"att_{uuid.uuid4().hex[:12]}"
+            clean_filename = Path(filename.strip().replace("\\", "/")).name
+            uri_path = self.projector.attachment_uri(
+                space_id, subject, attachment_id, uri_hint=uri_hint
+            )
+
+            stored = await blob_store.put_blob(
+                ctx,
+                attachment_id=attachment_id,
+                subject_id=subject,
+                data=content,
+                media_type=media_type,
+            )
+            now = utc_now()
+            record = AttachmentRecord(
+                id=attachment_id,
+                tenant_id=ctx.tenant_id,
+                space_id=space_id,
+                subject_id=subject,
+                agent_id=ctx.agent_id,
+                visibility=effective_vis,
+                uri_path=uri_path,
+                filename=clean_filename,
+                media_type=media_type,
+                modality=modality,
+                byte_size=stored.byte_size,
+                sha256=stored.sha256,
+                storage_backend=stored.storage_backend,
+                blob_uri=stored.blob_uri,
+                encrypted=stored.encrypted,
+                kek_id=stored.kek_id,
+                subject_key_hash=stored.subject_key_hash,
+                ingest_mode=effective_ingest_mode,
+                parse_mode=effective_parse_mode,
+                parse_status=AttachmentParseStatus.PENDING,
+                tags=clean_tags,
+                metadata={"actor_user_id": ctx.user_id},
+                created_at=now,
+                updated_at=now,
+            )
+            try:
+                saved = await self.repo.insert_attachment(ctx, record)
+            except Exception:
+                try:
+                    await blob_store.delete_blob(ctx, blob_uri=stored.blob_uri)
+                except Exception:
+                    pass
+                raise
+
+            if effective_parse_mode == "async":
+                task = asyncio.create_task(
+                    self._run_async_attachment_parse(
+                        ctx,
+                        saved,
+                        content=bytes(content),
+                        prompt_hint=prompt_hint,
+                        ingest_mode=effective_ingest_mode,
+                    )
+                )
+                self._attachment_tasks.add(task)
+                task.add_done_callback(self._attachment_tasks.discard)
+                return AttachmentIngestResponse(
+                    attachment=saved,
+                    deduplicated=False,
+                    chunk_count=0,
+                    operation_id=None,
+                )
+
+            updated, chunk_count, op_id = await self._parse_and_index_attachment(
+                ctx,
+                saved,
+                content=bytes(content),
+                prompt_hint=prompt_hint,
+                ingest_mode=effective_ingest_mode,
+                raise_on_error=True,
+            )
+            return AttachmentIngestResponse(
+                attachment=updated,
+                deduplicated=False,
+                chunk_count=chunk_count,
+                operation_id=op_id,
+            )
+
+    async def _run_async_attachment_parse(
+        self,
+        ctx: RequestContext,
+        att: AttachmentRecord,
+        *,
+        content: bytes,
+        prompt_hint: str | None,
+        ingest_mode: AttachmentIngestMode,
+    ) -> None:
+        """Background parse coroutine tracked in self._attachment_tasks."""
+        try:
+            await self._parse_and_index_attachment(
+                ctx,
+                att,
+                content=content,
+                prompt_hint=prompt_hint,
+                ingest_mode=ingest_mode,
+                raise_on_error=False,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # pragma: no cover - defensive background guard
+            logger.warning(
+                "Async attachment parse failed for %s: %s", att.id, type(exc).__name__
+            )
+
+    async def _parse_and_index_attachment(
+        self,
+        ctx: RequestContext,
+        att: AttachmentRecord,
+        *,
+        content: bytes,
+        prompt_hint: str | None,
+        ingest_mode: AttachmentIngestMode,
+        raise_on_error: bool,
+    ) -> tuple[AttachmentRecord, int, str | None]:
+        """Parse attachment bytes, record usage, sanitize via WriteGuard, and index."""
+        await self.repo.update_attachment_parse_state(
+            ctx,
+            att.id,
+            parse_status=AttachmentParseStatus.PROCESSING,
+            parse_error=None,
+        )
+        try:
+            t0 = time.perf_counter()
+            with capture_model_usage() as captured:
+                parsed = await self.parser_registry.parse(
+                    att.filename,
+                    content,
+                    media_type=att.media_type,
+                    modality=att.modality,
+                    prompt_hint=prompt_hint,
+                )
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            if parsed.usage_operation is not None:
+                await self.record_model_usage(
+                    tenant_id=ctx.tenant_id,
+                    space_id=att.space_id,
+                    operation=parsed.usage_operation,
+                    captured=list(captured),
+                    default_model=(
+                        parsed.model_name
+                        or self._default_model_for_operation(parsed.usage_operation)
+                    ),
+                    fallback_prompt=att.filename,
+                    fallback_completion=parsed.text,
+                    latency_ms=latency_ms,
+                )
+
+            guarded = self.guard.inspect_and_redact(parsed.text)
+            raw_summary = (parsed.summary_l0 or guarded.sanitized_text[:120]).strip()
+            guarded_summary = (
+                self.guard.inspect_and_redact(raw_summary).sanitized_text[:120]
+                if raw_summary
+                else att.filename[:120]
+            )
+            space_kind, default_vis = _infer_space_defaults(att.space_id)
+
+            resource_id: str | None = None
+            chunk_count = 0
+            source_id: str | None = None
+            operation_id: str | None = None
+
+            if ingest_mode in {"rag_only", "both"}:
+                if att.resource_id:
+                    await self.repo.delete_resource(ctx, att.space_id, att.resource_id)
+                rag_req = RetainRequest(
+                    content=guarded.sanitized_text,
+                    subject_id=att.subject_id,
+                    visibility=att.visibility,
+                    task_type="rag_only",
+                    title=att.filename,
+                    uri_hint=f"{att.uri_path}.md",
+                    tags=list(att.tags),
+                    media_type=att.media_type,
+                    external_ref=f"attachment:{att.id}",
+                    metadata={
+                        "attachment_id": att.id,
+                        "attachment_uri": att.uri_path,
+                        "filename": att.filename,
+                        "modality": att.modality.value,
+                        "parser_provider": parsed.parser_provider,
+                    },
+                )
+                rag_res = await self._retain_rag_only(
+                    ctx,
+                    att.space_id,
+                    rag_req,
+                    subject=att.subject_id,
+                    space_kind=space_kind,
+                    default_vis=default_vis,
+                    attachment_uri=att.uri_path,
+                    check_qps=False,
+                )
+                resource_id = rag_res.resource_id
+                chunk_count = rag_res.chunk_count
+
+            if ingest_mode in {"memory", "both"}:
+                mem_req = RetainRequest(
+                    content=guarded.sanitized_text,
+                    subject_id=att.subject_id,
+                    kind=f"attachment:{att.modality.value}",
+                    visibility=att.visibility,
+                    task_type="memory",
+                    uri_hint=f"{att.uri_path}.facts.md",
+                    tags=list(att.tags),
+                    external_ref=f"attachment:{att.id}",
+                    metadata={
+                        "attachment_id": att.id,
+                        "attachment_uri": att.uri_path,
+                        "filename": att.filename,
+                        "media_type": att.media_type,
+                        "modality": att.modality.value,
+                        "parser_provider": parsed.parser_provider,
+                    },
+                )
+                mem_res = await self._retain_impl(
+                    ctx, att.space_id, mem_req, check_qps=False
+                )
+                source_id = mem_res.source_id
+                operation_id = mem_res.operation_id
+
+            merged_meta = dict(att.metadata)
+            merged_meta["parser_metadata"] = dict(parsed.metadata)
+            merged_meta["ingest_mode"] = ingest_mode
+            updated = await self.repo.update_attachment_parse_state(
+                ctx,
+                att.id,
+                parse_status=AttachmentParseStatus.DONE,
+                parser_provider=parsed.parser_provider,
+                extracted_text=guarded.sanitized_text,
+                summary_l0=guarded_summary,
+                pii_redacted=guarded.redacted,
+                matched_guard_rules=list(guarded.matched_rules),
+                parse_error=None,
+                resource_id=resource_id,
+                source_id=source_id,
+                metadata=merged_meta,
+            )
+            await self.cache.invalidate_space(ctx.tenant_id, att.space_id)
+            return (updated or att), chunk_count, operation_id
+        except WriteBlockedError as exc:
+            await self.repo.update_attachment_parse_state(
+                ctx,
+                att.id,
+                parse_status=AttachmentParseStatus.FAILED,
+                matched_guard_rules=list(exc.matched_rules),
+                parse_error=str(exc)[:500],
+            )
+            if raise_on_error:
+                raise
+            failed = await self.repo.get_attachment(ctx, att.id)
+            return (failed or att), 0, None
+        except Exception as exc:
+            await self.repo.update_attachment_parse_state(
+                ctx,
+                att.id,
+                parse_status=AttachmentParseStatus.FAILED,
+                parse_error=str(exc)[:500],
+            )
+            if raise_on_error:
+                raise
+            failed = await self.repo.get_attachment(ctx, att.id)
+            return (failed or att), 0, None
+
+    async def get_attachment(
+        self, ctx: RequestContext, attachment_id: str
+    ) -> AttachmentRecord | None:
+        """Fetch an active attachment record enforcing SQL 4-tier ACL & scoped_space_id."""
+        att = await self.repo.get_attachment(ctx, attachment_id)
+        if att is None:
+            return None
+        if ctx.scoped_space_id is not None and att.space_id != ctx.scoped_space_id:
+            return None
+        return att
+
+    async def list_attachments(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        modality: AttachmentModality | None = None,
+        parse_status: AttachmentParseStatus | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> AttachmentListResponse:
+        """List active authorized attachments in space_id enforcing SQL 4-tier ACL."""
+        if ctx.scoped_space_id is not None and ctx.scoped_space_id != space_id:
+            raise PermissionError(
+                f"Scoped API key is restricted to space {ctx.scoped_space_id!r}"
+            )
+        await self.enforce_quota(ctx.tenant_id, check_qps=True)
+        safe_limit = max(1, min(limit, 500))
+        safe_offset = max(0, offset)
+        rows, total = await self.repo.list_attachments(
+            ctx,
+            space_id,
+            modality=modality,
+            parse_status=parse_status,
+            limit=safe_limit,
+            offset=safe_offset,
+        )
+        return AttachmentListResponse(
+            space_id=space_id,
+            attachments=rows,
+            total=total,
+            limit=safe_limit,
+            offset=safe_offset,
+        )
+
+    async def get_attachment_content(
+        self, ctx: RequestContext, attachment_id: str
+    ) -> tuple[AttachmentRecord, bytes] | None:
+        """Fetch ACL-authorized attachment metadata + decrypted/verified original bytes."""
+        await self.enforce_quota(ctx.tenant_id, check_qps=True)
+        att = await self.get_attachment(ctx, attachment_id)
+        if att is None:
+            return None
+        blob_store = self._get_attachment_store()
+        raw = await blob_store.get_blob(
+            ctx,
+            blob_uri=att.blob_uri,
+            subject_id=att.subject_id,
+            encrypted=att.encrypted,
+            expected_sha256=att.sha256 or None,
+        )
+        return att, raw
+
+    async def reparse_attachment(
+        self,
+        ctx: RequestContext,
+        attachment_id: str,
+        req: AttachmentReparseRequest,
+    ) -> AttachmentIngestResponse | None:
+        """Decrypt stored attachment bytes and re-run parsing, WriteGuard, and indexing."""
+        await self.enforce_quota(
+            ctx.tenant_id, check_qps=True, check_monthly_tokens=True
+        )
+        att = await self.get_attachment(ctx, attachment_id)
+        if att is None:
+            return None
+        if not await self.repo.can_write_space(ctx, att.space_id):
+            raise PermissionError(f"Write access denied for space {att.space_id!r}")
+        validate_attachment_write_preconditions(ctx, att)
+
+        effective_ingest_mode: AttachmentIngestMode = req.ingest_mode or att.ingest_mode
+        effective_parse_mode: Literal["sync", "async"] = (
+            "async"
+            if (
+                req.parse_mode == "async"
+                or (
+                    req.parse_mode == "auto"
+                    and att.byte_size >= self.cfg.attachment_async_threshold_bytes
+                )
+            )
+            else "sync"
+        )
+
+        self._validate_parser_ready(att.media_type, att.modality)
+        blob_store = self._get_attachment_store()
+        raw = await blob_store.get_blob(
+            ctx,
+            blob_uri=att.blob_uri,
+            subject_id=att.subject_id,
+            encrypted=att.encrypted,
+            expected_sha256=att.sha256 or None,
+        )
+
+        pending = await self.repo.update_attachment_parse_state(
+            ctx,
+            att.id,
+            parse_status=AttachmentParseStatus.PENDING,
+            parse_error=None,
+        )
+        current = pending or att
+        if effective_parse_mode == "async":
+            task = asyncio.create_task(
+                self._run_async_attachment_parse(
+                    ctx,
+                    current,
+                    content=raw,
+                    prompt_hint=req.prompt_hint,
+                    ingest_mode=effective_ingest_mode,
+                )
+            )
+            self._attachment_tasks.add(task)
+            task.add_done_callback(self._attachment_tasks.discard)
+            return AttachmentIngestResponse(
+                attachment=current,
+                deduplicated=False,
+                chunk_count=0,
+                operation_id=None,
+            )
+
+        updated, chunk_count, op_id = await self._parse_and_index_attachment(
+            ctx,
+            current,
+            content=raw,
+            prompt_hint=req.prompt_hint,
+            ingest_mode=effective_ingest_mode,
+            raise_on_error=True,
+        )
+        return AttachmentIngestResponse(
+            attachment=updated,
+            deduplicated=False,
+            chunk_count=chunk_count,
+            operation_id=op_id,
+        )
+
+    async def delete_attachment(
+        self, ctx: RequestContext, attachment_id: str
+    ) -> AttachmentDeleteResponse:
+        """Delete physical attachment blob, soft-delete DB row, and clean linked resource."""
+        att = await self.get_attachment(ctx, attachment_id)
+        if att is None:
+            return AttachmentDeleteResponse(
+                attachment_id=attachment_id,
+                deleted=False,
+                blob_deleted=False,
+                resource_deleted=False,
+            )
+        if not await self.repo.can_write_space(ctx, att.space_id):
+            raise PermissionError(f"Write access denied for space {att.space_id!r}")
+        validate_attachment_write_preconditions(ctx, att)
+
+        blob_deleted = False
+        if att.blob_uri:
+            blob_store = self._get_attachment_store()
+            blob_deleted = await blob_store.delete_blob(ctx, blob_uri=att.blob_uri)
+        deleted = await self.repo.soft_delete_attachment(ctx, attachment_id)
+        resource_deleted = False
+        if deleted and att.resource_id:
+            res_del = await self.repo.delete_resource(ctx, att.space_id, att.resource_id)
+            resource_deleted = bool(res_del and res_del.get("resources", 0) > 0)
+        if deleted:
+            await self.cache.invalidate_space(ctx.tenant_id, att.space_id)
+        return AttachmentDeleteResponse(
+            attachment_id=attachment_id,
+            deleted=deleted,
+            blob_deleted=blob_deleted,
+            resource_deleted=resource_deleted,
         )

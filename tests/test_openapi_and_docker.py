@@ -47,6 +47,7 @@ _EXPECTED_TAGS = {
     "dream",
     "reflect",
     "mem0-compat",
+    "attachments",
 }
 
 _EXPECTED_CORE_PATHS = {
@@ -248,6 +249,16 @@ def test_openapi_schema_completeness_and_checked_in_snapshot_sync() -> None:
                     assert _has_typed_json_schema(text_schema), (
                         f"{method.upper()} {path} ({code}) lacks typed text/plain schema: "
                         f"{text_schema}"
+                    )
+                elif path == "/v1/attachments/{attachment_id}/content":
+                    bin_schema = (
+                        responses[code]
+                        .get("content", {})
+                        .get("application/octet-stream", {})
+                        .get("schema")
+                    )
+                    assert bin_schema == {"type": "string", "format": "binary"}, (
+                        f"{method.upper()} {path} ({code}) lacks binary schema: {bin_schema}"
                     )
                 else:
                     json_schema = (

@@ -1330,7 +1330,7 @@ def _count_erasure_residue(
     subject_id: str,
     space_id: str | None,
 ) -> tuple[int, list[str]]:
-    """Inspect all 13 SQLite tables and local Markdown projection for post-erasure residue."""
+    """Inspect all 25 SQLite tables and local Markdown projection for post-erasure residue."""
     conn = repo._conn
     if conn is None:
         return 1, ["SQLite connection unavailable during residue check"]
@@ -1557,6 +1557,42 @@ def _count_erasure_residue(
                 "AND b.subject_id = ? AND b.space_id != ?"
                 ")",
                 (tenant_id, subject_hash, subject_id, space_id),
+            ),
+            (
+                "memory_resources",
+                "SELECT COUNT(*) FROM memory_resources "
+                "WHERE tenant_id = ? AND space_id = ? AND subject_id = ?",
+                (tenant_id, space_id, subject_id),
+            ),
+            (
+                "resource_chunks",
+                "SELECT COUNT(*) FROM resource_chunks "
+                "WHERE tenant_id = ? AND space_id = ? AND subject_id = ?",
+                (tenant_id, space_id, subject_id),
+            ),
+            (
+                "memory_tags",
+                "SELECT COUNT(*) FROM memory_tags "
+                "WHERE tenant_id = ? AND space_id = ? AND subject_id = ?",
+                (tenant_id, space_id, subject_id),
+            ),
+            (
+                "mental_models",
+                "SELECT COUNT(*) FROM mental_models "
+                "WHERE tenant_id = ? AND space_id = ? AND user_id = ?",
+                (tenant_id, space_id, subject_id),
+            ),
+            (
+                "entity_aliases",
+                "SELECT COUNT(*) FROM entity_aliases "
+                "WHERE tenant_id = ? AND space_id = ? AND user_id = ?",
+                (tenant_id, space_id, subject_id),
+            ),
+            (
+                "scoped_api_keys",
+                "SELECT COUNT(*) FROM scoped_api_keys "
+                "WHERE tenant_id = ? AND space_id = ? AND created_by = ?",
+                (tenant_id, space_id, subject_id),
             ),
             (
                 "memory_attachments",
@@ -7762,6 +7798,23 @@ async def _execute_case(
             "asr_base_url": "https://asr.eval.test/v1",
             "asr_api_key": "eval-asr-key",
             "asr_model": "whisper-1",
+        }
+    elif enable_multimodal_cfg and live:
+        multimodal_kwargs = {
+            "vlm_base_url": base_cfg.vlm_base_url,
+            "vlm_api_key": base_cfg.vlm_api_key,
+            "vlm_model": base_cfg.vlm_model,
+            "vlm_timeout_s": base_cfg.vlm_timeout_s,
+            "mineru_mode": base_cfg.mineru_mode,
+            "mineru_base_url": base_cfg.mineru_base_url,
+            "mineru_api_key": base_cfg.mineru_api_key,
+            "mineru_poll_interval_s": base_cfg.mineru_poll_interval_s,
+            "mineru_timeout_s": base_cfg.mineru_timeout_s,
+            "asr_mode": base_cfg.asr_mode,
+            "asr_base_url": base_cfg.asr_base_url,
+            "asr_api_key": base_cfg.asr_api_key,
+            "asr_model": base_cfg.asr_model,
+            "asr_timeout_s": base_cfg.asr_timeout_s,
         }
 
     cfg = Settings(

@@ -449,6 +449,36 @@ def _sanitize_task_id(task_id: str, *, label: str) -> str:
     return quote(clean, safe="-._~")
 
 
+def _is_non_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        if _is_non_public_ip(ip_obj.ipv4_mapped):
+            return True
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+        or not ip_obj.is_global
+    )
+
+
+def _looks_like_obfuscated_ip(hostname: str) -> bool:
+    """Detect decimal/hex/octal/short-form IPv4 literals (e.g. 127.1, 0177.0.0.1, 2130706433)."""
+    labels = hostname.split(".")
+    last = labels[-1]
+    if last.isdigit():
+        return True
+    if last.startswith(("0x", "0X")):
+        try:
+            int(last, 16)
+            return True
+        except ValueError:
+            return False
+    return False
+
+
 def _validate_remote_download_url(
     url: str, *, allowed_base_url: str, label: str
 ) -> str:
@@ -487,16 +517,14 @@ def _validate_remote_download_url(
         ip_obj = ipaddress.ip_address(hostname)
     except ValueError:
         ip_obj = None
-    if ip_obj is not None and (
-        ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-        or ip_obj.is_unspecified
-    ):
+    if ip_obj is not None:
+        if _is_non_public_ip(ip_obj):
+            raise UpstreamParserError(
+                f"{label} download URL targets a disallowed non-public IP address."
+            )
+    elif _looks_like_obfuscated_ip(hostname):
         raise UpstreamParserError(
-            f"{label} download URL targets a disallowed non-public IP address."
+            f"{label} download URL targets a disallowed obfuscated IP literal."
         )
     return raw
 
@@ -1115,8 +1143,9 @@ class MinerUClient:
 
         if not isinstance(batch_body, dict):
             raise UpstreamParserError("MinerU cloud_v4 batch response must be a JSON object.")
-        if batch_body.get("code") not in (None, 0):
-            err_msg = _redact_secret(str(batch_body.get("msg") or batch_body.get("code")), api_key)
+        batch_code = batch_body.get("code")
+        if batch_code is not None and (isinstance(batch_code, bool) or batch_code != 0):
+            err_msg = _redact_secret(str(batch_body.get("msg") or batch_code), api_key)
             raise UpstreamParserError(f"MinerU cloud_v4 batch rejected: {err_msg}")
 
         data = batch_body.get("data") if isinstance(batch_body.get("data"), dict) else batch_body
@@ -1149,9 +1178,11 @@ class MinerUClient:
             )
             raise UpstreamParserError(f"MinerU cloud_v4 upload PUT failed ({detail})") from None
         except httpx.HTTPError as exc:
+            parsed_upload = urlsplit(upload_url)
+            safe_target = f"{parsed_upload.scheme}://{parsed_upload.netloc}{parsed_upload.path}"
             raise UpstreamParserError(
-                f"MinerU cloud_v4 upload PUT transport error: "
-                f"{_redact_secret(str(exc), api_key)}"
+                f"MinerU cloud_v4 upload PUT transport error ({safe_target}): "
+                f"{type(exc).__name__}"
             ) from None
 
         deadline = time.monotonic() + timeout_s
@@ -1184,6 +1215,14 @@ class MinerUClient:
 
             if not isinstance(poll_body, dict):
                 raise UpstreamParserError("MinerU cloud_v4 batch poll response must be JSON.")
+            poll_code = poll_body.get("code")
+            if poll_code is not None and (isinstance(poll_code, bool) or poll_code != 0):
+                err_msg = _redact_secret(
+                    str(poll_body.get("msg") or poll_body.get("error") or poll_code), api_key
+                )
+                raise UpstreamParserError(
+                    f"MinerU cloud_v4 batch {batch_id} poll rejected: {err_msg}"
+                )
             final_body = poll_body
             poll_data = (
                 poll_body.get("data") if isinstance(poll_body.get("data"), dict) else poll_body

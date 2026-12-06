@@ -439,13 +439,13 @@ MemoHub 全部外围接入层与外部同步连接器均通过 **AST 静态薄�
 
 ## 基准评测与验收
 
-MemoHub 默认内置 **192 题中英双语 `Q1–Q24` 企业基准**（`evals/q1_q24_benchmark.json`，`v6.0.0`，完整覆盖基础记忆、双时间轴、四档 ACL、槽位/审批/Proxy、轻图/Dream/Reflect、冷归档/RTBF 证书/四维配额、RAG Grep/演化/心智模型/压缩/OTLP，以及 v1.2 新增的多模态解析与密文附件、本地监听与 Git/CloudEvents、GitHub/飞书同步与 Tombstone、25 表 RTBF 与 8 面板治理），同时 100% 向后兼容 `160 / 128 / 96 / 64 / 40` 五套历史基准：
+MemoHub 默认内置 **192 题中英双语 `Q1–Q24` 企业基准**（`evals/q1_q24_benchmark.json`，`v6.0.0`，完整覆盖基础记忆、双时间轴、四档 ACL、槽位/审批/Proxy、轻图/Dream/Reflect、冷归档/RTBF 证书/四维配额、RAG Grep/演化/心智模型/压缩/OTLP，以及 v1.2 新增的多模态附件与 25 表 RTBF、游标账本/本地监听/Git/`:tombstone`、CloudEvents 1.0 与 GitHub/飞书同步、`/console` 8 面板与 15 MCP 工具），同时 100% 向后兼容 `160 / 128 / 96 / 64 / 40` 五套历史基准：
 
 | 基准集 | 通过率 | 越权泄露 | 擦除残留 | 关键实测亮点 | 验收报告 |
 | :--- | :---: | :---: | :---: | :--- | :--- |
 | **`Q1–Q24`（192 题，v1.2 默认）** | **192 / 192 (100%)** | **0** | **0** | 覆盖多模态附件、外部连接器、CloudEvents 1.0 与 25 表 RTBF | [v1.2.0 评测与全栈验收报告](./docs/reports/v1.2-eval-and-release-report.md) |
 | **MIT MemoryBench（真机实测）** | **LongMemEval-S `3/3` · LoCoMo `2/2`** | **0** | **0** | `LongMemEval-S` `mean_token_f1 = 0.7692` (P95 `474.9 ms`)；`LoCoMo` `mean_token_f1 = 0.4274` (P95 `398.0 ms`) | [v1.2.0 评测与全栈验收报告](./docs/reports/v1.2-eval-and-release-report.md) |
-| **多模态真机 E2E（VLM / ASR / MinerU）** | **全部 `done`** | **0** | **0** | `qwen3-vl-plus` `6.90 s` (5 块) · `step-asr` `0.96 s` (6 块) · MinerU v4 批量预签名 · RTBF `residual_blobs = 0` | [v1.2.0 评测与全栈验收报告](./docs/reports/v1.2-eval-and-release-report.md) |
+| **多模态真机 E2E（VLM / ASR / MinerU）** | **VLM/ASR 全绿 · MinerU 批任务 `done`** | **0** | **0** | `qwen3-vl-plus` `6.90 s` (5 块) · `step-asr` `0.96 s` (6 块) · MinerU 批任务 `done`（本地 TUN 拦 CDN ZIP，15 单测全链覆盖）· RTBF `residual_blobs = 0` | [v1.2.0 评测与全栈验收报告](./docs/reports/v1.2-eval-and-release-report.md) |
 | `Q1–Q20`（160 题，v1.1 兼容） | 160 / 160 (100%) | 0 | 0 | 画像 P95 `0.59 ms` · 召回 P95 `3.51 ms` | [v1.1.0 评测与云端全栈验收报告](./docs/reports/v1.1-eval-and-release-report.md) |
 | `Q1–Q16`（128 题，v1.0 兼容） | 128 / 128 (100%) | 0 | 0 | 画像 P95 `0.58 ms` · 召回 P95 `3.87 ms` | [v1.0.0 评测与云端全栈验收报告](./docs/reports/v1.0-eval-and-release-report.md) |
 | `Q1–Q12` / `Q1–Q8` / `Q1–Q5` | 96 / 64 / 40 (100%) | 0 | 0 | 历史版本全绿向后兼容 | [v0.3](./docs/reports/v0.3-eval-and-release-report.md) · [v0.2](./docs/reports/v0.2-eval-and-release-report.md) · [v0.1](./docs/reports/mvp-v0.1-pilot-and-eval-report.md) |

@@ -414,10 +414,10 @@ const BENCHMARKS = [
   { id: "Q18", group: "v11", zh: "记忆演化与心智模型", en: "Evolution & Mental Models" },
   { id: "Q19", group: "v11", zh: "上下文压缩与空间密钥", en: "Compaction & Space Keys" },
   { id: "Q20", group: "v11", zh: "运维回滚、验签与追踪", en: "Ops, S3 Certs & OTLP" },
-  { id: "Q21", group: "v12", zh: "多模态解析与密文附件", en: "Multimodal & Blobs" },
-  { id: "Q22", group: "v12", zh: "热监听、Git 与 CloudEvents", en: "Watch, Git & CloudEvents" },
-  { id: "Q23", group: "v12", zh: "GitHub / 飞书同步撤回", en: "GitHub / Feishu Sync" },
-  { id: "Q24", group: "v12", zh: "25 表 RTBF 与 8 面板台", en: "25-Table RTBF & Console" },
+  { id: "Q21", group: "v12", zh: "多模态附件与 25 表 RTBF", en: "Multimodal & 25-Table RTBF" },
+  { id: "Q22", group: "v12", zh: "游标账本、热监听与 Git 撤回", en: "Ledger, Watch, Git & Tombstone" },
+  { id: "Q23", group: "v12", zh: "CloudEvents 与 GitHub/飞书同步", en: "CloudEvents, GitHub & Feishu" },
+  { id: "Q24", group: "v12", zh: "8 面板控制台与 15 MCP 工具", en: "8-Panel Console & 15 MCP" },
 ];
 
 const SNIPPETS = {

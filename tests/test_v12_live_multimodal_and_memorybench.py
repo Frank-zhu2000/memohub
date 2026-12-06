@@ -285,7 +285,10 @@ async def test_mineru_cloud_v4_batch_presigned_put_poll_and_zip_extraction() -> 
     "bad_upload_url",
     [
         "http://169.254.169.254/latest/meta-data/",
+        "http://100.100.100.200/latest/meta-data/",
         "http://127.0.0.1:8080/internal-upload",
+        "http://127.1/x",
+        "http://0177.0.0.1/x",
         "http://localhost/upload",
         "http://10.0.0.5/bucket/file.pdf",
         "file:///etc/passwd",
@@ -329,6 +332,94 @@ async def test_mineru_cloud_v4_batch_rejects_ssrf_presigned_upload_urls(
     finally:
         await client.aclose()
     assert put_called is False
+
+
+@pytest.mark.parametrize("bad_code", [-60005, False])
+async def test_mineru_cloud_v4_batch_poll_fails_fast_on_nonzero_api_code(
+    bad_code: int | bool,
+) -> None:
+    """MinerU cloud_v4 batch poll fails fast on HTTP 200 payloads with non-zero or bool code."""
+    poll_count = 0
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal poll_count
+        if request.method == "POST" and request.url.path.endswith("/file-urls/batch"):
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "batch_id": "batch_err_code",
+                        "file_urls": ["https://oss.mineru.example/upload/doc.pdf?sig=ok"],
+                    },
+                },
+            )
+        if request.method == "PUT":
+            return httpx.Response(200)
+        if request.method == "GET" and request.url.path.endswith(
+            "/extract-results/batch/batch_err_code"
+        ):
+            poll_count += 1
+            return httpx.Response(200, json={"code": bad_code, "msg": "batch token expired"})
+        return httpx.Response(404)
+
+    cfg = Settings(
+        _env_file=None,
+        mineru_mode="cloud_v4",
+        mineru_base_url="https://mineru.example/api/v4",
+        mineru_api_key="mineru-poll-code-secret",
+        mineru_poll_interval_s=0.001,
+        mineru_timeout_s=5.0,
+    )
+    client = MinerUClient(cfg, transport=httpx.MockTransport(_handler))
+    try:
+        with pytest.raises(UpstreamParserError, match="poll rejected"):
+            await client.parse_document("err.pdf", _PDF_BYTES)
+    finally:
+        await client.aclose()
+    assert poll_count == 1
+
+
+async def test_mineru_cloud_v4_batch_put_transport_error_redacts_presigned_query() -> None:
+    """Presigned PUT transport errors must not echo query signature parameters."""
+    secret_sig = "X-Amz-Signature=very-secret-presigned-signature-999"
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/file-urls/batch"):
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "batch_id": "batch_put_err",
+                        "file_urls": [f"https://oss.mineru.example/upload/doc.pdf?{secret_sig}"],
+                    },
+                },
+            )
+        if request.method == "PUT":
+            raise httpx.ConnectError(
+                f"TLS failure connecting to https://oss.mineru.example/upload/doc.pdf?{secret_sig}"
+            )
+        return httpx.Response(404)
+
+    cfg = Settings(
+        _env_file=None,
+        mineru_mode="cloud_v4",
+        mineru_base_url="https://mineru.example/api/v4",
+        mineru_api_key="mineru-put-secret",
+        mineru_poll_interval_s=0.001,
+    )
+    client = MinerUClient(cfg, transport=httpx.MockTransport(_handler))
+    try:
+        with pytest.raises(UpstreamParserError) as exc_info:
+            await client.parse_document("put_fail.pdf", _PDF_BYTES)
+    finally:
+        await client.aclose()
+    msg = str(exc_info.value)
+    assert "ConnectError" in msg
+    assert "https://oss.mineru.example/upload/doc.pdf" in msg
+    assert secret_sig not in msg
+    assert "very-secret-presigned-signature-999" not in msg
 
 
 @pytest.mark.parametrize("batch_status", [404, 405])

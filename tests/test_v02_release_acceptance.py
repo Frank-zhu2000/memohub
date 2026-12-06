@@ -140,6 +140,7 @@ def test_v02_ci_workflow_enforces_64_case_q1_q8_and_40_case_compat_gates() -> No
         or "Q1-Q12" in lint_job["name"]
         or "Q1-Q16" in lint_job["name"]
         or "Q1-Q20" in lint_job["name"]
+        or "Q1-Q24" in lint_job["name"]
     )
 
     run_commands = [str(step.get("run", "")) for step in lint_job.get("steps", [])]

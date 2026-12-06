@@ -221,7 +221,11 @@ def test_v10_ci_workflow_enforces_128_96_64_40_eval_helm_and_3_jobs() -> None:
     ]
 
     lint_job = jobs["lint-unit-eval"]
-    assert "Q1-Q16" in lint_job["name"] or "Q1-Q20" in lint_job["name"]
+    assert (
+        "Q1-Q16" in lint_job["name"]
+        or "Q1-Q20" in lint_job["name"]
+        or "Q1-Q24" in lint_job["name"]
+    )
     assert "Helm" in lint_job["name"]
 
     run_commands = [str(step.get("run", "")) for step in lint_job.get("steps", [])]

@@ -379,7 +379,7 @@ MemoHub 内置原生零构建「第 4 薄壳」Web 治理控制台 **`/console`*
   - **M2 被遗忘权与签名证书**：`POST /v1/subjects/{subject_id}/erasure` 支持 `dry_run` 预演与全链路擦除 + 主体 DEK 毁钥（Crypto-Shredding）+ 零残留回扫 + `HMAC-SHA256` 防篡改 `DeletionCertificate`（`GET /v1/erasure-requests`、`:verify` 及 `memory_erasure_certificate`）。
   - **M3 配额、成本与 Helm**：`GET/PUT /v1/tenants/{tenant_id}/quotas` 四维实时配额拦截（HTTP `429` + `Retry-After`）、`usage_ledger` 五类操作成本台账（`GET /v1/tenants/{tenant_id}/usage`）、受鉴权 `/metrics` 与零外部 subchart 的 `charts/memohub/` Helm Chart（当时 16 张双模对称表与 PG `FORCE RLS`，63 个 `StorageRepository` 对称方法，至 v1.2.0 演进至 25 张与 102 个方法）。
   - **M4 控制台与基准**：零构建 `/console`（支持 `?embed=1`）第 4 薄壳控制台与 128 题 `Q1–Q16` 基准（`evals/q1_q16_benchmark.json`）。
-- **v0.3.0 认知深化与组织**：关系型 1–2 跳实体/因果轻图（`entities` & `memory_links`）+ 可选云端 Rerank；同可见性桶异步归纳与夜间 `DreamWorker`；有界只读 `/reflect` 与 `memory_reflect`；超长工具日志符号化卸载与 Mermaid 轻图视图。
+- **v0.3.0 认知深化与组织**：关系型 1–2 跳实体/因果轻图（`entities` & `memory_links`）+ 可选云端 Rerank（`MEMOHUB_ENABLE_RERANK`）；同可见性桶 `L2_observation` 异步归纳与夜间 `DreamWorker`（`MEMOHUB_DREAM_INTERVAL_S`）；有界只读 `/reflect` 与 `memory_reflect`；超长工具日志符号化卸载（`MEMOHUB_OFFLOAD_THRESHOLD_CHARS` / `refs/`）与 Mermaid 轻图视图（`format=mermaid` / `graph.md`）。
 - **v0.2.0 结构化治理与多端薄壳**：双时间轴结构化槽位 `memory_slot` + HMAC 签名业务事件适配器；空间级审批流 `review_queue` 与一键撤回；零代码 OpenAI/Anthropic 透明 `memohub proxy`；独立第二供应商 Fixed Judge。
 - **v0.1.0 核心底座**：SQLite ↔ PG16 双模同构；`WriteGuard` 45+ 规则密钥/中文 PII 脱敏与 Prompt Injection 拦截（`422`）；DB-backed `Per-User Buffer` 批抽 + 双层 MD5 去重 + UUID→整数映射；`mem://` L0–L2 与 `/compat/mem0/*`。
 
@@ -432,7 +432,7 @@ MemoHub 全部外围接入层与外部同步连接器均通过 **AST 静态薄�
 
 | 使用方式 | 常用命令 |
 | :--- | :--- |
-| **开发者日常运维与同步** | `memohub up --mode personal --with-mcp` · `memohub watch <dir>` · `memohub ingest-git <repo>` · `memohub sync --provider github\|feishu` · `memohub proxy` |
+| **开发者日常运维与同步** | `memohub up --mode personal --with-mcp` · `memohub up --mode team` · `memohub watch <dir>` · `memohub ingest-git <repo>` · `memohub sync --provider github\|feishu` · `memohub proxy` |
 | **Agent / CI 机器可读 JSON** | `memohub doctor --json`（脱敏诊断） · `memohub eval --diagnose --json`（192 题门禁+四桶归因） · `memohub eval-memorybench --benchmark longmemeval --json` · `memohub dream --json` · `memohub archive --json` · `memohub openapi` |
 
 ---

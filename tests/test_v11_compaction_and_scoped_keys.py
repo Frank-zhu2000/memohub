@@ -402,7 +402,7 @@ async def test_mcp_space_path_mounting_scoped_key_and_13th_tool_compact_context(
                     )
                     assert r_list.status_code == 200, r_list.text
                     names = {t["name"] for t in r_list.json()["result"]["tools"]}
-                    assert len(names) == 13
+                    assert len(names) == 15
                     assert "memory_compact_context" in names
 
                     # 3. Call memory_compact_context WITHOUT explicit space_id -> uses team:alpha!

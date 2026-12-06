@@ -1177,3 +1177,87 @@ async def test_pagination_binary_skip_and_feishu_truncation_safety(
             assert r_fs.tombstoned == 0
             assert r_fs.errors == []
             assert tombstones == []
+
+
+def test_cli_sync_subcommand_validation_and_secret_safety(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`memohub sync` validates provider args, enforces env:<VAR>, and never echoes secrets."""
+    from memohub.cli import build_parser, main
+
+    parser = build_parser()
+    parsed = parser.parse_args(
+        [
+            "sync",
+            "--provider",
+            "github",
+            "--owner",
+            "acme",
+            "--repo",
+            "memohub",
+            "--space",
+            "team:eng",
+            "--visibility",
+            "team",
+            "--token-env",
+            "env:MY_GH_TOKEN",
+            "--no-include-prs",
+            "--json",
+        ]
+    )
+    assert parsed.command == "sync"
+    assert parsed.provider == "github"
+    assert parsed.owner == "acme"
+    assert parsed.repo_name == "memohub"
+    assert parsed.include_prs is False
+    assert parsed.as_json is True
+
+    # Missing --owner / --repo returns exit 2
+    rc_missing = main(["sync", "--provider", "github", "--space", "personal:owner"])
+    assert rc_missing == 2
+    assert "--owner" in capsys.readouterr().err
+
+    # Plaintext token in --token-env is rejected with exit 2 and NEVER echoed
+    raw_secret = "ghp_cliPlaintextSecretShouldNeverEcho999"
+    rc_plain = main(
+        [
+            "sync",
+            "--provider",
+            "github",
+            "--owner",
+            "acme",
+            "--repo",
+            "memohub",
+            "--token-env",
+            raw_secret,
+        ]
+    )
+    assert rc_plain == 2
+    err_plain = capsys.readouterr().err
+    assert raw_secret not in err_plain
+    assert "env:<ENV_VAR_NAME>" in err_plain
+
+    # Missing env var fails fast with exit 2
+    monkeypatch.delenv("MISSING_CLI_GH_TOKEN", raising=False)
+    rc_env = main(
+        [
+            "sync",
+            "--provider",
+            "github",
+            "--owner",
+            "acme",
+            "--repo",
+            "memohub",
+            "--token-env",
+            "env:MISSING_CLI_GH_TOKEN",
+        ]
+    )
+    assert rc_env == 2
+    assert "MISSING_CLI_GH_TOKEN" in capsys.readouterr().err
+
+    # Feishu without --folder-token or --wiki-space-id returns exit 2
+    rc_fs = main(["sync", "--provider", "feishu", "--space", "personal:owner"])
+    assert rc_fs == 2
+    assert "folder_token" in capsys.readouterr().err
+

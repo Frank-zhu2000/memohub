@@ -27,7 +27,7 @@ import uvicorn
 
 from memohub import __version__
 from memohub.config import Settings
-from memohub.exceptions import ConfigurationError
+from memohub.exceptions import ConfigurationError, InvalidInputError
 from memohub.mcp_server.server import McpServerConfig, build_streamable_http_app
 from memohub.proxy.app import (
     build_proxy_config_from_args,
@@ -727,7 +727,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
 def _cmd_proxy(args: argparse.Namespace) -> int:
     try:
         cfg = build_proxy_config_from_args(args)
-    except (ConfigurationError, ValueError) as exc:
+    except (ConfigurationError, InvalidInputError, ValueError) as exc:
         sanitized = redact_secrets(str(exc), _env_fallback_secrets())
         print(f"Error: {sanitized}", file=sys.stderr)
         return 2
@@ -1409,6 +1409,97 @@ def build_parser() -> argparse.ArgumentParser:
     git_parser.add_argument("--roles", default=None, help="Comma-separated roles header")
     git_parser.add_argument("--json", action="store_true", default=False, dest="as_json")
 
+    sync_parser = subparsers.add_parser(
+        "sync",
+        help="Pure-HTTP incremental sync from GitHub (Issues/PRs/Docs) or Feishu (Drive/Wiki)",
+    )
+    sync_parser.add_argument(
+        "--provider",
+        choices=("github", "feishu"),
+        required=True,
+        help="External connector provider (github or feishu)",
+    )
+    sync_parser.add_argument(
+        "--space",
+        default="personal:owner",
+        help="Target MemoHub space_id (default: personal:owner)",
+    )
+    sync_parser.add_argument("--connector-name", default="", help="Optional connector name")
+    sync_parser.add_argument(
+        "--visibility",
+        choices=("private", "agent", "team", "restricted"),
+        default="private",
+    )
+    sync_parser.add_argument("--uri-prefix", default="", help="Optional mem:// URI prefix")
+    sync_parser.add_argument("--max-items", type=int, default=200)
+    sync_parser.add_argument("--tags", default="", help="Comma-separated entity/resource tags")
+    sync_parser.add_argument(
+        "--api-base-url",
+        default=None,
+        help="Optional upstream provider API base URL override",
+    )
+    sync_parser.add_argument(
+        "--allow-private-base-url",
+        action="store_true",
+        default=False,
+        help="Explicitly allow private/loopback upstream API base URL (enterprise/self-hosted)",
+    )
+    # GitHub options
+    sync_parser.add_argument("--owner", default="", help="GitHub repository owner/org")
+    sync_parser.add_argument(
+        "--repo",
+        dest="repo_name",
+        default="",
+        help="GitHub repository name",
+    )
+    sync_parser.add_argument("--branch", default="main", help="GitHub docs branch (default: main)")
+    sync_parser.add_argument(
+        "--token-env",
+        default="env:GITHUB_TOKEN",
+        help="GitHub credential reference (strictly env:<VAR_NAME>, never plaintext)",
+    )
+    sync_parser.add_argument(
+        "--include-issues",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    sync_parser.add_argument(
+        "--include-prs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    sync_parser.add_argument(
+        "--include-docs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    sync_parser.add_argument(
+        "--doc-paths",
+        default="docs/,README.md,README_EN.md",
+        help="Comma-separated repo doc path prefixes to sync",
+    )
+    # Feishu options
+    sync_parser.add_argument("--folder-token", default=None, help="Feishu Drive folder token")
+    sync_parser.add_argument("--wiki-space-id", default=None, help="Feishu Wiki space ID")
+    sync_parser.add_argument(
+        "--app-id-env",
+        default="env:FEISHU_APP_ID",
+        help="Feishu App ID env ref (strictly env:<VAR_NAME>)",
+    )
+    sync_parser.add_argument(
+        "--app-secret-env",
+        default="env:FEISHU_APP_SECRET",
+        help="Feishu App Secret env ref (strictly env:<VAR_NAME>)",
+    )
+    # Common MemoHub connection options
+    sync_parser.add_argument("--base-url", default=None, help="MemoHub API base URL")
+    sync_parser.add_argument("--api-key", default=None, help="Optional Team Bearer API key")
+    sync_parser.add_argument("--tenant-id", default=None, help="Tenant identifier header")
+    sync_parser.add_argument("--user-id", default=None, help="User identifier header")
+    sync_parser.add_argument("--agent-id", default=None, help="Agent identifier header")
+    sync_parser.add_argument("--roles", default=None, help="Comma-separated roles header")
+    sync_parser.add_argument("--json", action="store_true", default=False, dest="as_json")
+
     return parser
 
 
@@ -1543,6 +1634,117 @@ def _cmd_ingest_git(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_ref_env_value(ref: str) -> str:
+    cleaned = (ref or "").strip()
+    if cleaned.startswith("env:"):
+        var_name = cleaned.split(":", 1)[1].strip()
+        if var_name:
+            return (os.getenv(var_name) or "").strip()
+    return ""
+
+
+def _cmd_sync(args: argparse.Namespace) -> int:
+    from memohub.connectors import (
+        FeishuSyncConfig,
+        FeishuSyncConnector,
+        GitHubSyncConfig,
+        GitHubSyncConnector,
+        MemoHubConnectorClient,
+    )
+    from memohub.models import Visibility
+
+    conn_cfg = _build_connector_conn_cfg(args)
+    tags = tuple(t.strip() for t in (args.tags or "").split(",") if t.strip())
+    provider = args.provider
+    extra_secrets: list[str] = [*_env_fallback_secrets(), conn_cfg.api_key]
+
+    try:
+        if provider == "github":
+            extra_secrets.append(_resolve_ref_env_value(args.token_env))
+            owner = (args.owner or "").strip()
+            repo_name = (args.repo_name or "").strip()
+            if not owner or not repo_name:
+                print(
+                    "Error: --provider github requires both --owner and --repo.",
+                    file=sys.stderr,
+                )
+                return 2
+            doc_paths = tuple(
+                p.strip() for p in (args.doc_paths or "").split(",") if p.strip()
+            )
+            gh_cfg = GitHubSyncConfig(
+                owner=owner,
+                repo_name=repo_name,
+                space_id=args.space.strip(),
+                connector_name=args.connector_name.strip(),
+                visibility=Visibility(args.visibility),
+                credential_ref=args.token_env.strip(),
+                api_base_url=(args.api_base_url or "https://api.github.com").strip(),
+                include_issues=bool(args.include_issues),
+                include_prs=bool(args.include_prs),
+                include_docs=bool(args.include_docs),
+                doc_paths=doc_paths,
+                branch=args.branch.strip() or "main",
+                max_items=max(1, int(args.max_items)),
+                tags=tags,
+                allow_private_base_url=bool(args.allow_private_base_url),
+                uri_prefix=args.uri_prefix.strip(),
+            )
+
+            async def _run_sync() -> dict[str, Any]:
+                async with MemoHubConnectorClient(conn_cfg) as client:
+                    async with GitHubSyncConnector(client, gh_cfg) as connector:
+                        report = await connector.sync_once()
+                        return report.to_dict()
+        else:
+            extra_secrets.append(_resolve_ref_env_value(args.app_id_env))
+            extra_secrets.append(_resolve_ref_env_value(args.app_secret_env))
+            fs_cfg = FeishuSyncConfig(
+                space_id=args.space.strip(),
+                connector_name=args.connector_name.strip(),
+                visibility=Visibility(args.visibility),
+                app_id_ref=args.app_id_env.strip(),
+                app_secret_ref=args.app_secret_env.strip(),
+                api_base_url=(args.api_base_url or "https://open.feishu.cn").strip(),
+                folder_token=(args.folder_token or "").strip() or None,
+                wiki_space_id=(args.wiki_space_id or "").strip() or None,
+                max_items=max(1, int(args.max_items)),
+                tags=tags,
+                allow_private_base_url=bool(args.allow_private_base_url),
+                uri_prefix=args.uri_prefix.strip(),
+            )
+
+            async def _run_sync() -> dict[str, Any]:
+                async with MemoHubConnectorClient(conn_cfg) as client:
+                    async with FeishuSyncConnector(client, fs_cfg) as connector:
+                        report = await connector.sync_once()
+                        return report.to_dict()
+
+        payload = asyncio.run(_run_sync())
+    except (ConfigurationError, InvalidInputError, ValueError) as exc:
+        safe = redact_secrets(redact_dsn(str(exc) or type(exc).__name__), tuple(extra_secrets))
+        print(f"Error: sync configuration failed: {safe}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        safe = redact_secrets(redact_dsn(str(exc) or type(exc).__name__), tuple(extra_secrets))
+        print(f"Error: sync ({provider}) failed: {safe}", file=sys.stderr)
+        return 1
+
+    secrets_tuple = tuple(extra_secrets)
+    if args.as_json:
+        print(redact_secrets(json.dumps(payload, ensure_ascii=False, indent=2), secrets_tuple))
+        return 0
+    print(
+        f"MemoHub sync ({provider}) completed (connector={payload.get('connector_id')}, "
+        f"ingested={payload.get('ingested', 0)}, "
+        f"updated={payload.get('updated', 0)}, "
+        f"skipped={payload.get('skipped', 0)}, "
+        f"tombstoned={payload.get('tombstoned', 0)}, "
+        f"errors={len(payload.get('errors', []))})"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point returning an integer process exit code."""
     _configure_utf8_stdio()
@@ -1575,6 +1777,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_watch(args)
     if args.command == "ingest-git":
         return _cmd_ingest_git(args)
+    if args.command == "sync":
+        return _cmd_sync(args)
     parser.error(f"Unknown command: {args.command}")
     return 2
 

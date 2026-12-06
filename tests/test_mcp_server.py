@@ -1351,7 +1351,7 @@ async def test_mcp_memory_forget_erasure_and_certificate_http_forwarding() -> No
     async with _open_mcp_client(mcp_srv) as session:
         # 1. Exact 13 tools and JSON Schema parameter parity
         listed = await session.list_tools()
-        assert len(listed.tools) == 13
+        assert len(listed.tools) == 15
         forget_tool = next(t for t in listed.tools if t.name == "memory_forget")
         assert set(forget_tool.input_schema.get("properties", {}).keys()) == {
             "memory_id",

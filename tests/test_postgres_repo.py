@@ -513,7 +513,7 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
         for name, val in inspect.getmembers(StorageRepository)
         if getattr(val, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 93
+    assert len(abstract_methods) == 94
     for method_name in abstract_methods:
         impl = getattr(PostgresRepository, method_name)
         assert impl is not getattr(StorageRepository, method_name)

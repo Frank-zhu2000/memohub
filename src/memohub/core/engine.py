@@ -3467,6 +3467,10 @@ class MemoHubEngine:
         uri: str = "mem://",
         as_of: datetime | None = None,
     ) -> list[UriNode]:
+        if ctx.scoped_space_id is not None and ctx.scoped_space_id != space_id:
+            raise PermissionError(
+                f"Scoped API key is restricted to space {ctx.scoped_space_id!r}"
+            )
         await self.enforce_quota(ctx.tenant_id, check_qps=True)
         normalized = self.projector.normalize_uri(uri)
         normalized_as_of = _normalize_utc(as_of) if as_of is not None else None
@@ -3517,6 +3521,10 @@ class MemoHubEngine:
         tier: UriTier = UriTier.L1,
         as_of: datetime | None = None,
     ) -> str:
+        if ctx.scoped_space_id is not None and ctx.scoped_space_id != space_id:
+            raise PermissionError(
+                f"Scoped API key is restricted to space {ctx.scoped_space_id!r}"
+            )
         await self.enforce_quota(ctx.tenant_id, check_qps=True)
         normalized = self.projector.normalize_uri(uri)
         normalized_as_of = _normalize_utc(as_of) if as_of is not None else None
@@ -5820,8 +5828,18 @@ class MemoHubEngine:
             )
 
             sha256 = hashlib.sha256(content).hexdigest()
+            dedup_uri_prefix: str | None = None
+            if effective_vis == Visibility.RESTRICTED and uri_hint and uri_hint.strip():
+                dedup_uri_prefix = UriProjector.normalize_uri(uri_hint.strip())
             existing = await self.repo.get_attachment_by_sha256(
-                ctx, space_id, subject, sha256
+                ctx,
+                space_id,
+                subject,
+                sha256,
+                visibility=effective_vis,
+                agent_id=ctx.agent_id if effective_vis == Visibility.AGENT else None,
+                uri_prefix=dedup_uri_prefix,
+                exclude_failed=True,
             )
             if existing is not None:
                 return AttachmentIngestResponse(
@@ -6016,18 +6034,23 @@ class MemoHubEngine:
                 )
 
             guarded = self.guard.inspect_and_redact(parsed.text)
-            raw_summary = (parsed.summary_l0 or guarded.sanitized_text[:120]).strip()
-            guarded_summary = (
-                self.guard.inspect_and_redact(raw_summary).sanitized_text[:120]
-                if raw_summary
-                else att.filename[:120]
-            )
+            raw_summary = (
+                parsed.summary_l0 or guarded.sanitized_text[:120] or att.filename
+            ).strip()
+            summary_guard = self.guard.inspect_and_redact(raw_summary or att.filename)
+            guarded_summary = (summary_guard.sanitized_text.strip() or "attachment")[:120]
+            combined_redacted = bool(guarded.redacted or summary_guard.redacted)
+            combined_rules: list[str] = list(guarded.matched_rules)
+            self._append_unique_rules(combined_rules, list(summary_guard.matched_rules))
             space_kind, default_vis = _infer_space_defaults(att.space_id)
 
             resource_id: str | None = None
             chunk_count = 0
             source_id: str | None = None
             operation_id: str | None = None
+
+            if att.resource_id and ingest_mode == "memory":
+                await self.repo.delete_resource(ctx, att.space_id, att.resource_id)
 
             if ingest_mode in {"rag_only", "both"}:
                 if att.resource_id:
@@ -6098,22 +6121,32 @@ class MemoHubEngine:
                 parser_provider=parsed.parser_provider,
                 extracted_text=guarded.sanitized_text,
                 summary_l0=guarded_summary,
-                pii_redacted=guarded.redacted,
-                matched_guard_rules=list(guarded.matched_rules),
+                pii_redacted=combined_redacted,
+                matched_guard_rules=combined_rules,
                 parse_error=None,
                 resource_id=resource_id,
                 source_id=source_id,
                 metadata=merged_meta,
+                ingest_mode=ingest_mode,
+                clear_resource_id=(ingest_mode == "memory"),
             )
             await self.cache.invalidate_space(ctx.tenant_id, att.space_id)
             return (updated or att), chunk_count, operation_id
         except WriteBlockedError as exc:
+            cleared_blob_uri: str | None = None
+            if att.blob_uri:
+                try:
+                    await self._get_attachment_store().delete_blob(ctx, blob_uri=att.blob_uri)
+                    cleared_blob_uri = ""
+                except Exception:
+                    cleared_blob_uri = None
             await self.repo.update_attachment_parse_state(
                 ctx,
                 att.id,
                 parse_status=AttachmentParseStatus.FAILED,
                 matched_guard_rules=list(exc.matched_rules),
                 parse_error=str(exc)[:500],
+                blob_uri=cleared_blob_uri,
             )
             if raise_on_error:
                 raise
@@ -6182,7 +6215,7 @@ class MemoHubEngine:
         """Fetch ACL-authorized attachment metadata + decrypted/verified original bytes."""
         await self.enforce_quota(ctx.tenant_id, check_qps=True)
         att = await self.get_attachment(ctx, attachment_id)
-        if att is None:
+        if att is None or not att.blob_uri:
             return None
         blob_store = self._get_attachment_store()
         raw = await blob_store.get_blob(
@@ -6207,9 +6240,11 @@ class MemoHubEngine:
         att = await self.get_attachment(ctx, attachment_id)
         if att is None:
             return None
-        if not await self.repo.can_write_space(ctx, att.space_id):
-            raise PermissionError(f"Write access denied for space {att.space_id!r}")
         validate_attachment_write_preconditions(ctx, att)
+        if not await self.repo.can_write_attachment(ctx, att.id):
+            raise PermissionError("Write ACL denied for attachment reparse")
+        if not att.blob_uri:
+            raise InvalidInputError("Attachment payload is unavailable for reparse.")
 
         effective_ingest_mode: AttachmentIngestMode = req.ingest_mode or att.ingest_mode
         effective_parse_mode: Literal["sync", "async"] = (
@@ -6287,9 +6322,9 @@ class MemoHubEngine:
                 blob_deleted=False,
                 resource_deleted=False,
             )
-        if not await self.repo.can_write_space(ctx, att.space_id):
-            raise PermissionError(f"Write access denied for space {att.space_id!r}")
         validate_attachment_write_preconditions(ctx, att)
+        if not await self.repo.can_write_attachment(ctx, att.id):
+            raise PermissionError("Write ACL denied for attachment deletion")
 
         blob_deleted = False
         if att.blob_uri:

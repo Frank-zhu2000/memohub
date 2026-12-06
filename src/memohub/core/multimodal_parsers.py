@@ -6,6 +6,7 @@ import ast
 import asyncio
 import base64
 import io
+import ipaddress
 import json
 import math
 import re
@@ -15,17 +16,19 @@ import time
 import zipfile
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
 from memohub.config import Settings
 from memohub.core.quota_cost import emit_captured_usage, extract_openai_usage
 from memohub.core.rerank_client import _create_async_client
-from memohub.exceptions import ConfigurationError, InvalidInputError
+from memohub.exceptions import ConfigurationError, InvalidInputError, UpstreamParserError
 from memohub.models import AttachmentModality, ParsedAttachmentResult, UsageOperation
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+_MAX_REMOTE_RESULT_BYTES = 32 * 1024 * 1024
+_ZIP_READ_CHUNK_BYTES = 64 * 1024
 _SUMMARY_MAX_CHARS = 120
 
 _VLM_SYSTEM_PROMPT = (
@@ -431,7 +434,109 @@ def _format_transcript_segments(segments: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _extract_markdown_from_zip_bytes(raw_zip: bytes) -> str:
+def _sanitize_task_id(task_id: str, *, label: str) -> str:
+    """Validate and percent-encode an upstream async task_id before path interpolation."""
+    clean = task_id.strip()
+    if (
+        not clean
+        or len(clean) > 256
+        or ".." in clean
+        or "/" in clean
+        or "\\" in clean
+        or any(ch.isspace() or ord(ch) < 32 for ch in clean)
+    ):
+        raise UpstreamParserError(f"{label} returned an invalid task_id.")
+    return quote(clean, safe="-._~")
+
+
+def _validate_remote_download_url(
+    url: str, *, allowed_base_url: str, label: str
+) -> str:
+    """Validate an upstream-provided result/transcript URL against SSRF vectors."""
+    raw = url.strip()
+    if not raw or any(ord(ch) < 32 for ch in raw):
+        raise UpstreamParserError(f"{label} returned an empty or malformed download URL.")
+    parts = urlsplit(raw)
+    if parts.scheme.lower() not in {"http", "https"}:
+        raise UpstreamParserError(
+            f"{label} download URL uses disallowed scheme: {parts.scheme!r}."
+        )
+    if parts.username is not None or parts.password is not None:
+        raise UpstreamParserError(f"{label} download URL must not contain userinfo.")
+    hostname = (parts.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        raise UpstreamParserError(f"{label} download URL is missing a hostname.")
+
+    allowed_host = (urlsplit(allowed_base_url).hostname or "").strip().lower().rstrip(".")
+    if hostname == allowed_host:
+        return raw
+
+    if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith(
+        (".local", ".internal", ".localhost")
+    ):
+        raise UpstreamParserError(
+            f"{label} download URL targets a disallowed internal host: {hostname!r}."
+        )
+    try:
+        ip_obj = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None and (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        raise UpstreamParserError(
+            f"{label} download URL targets a disallowed non-public IP address."
+        )
+    return raw
+
+
+async def _bounded_get_response(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    api_key: str,
+    label: str,
+    max_bytes: int = _MAX_REMOTE_RESULT_BYTES,
+) -> tuple[bytes, str]:
+    """Fetch remote URL with a strict response byte ceiling and redacted error handling."""
+    try:
+        async with client.stream("GET", url) as resp:
+            resp.raise_for_status()
+            ctype = (resp.headers.get("content-type") or "").lower()
+            content_len = resp.headers.get("content-length")
+            if content_len and content_len.isdigit() and int(content_len) > max_bytes:
+                raise UpstreamParserError(
+                    f"{label} download exceeds maximum size ({max_bytes} bytes)."
+                )
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes(_ZIP_READ_CHUNK_BYTES):
+                if len(buf) + len(chunk) > max_bytes:
+                    raise UpstreamParserError(
+                        f"{label} download exceeds maximum size ({max_bytes} bytes)."
+                    )
+                buf.extend(chunk)
+            return bytes(buf), ctype
+    except UpstreamParserError:
+        raise
+    except httpx.HTTPStatusError as exc:
+        detail = _redact_secret(
+            f"HTTP {exc.response.status_code}: {exc.response.text[:240]}", api_key
+        )
+        raise UpstreamParserError(f"{label} download failed ({detail})") from None
+    except httpx.HTTPError as exc:
+        raise UpstreamParserError(
+            f"{label} download transport error: {_redact_secret(str(exc), api_key)}"
+        ) from None
+
+
+def _extract_markdown_from_zip_bytes(
+    raw_zip: bytes, *, max_uncompressed_bytes: int = _MAX_REMOTE_RESULT_BYTES
+) -> str:
     try:
         with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
             md_names = sorted(
@@ -440,11 +545,37 @@ def _extract_markdown_from_zip_bytes(raw_zip: bytes) -> str:
                 if name.lower().endswith(".md") and not name.endswith("/")
             )
             if not md_names:
-                raise RuntimeError("MinerU result archive contains no Markdown (.md) files.")
-            parts = [zf.read(name).decode("utf-8", errors="replace").strip() for name in md_names]
-            return "\n\n".join(p for p in parts if p)
+                raise UpstreamParserError(
+                    "MinerU result archive contains no Markdown (.md) files."
+                )
+            total_read = 0
+            parts: list[str] = []
+            for name in md_names:
+                info = zf.getinfo(name)
+                if info.file_size > max_uncompressed_bytes - total_read:
+                    raise UpstreamParserError(
+                        "MinerU result ZIP uncompressed size exceeds safety ceiling."
+                    )
+                entry_buf = bytearray()
+                with zf.open(info, "r") as member:
+                    while True:
+                        chunk = member.read(_ZIP_READ_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        total_read += len(chunk)
+                        if total_read > max_uncompressed_bytes:
+                            raise UpstreamParserError(
+                                "MinerU result ZIP uncompressed size exceeds safety ceiling."
+                            )
+                        entry_buf.extend(chunk)
+                decoded = bytes(entry_buf).decode("utf-8", errors="replace").strip()
+                if decoded:
+                    parts.append(decoded)
+            return "\n\n".join(parts)
+    except UpstreamParserError:
+        raise
     except zipfile.BadZipFile as exc:
-        raise RuntimeError(f"MinerU returned corrupted ZIP archive: {exc}") from None
+        raise UpstreamParserError(f"MinerU returned corrupted ZIP archive: {exc}") from None
 
 
 class VlmClient:
@@ -538,17 +669,17 @@ class VlmClient:
             detail = _redact_secret(
                 f"HTTP {exc.response.status_code}: {exc.response.text[:300]}", api_key
             )
-            raise RuntimeError(f"VLM request failed ({detail})") from None
+            raise UpstreamParserError(f"VLM request failed ({detail})") from None
         except httpx.TimeoutException as exc:
-            raise RuntimeError(
+            raise UpstreamParserError(
                 f"VLM request timed out: {_redact_secret(str(exc), api_key)}"
             ) from None
         except httpx.HTTPError as exc:
-            raise RuntimeError(
+            raise UpstreamParserError(
                 f"VLM transport error: {_redact_secret(str(exc), api_key)}"
             ) from None
         except ValueError as exc:
-            raise RuntimeError(
+            raise UpstreamParserError(
                 f"VLM returned invalid JSON: {_redact_secret(str(exc), api_key)}"
             ) from None
 
@@ -586,13 +717,19 @@ class VlmClient:
     @staticmethod
     def _extract_completion_text(body: Any) -> str:
         if not isinstance(body, dict):
-            raise RuntimeError("Invalid VLM /chat/completions response: expected JSON object.")
+            raise UpstreamParserError(
+                "Invalid VLM /chat/completions response: expected JSON object."
+            )
         choices = body.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise RuntimeError("Invalid VLM /chat/completions response: missing 'choices'.")
+            raise UpstreamParserError(
+                "Invalid VLM /chat/completions response: missing 'choices'."
+            )
         message = choices[0].get("message")
         if not isinstance(message, dict):
-            raise RuntimeError("Invalid VLM /chat/completions response: missing 'message'.")
+            raise UpstreamParserError(
+                "Invalid VLM /chat/completions response: missing 'message'."
+            )
         content = message.get("content")
         if isinstance(content, str):
             text = content.strip()
@@ -606,7 +743,7 @@ class VlmClient:
         else:
             text = ""
         if not text:
-            raise RuntimeError("VLM /chat/completions returned empty message content.")
+            raise UpstreamParserError("VLM /chat/completions returned empty message content.")
         return text
 
 
@@ -737,28 +874,24 @@ class MinerUClient:
         return None
 
     async def _fetch_markdown_url(
-        self, client: httpx.AsyncClient, result_url: str, *, api_key: str
+        self,
+        client: httpx.AsyncClient,
+        result_url: str,
+        *,
+        api_key: str,
+        allowed_base_url: str,
     ) -> str:
-        try:
-            resp = await client.get(result_url)
-            resp.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            detail = _redact_secret(
-                f"HTTP {exc.response.status_code}: {exc.response.text[:240]}", api_key
-            )
-            raise RuntimeError(f"MinerU result download failed ({detail})") from None
-        except httpx.HTTPError as exc:
-            raise RuntimeError(
-                f"MinerU result download transport error: {_redact_secret(str(exc), api_key)}"
-            ) from None
-
-        raw = resp.content
+        safe_url = _validate_remote_download_url(
+            result_url, allowed_base_url=allowed_base_url, label="MinerU result"
+        )
+        raw, ctype = await _bounded_get_response(
+            client, safe_url, api_key=api_key, label="MinerU result"
+        )
         if raw.startswith(b"PK\x03\x04"):
             return _extract_markdown_from_zip_bytes(raw)
-        ctype = (resp.headers.get("content-type") or "").lower()
         if "json" in ctype:
             try:
-                parsed = resp.json()
+                parsed = json.loads(raw.decode("utf-8", errors="replace"))
             except ValueError:
                 parsed = None
             if isinstance(parsed, dict):
@@ -767,7 +900,7 @@ class MinerUClient:
                     return md
         text = raw.decode("utf-8", errors="replace").strip()
         if not text:
-            raise RuntimeError("MinerU result URL returned empty Markdown content.")
+            raise UpstreamParserError("MinerU result URL returned empty Markdown content.")
         return text
 
     async def _parse_cloud_v4(
@@ -800,28 +933,29 @@ class MinerUClient:
             detail = _redact_secret(
                 f"HTTP {exc.response.status_code}: {exc.response.text[:300]}", api_key
             )
-            raise RuntimeError(f"MinerU cloud_v4 submit failed ({detail})") from None
+            raise UpstreamParserError(f"MinerU cloud_v4 submit failed ({detail})") from None
         except httpx.HTTPError as exc:
-            raise RuntimeError(
+            raise UpstreamParserError(
                 f"MinerU cloud_v4 submit transport error: {_redact_secret(str(exc), api_key)}"
             ) from None
         except ValueError as exc:
-            raise RuntimeError(
+            raise UpstreamParserError(
                 f"MinerU cloud_v4 submit returned invalid JSON: {_redact_secret(str(exc), api_key)}"
             ) from None
 
         if not isinstance(submit_body, dict):
-            raise RuntimeError("MinerU cloud_v4 submit response must be a JSON object.")
+            raise UpstreamParserError("MinerU cloud_v4 submit response must be a JSON object.")
         submit_data = (
             submit_body.get("data") if isinstance(submit_body.get("data"), dict) else submit_body
         )
         task_id = submit_data.get("task_id") or submit_body.get("task_id")
         if not isinstance(task_id, str) or not task_id.strip():
-            raise RuntimeError("MinerU cloud_v4 submit response missing 'task_id'.")
+            raise UpstreamParserError("MinerU cloud_v4 submit response missing 'task_id'.")
+        safe_task_id = _sanitize_task_id(task_id, label="MinerU cloud_v4")
         task_id = task_id.strip()
 
         deadline = time.monotonic() + timeout_s
-        poll_url = f"{base_url}/extract/task/{task_id}"
+        poll_url = f"{base_url}/extract/task/{safe_task_id}"
         poll_count = 0
         final_body: dict[str, Any] = submit_body
         markdown_text: str | None = None
@@ -836,19 +970,19 @@ class MinerUClient:
                 detail = _redact_secret(
                     f"HTTP {exc.response.status_code}: {exc.response.text[:300]}", api_key
                 )
-                raise RuntimeError(f"MinerU cloud_v4 poll failed ({detail})") from None
+                raise UpstreamParserError(f"MinerU cloud_v4 poll failed ({detail})") from None
             except httpx.HTTPError as exc:
-                raise RuntimeError(
+                raise UpstreamParserError(
                     f"MinerU cloud_v4 poll transport error: {_redact_secret(str(exc), api_key)}"
                 ) from None
             except ValueError as exc:
-                raise RuntimeError(
+                raise UpstreamParserError(
                     f"MinerU cloud_v4 poll returned invalid JSON: "
                     f"{_redact_secret(str(exc), api_key)}"
                 ) from None
 
             if not isinstance(poll_body, dict):
-                raise RuntimeError("MinerU cloud_v4 poll response must be a JSON object.")
+                raise UpstreamParserError("MinerU cloud_v4 poll response must be a JSON object.")
             final_body = poll_body
             data = poll_body.get("data") if isinstance(poll_body.get("data"), dict) else poll_body
             state = str(data.get("state") or data.get("status") or "").strip().lower()
@@ -863,11 +997,14 @@ class MinerUClient:
                         or data.get("result_url")
                     )
                     if not isinstance(result_url, str) or not result_url.strip():
-                        raise RuntimeError(
+                        raise UpstreamParserError(
                             f"MinerU cloud_v4 task {task_id} completed without markdown or URL."
                         )
                     markdown_text = await self._fetch_markdown_url(
-                        client, result_url.strip(), api_key=api_key
+                        client,
+                        result_url.strip(),
+                        api_key=api_key,
+                        allowed_base_url=base_url,
                     )
                 break
 
@@ -875,11 +1012,11 @@ class MinerUClient:
                 err_msg = _redact_secret(
                     str(data.get("err_msg") or data.get("error") or state), api_key
                 )
-                raise RuntimeError(f"MinerU cloud_v4 task {task_id} failed: {err_msg}")
+                raise UpstreamParserError(f"MinerU cloud_v4 task {task_id} failed: {err_msg}")
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise RuntimeError(
+                raise UpstreamParserError(
                     f"MinerU cloud_v4 task {task_id} timed out after {timeout_s}s."
                 )
             await asyncio.sleep(min(poll_interval_s, remaining))
@@ -932,9 +1069,9 @@ class MinerUClient:
             detail = _redact_secret(
                 f"HTTP {exc.response.status_code}: {exc.response.text[:300]}", api_key
             )
-            raise RuntimeError(f"MinerU self_hosted parse failed ({detail})") from None
+            raise UpstreamParserError(f"MinerU self_hosted parse failed ({detail})") from None
         except httpx.HTTPError as exc:
-            raise RuntimeError(
+            raise UpstreamParserError(
                 f"MinerU self_hosted transport error: {_redact_secret(str(exc), api_key)}"
             ) from None
 
@@ -944,18 +1081,18 @@ class MinerUClient:
             try:
                 body = resp.json()
             except ValueError as exc:
-                raise RuntimeError(
+                raise UpstreamParserError(
                     f"MinerU self_hosted returned invalid JSON: "
                     f"{_redact_secret(str(exc), api_key)}"
                 ) from None
             if not isinstance(body, dict):
-                raise RuntimeError("MinerU self_hosted response must be a JSON object.")
+                raise UpstreamParserError("MinerU self_hosted response must be a JSON object.")
             markdown_text = self._extract_inline_markdown(body)
         else:
             markdown_text = resp.text.strip()
 
         if not markdown_text:
-            raise RuntimeError("MinerU self_hosted returned empty Markdown output.")
+            raise UpstreamParserError("MinerU self_hosted returned empty Markdown output.")
 
         prompt_tokens, completion_tokens = self._emit_usage_if_present(
             body, model_name="mineru-self_hosted"
@@ -1044,11 +1181,12 @@ class AsrClient:
                 "Video audio extraction requires 'ffmpeg' on PATH, which is not available. "
                 "Install ffmpeg or upload an audio attachment (mp3/wav/ogg/m4a) directly."
             )
-        suffix = Path(filename).suffix or ".mp4"
+        raw_suffix = Path(filename).suffix.lower()
+        safe_suffix = raw_suffix if raw_suffix in {".mp4", ".m4v", ".webm"} else ".mp4"
         stem = Path(filename).stem or "video"
         with tempfile.TemporaryDirectory(prefix="memohub_asr_") as tmp_dir:
-            in_path = Path(tmp_dir) / f"input{suffix}"
-            out_path = Path(tmp_dir) / f"{stem}.wav"
+            in_path = Path(tmp_dir) / f"input_media{safe_suffix}"
+            out_path = Path(tmp_dir) / "output.wav"
             await asyncio.to_thread(in_path.write_bytes, content)
             proc = await asyncio.create_subprocess_exec(
                 ffmpeg_bin,
@@ -1221,18 +1359,18 @@ class AsrClient:
             detail = _redact_secret(
                 f"HTTP {exc.response.status_code}: {exc.response.text[:300]}", api_key
             )
-            raise RuntimeError(f"OpenAI ASR request failed ({detail})") from None
+            raise UpstreamParserError(f"OpenAI ASR request failed ({detail})") from None
         except httpx.HTTPError as exc:
-            raise RuntimeError(
+            raise UpstreamParserError(
                 f"OpenAI ASR transport error: {_redact_secret(str(exc), api_key)}"
             ) from None
         except ValueError as exc:
-            raise RuntimeError(
+            raise UpstreamParserError(
                 f"OpenAI ASR returned invalid JSON: {_redact_secret(str(exc), api_key)}"
             ) from None
 
         if not isinstance(body, dict):
-            raise RuntimeError("Invalid OpenAI ASR response: expected JSON object.")
+            raise UpstreamParserError("Invalid OpenAI ASR response: expected JSON object.")
         segments = body.get("segments")
         transcript = ""
         if isinstance(segments, list) and segments:
@@ -1241,7 +1379,7 @@ class AsrClient:
             raw_text = body.get("text")
             transcript = raw_text.strip() if isinstance(raw_text, str) else ""
         if not transcript:
-            raise RuntimeError("OpenAI ASR returned empty transcript.")
+            raise UpstreamParserError("OpenAI ASR returned empty transcript.")
 
         prompt_tokens, completion_tokens = self._emit_usage_if_present(body, model_name=model)
         meta: dict[str, Any] = {"mode": "openai", "model": model}
@@ -1339,28 +1477,29 @@ class AsrClient:
             detail = _redact_secret(
                 f"HTTP {exc.response.status_code}: {exc.response.text[:300]}", api_key
             )
-            raise RuntimeError(f"DashScope ASR submit failed ({detail})") from None
+            raise UpstreamParserError(f"DashScope ASR submit failed ({detail})") from None
         except httpx.HTTPError as exc:
-            raise RuntimeError(
+            raise UpstreamParserError(
                 f"DashScope ASR submit transport error: {_redact_secret(str(exc), api_key)}"
             ) from None
         except ValueError as exc:
-            raise RuntimeError(
+            raise UpstreamParserError(
                 f"DashScope ASR submit returned invalid JSON: "
                 f"{_redact_secret(str(exc), api_key)}"
             ) from None
 
         if not isinstance(submit_body, dict):
-            raise RuntimeError("DashScope ASR submit response must be a JSON object.")
+            raise UpstreamParserError("DashScope ASR submit response must be a JSON object.")
         raw_out = submit_body.get("output")
         out_obj = raw_out if isinstance(raw_out, dict) else submit_body
         task_id = out_obj.get("task_id") or submit_body.get("task_id")
         if not isinstance(task_id, str) or not task_id.strip():
-            raise RuntimeError("DashScope ASR submit response missing 'task_id'.")
+            raise UpstreamParserError("DashScope ASR submit response missing 'task_id'.")
+        safe_task_id = _sanitize_task_id(task_id, label="DashScope ASR")
         task_id = task_id.strip()
 
         poll_headers = {"Authorization": f"Bearer {api_key}"}
-        poll_url = f"{base_url}/tasks/{task_id}"
+        poll_url = f"{base_url}/tasks/{safe_task_id}"
         deadline = time.monotonic() + timeout_s
         poll_count = 0
         final_body: dict[str, Any] = submit_body
@@ -1376,19 +1515,19 @@ class AsrClient:
                 detail = _redact_secret(
                     f"HTTP {exc.response.status_code}: {exc.response.text[:300]}", api_key
                 )
-                raise RuntimeError(f"DashScope ASR poll failed ({detail})") from None
+                raise UpstreamParserError(f"DashScope ASR poll failed ({detail})") from None
             except httpx.HTTPError as exc:
-                raise RuntimeError(
+                raise UpstreamParserError(
                     f"DashScope ASR poll transport error: {_redact_secret(str(exc), api_key)}"
                 ) from None
             except ValueError as exc:
-                raise RuntimeError(
+                raise UpstreamParserError(
                     f"DashScope ASR poll returned invalid JSON: "
                     f"{_redact_secret(str(exc), api_key)}"
                 ) from None
 
             if not isinstance(poll_body, dict):
-                raise RuntimeError("DashScope ASR poll response must be a JSON object.")
+                raise UpstreamParserError("DashScope ASR poll response must be a JSON object.")
             final_body = poll_body
             output = (
                 poll_body.get("output") if isinstance(poll_body.get("output"), dict) else poll_body
@@ -1409,20 +1548,22 @@ class AsrClient:
                     transcript_url = output["transcription_url"].strip()
 
                 if transcript_url:
+                    safe_t_url = _validate_remote_download_url(
+                        transcript_url,
+                        allowed_base_url=base_url,
+                        label="DashScope ASR transcript",
+                    )
+                    raw_t, _ = await _bounded_get_response(
+                        client,
+                        safe_t_url,
+                        api_key=api_key,
+                        label="DashScope ASR transcript",
+                    )
                     try:
-                        t_resp = await client.get(transcript_url)
-                        t_resp.raise_for_status()
-                        t_body = t_resp.json()
-                    except httpx.HTTPStatusError as exc:
-                        detail = _redact_secret(
-                            f"HTTP {exc.response.status_code}: {exc.response.text[:240]}", api_key
-                        )
-                        raise RuntimeError(
-                            f"DashScope ASR transcript download failed ({detail})"
-                        ) from None
-                    except (httpx.HTTPError, ValueError) as exc:
-                        raise RuntimeError(
-                            f"DashScope ASR transcript download error: "
+                        t_body = json.loads(raw_t.decode("utf-8", errors="replace"))
+                    except ValueError as exc:
+                        raise UpstreamParserError(
+                            f"DashScope ASR transcript invalid JSON: "
                             f"{_redact_secret(str(exc), api_key)}"
                         ) from None
                     transcript = self._extract_dashscope_transcript(t_body)
@@ -1430,7 +1571,7 @@ class AsrClient:
                     transcript = self._extract_dashscope_transcript(output)
 
                 if not transcript:
-                    raise RuntimeError(
+                    raise UpstreamParserError(
                         f"DashScope ASR task {task_id} succeeded with empty transcript."
                     )
                 break
@@ -1439,11 +1580,11 @@ class AsrClient:
                 err_msg = _redact_secret(
                     str(output.get("message") or output.get("error") or status), api_key
                 )
-                raise RuntimeError(f"DashScope ASR task {task_id} failed: {err_msg}")
+                raise UpstreamParserError(f"DashScope ASR task {task_id} failed: {err_msg}")
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise RuntimeError(
+                raise UpstreamParserError(
                     f"DashScope ASR task {task_id} timed out after {timeout_s}s."
                 )
             await asyncio.sleep(min(poll_interval_s, remaining))

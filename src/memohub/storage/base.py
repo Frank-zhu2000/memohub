@@ -12,6 +12,7 @@ from typing import Any, Literal
 from memohub.exceptions import InvalidInputError
 from memohub.models import (
     AclEntry,
+    AttachmentIngestMode,
     AttachmentModality,
     AttachmentParseStatus,
     AttachmentRecord,
@@ -1359,9 +1360,24 @@ class StorageRepository(ABC):
 
     @abstractmethod
     async def get_attachment_by_sha256(
-        self, ctx: RequestContext, space_id: str, subject_id: str, sha256: str
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        subject_id: str,
+        sha256: str,
+        *,
+        visibility: Visibility | None = None,
+        agent_id: str | None = None,
+        uri_prefix: str | None = None,
+        exclude_failed: bool = False,
     ) -> AttachmentRecord | None:
         """Fetch an active AttachmentRecord by (tenant, space, subject, sha256) with 4-tier ACL."""
+
+    @abstractmethod
+    async def can_write_attachment(
+        self, ctx: RequestContext, attachment_id: str
+    ) -> bool:
+        """Return True iff caller satisfies personal-space owner + item-level write ACL."""
 
     @abstractmethod
     async def list_attachments(
@@ -1392,6 +1408,9 @@ class StorageRepository(ABC):
         resource_id: str | None = None,
         source_id: str | None = None,
         metadata: dict[str, Any] | None = None,
+        ingest_mode: AttachmentIngestMode | None = None,
+        clear_resource_id: bool = False,
+        blob_uri: str | None = None,
     ) -> AttachmentRecord | None:
         """Atomically update parse lifecycle fields on an active AttachmentRecord."""
 

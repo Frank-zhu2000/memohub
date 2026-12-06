@@ -182,12 +182,13 @@ def _attachment_to_pg_row(att: AttachmentRecord) -> dict[str, Any]:
 def test_storage_repository_attachment_contract_and_23_pg_force_rls_tables() -> None:
     """Verify 93 abstract StorageRepository methods & 23 FORCE RLS tables in PG DDL."""
     abstracts = StorageRepository.__abstractmethods__
-    assert len(abstracts) == 93
+    assert len(abstracts) == 94
 
     expected_attachment_methods = (
         "insert_attachment",
         "get_attachment",
         "get_attachment_by_sha256",
+        "can_write_attachment",
         "list_attachments",
         "update_attachment_parse_state",
         "soft_delete_attachment",
@@ -229,6 +230,9 @@ def test_storage_repository_attachment_contract_and_23_pg_force_rls_tables() -> 
         "resource_id",
         "source_id",
         "metadata",
+        "ingest_mode",
+        "clear_resource_id",
+        "blob_uri",
     ]
     assert sig_upd.parameters["parse_status"].kind is inspect.Parameter.KEYWORD_ONLY
 

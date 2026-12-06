@@ -11361,6 +11361,16 @@
             },
             "description": "Tenant quota exceeded (`Retry-After` response header included)."
           },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Cold archive object storage error or cryptographic integrity check failure."
+          },
           "503": {
             "content": {
               "application/json": {

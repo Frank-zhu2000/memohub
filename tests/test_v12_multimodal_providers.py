@@ -1333,3 +1333,60 @@ async def test_parser_registry_routes_all_modalities() -> None:
         assert r_aud.text == "[00:12] Hello from audio"
     finally:
         await registry.aclose()
+
+
+async def test_remote_download_ssrf_task_id_injection_and_zip_bomb_guards() -> None:
+    """P1 #4 regressions: reject SSRF result/transcript URLs, unsafe task_id, and zip bombs."""
+    from memohub.core.multimodal_parsers import (
+        _extract_markdown_from_zip_bytes,
+        _sanitize_task_id,
+        _validate_remote_download_url,
+    )
+    from memohub.exceptions import UpstreamParserError
+
+    # 1. SSRF URL rejections
+    for bad_url in (
+        "http://169.254.169.254/latest/meta-data",
+        "http://127.0.0.1:8765/health",
+        "http://10.0.0.1/secret.md",
+        "http://localhost/admin",
+        "file:///etc/passwd",
+        "https://user:pass@cdn.example.com/result.md",
+    ):
+        with pytest.raises(UpstreamParserError):
+            _validate_remote_download_url(
+                bad_url,
+                allowed_base_url="https://mineru.example.com/api/v4",
+                label="test",
+            )
+
+    # Same host as configured base_url (e.g. self-hosted local) or public HTTPS host allowed
+    assert (
+        _validate_remote_download_url(
+            "https://cdn.example.com/result.zip",
+            allowed_base_url="https://mineru.example.com/api/v4",
+            label="test",
+        )
+        == "https://cdn.example.com/result.zip"
+    )
+    assert (
+        _validate_remote_download_url(
+            "http://127.0.0.1:8000/files/result.md",
+            allowed_base_url="http://127.0.0.1:8000",
+            label="test",
+        )
+        == "http://127.0.0.1:8000/files/result.md"
+    )
+
+    # 2. Unsafe task_id rejections
+    for bad_tid in ("../admin", "a/b", "a\\b", "has space", ""):
+        with pytest.raises(UpstreamParserError):
+            _sanitize_task_id(bad_tid, label="test")
+    assert _sanitize_task_id("task_123-ok.v1", label="test") == "task_123-ok.v1"
+
+    # 3. Zip-bomb cap enforcement
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("huge.md", "A" * 4096)
+    with pytest.raises(UpstreamParserError, match="safety ceiling"):
+        _extract_markdown_from_zip_bytes(buf.getvalue(), max_uncompressed_bytes=1024)

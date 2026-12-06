@@ -44,6 +44,7 @@ from memohub.exceptions import (
     InvalidInputError,
     QuotaExceededError,
     SignatureVerificationError,
+    UpstreamParserError,
     WriteBlockedError,
 )
 from memohub.models import (
@@ -499,6 +500,13 @@ async def handle_crypto_shredded_error(
 @app.exception_handler(ArchiveIntegrityError)
 async def handle_archive_integrity_error(
     _request: Request, exc: ArchiveIntegrityError
+) -> JSONResponse:
+    return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+
+@app.exception_handler(UpstreamParserError)
+async def handle_upstream_parser_error(
+    _request: Request, exc: UpstreamParserError
 ) -> JSONResponse:
     return JSONResponse(status_code=502, content={"detail": str(exc)})
 
@@ -2362,6 +2370,7 @@ def _build_content_disposition(filename: str) -> str:
         413: _ERR_413,
         422: _ERR_422_GUARD,
         429: _ERR_429,
+        502: _ERR_502,
         503: _ERR_503,
     },
 )

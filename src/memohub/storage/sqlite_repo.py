@@ -8537,25 +8537,93 @@ class SqliteRepository(StorageRepository):
             return _row_to_attachment(row) if row is not None else None
 
     async def get_attachment_by_sha256(
-        self, ctx: RequestContext, space_id: str, subject_id: str, sha256: str
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        subject_id: str,
+        sha256: str,
+        *,
+        visibility: Visibility | None = None,
+        agent_id: str | None = None,
+        uri_prefix: str | None = None,
+        exclude_failed: bool = False,
     ) -> AttachmentRecord | None:
         if not sha256:
             return None
         acl_sql, acl_params = _scoped_acl_clause(ctx, "att")
+        clauses = [
+            "att.tenant_id = ?",
+            "att.space_id = ?",
+            "att.subject_id = ?",
+            "att.sha256 = ?",
+            "att.status = 'active'",
+            "att.deleted_at IS NULL",
+            acl_sql,
+        ]
+        params: list[Any] = [ctx.tenant_id, space_id, subject_id, sha256, *acl_params]
+        if visibility is not None:
+            clauses.append("att.visibility = ?")
+            params.append(Visibility(visibility).value)
+        if agent_id is not None:
+            clauses.append("att.agent_id = ?")
+            params.append(agent_id)
+        if uri_prefix is not None and uri_prefix.strip():
+            norm_p = uri_prefix.strip().rstrip("/")
+            slash_p = f"{norm_p}/"
+            clauses.append("(att.uri_path = ? OR substr(att.uri_path, 1, ?) = ?)")
+            params.extend([norm_p, len(slash_p), slash_p])
+        if exclude_failed:
+            clauses.append("att.parse_status != ?")
+            params.append(AttachmentParseStatus.FAILED.value)
+        where_sql = " AND ".join(clauses)
         with self._read_conn() as conn:
             row = conn.execute(
                 f"""
                 SELECT att.* FROM memory_attachments att
-                WHERE att.tenant_id = ? AND att.space_id = ? AND att.subject_id = ?
-                  AND att.sha256 = ?
-                  AND att.status = 'active' AND att.deleted_at IS NULL
-                  AND {acl_sql}
+                WHERE {where_sql}
                 ORDER BY att.created_at DESC, att.id DESC
                 LIMIT 1
                 """,
-                [ctx.tenant_id, space_id, subject_id, sha256, *acl_params],
+                params,
             ).fetchone()
             return _row_to_attachment(row) if row is not None else None
+
+    async def can_write_attachment(
+        self, ctx: RequestContext, attachment_id: str
+    ) -> bool:
+        write_acl_sql, write_acl_params = _scoped_acl_clause(ctx, "att", write=True)
+        with self._read_conn() as conn:
+            existing = conn.execute(
+                """
+                SELECT id, space_id FROM memory_attachments
+                WHERE tenant_id = ? AND id = ?
+                  AND status = 'active' AND deleted_at IS NULL
+                LIMIT 1
+                """,
+                (ctx.tenant_id, attachment_id),
+            ).fetchone()
+            if existing is None:
+                return False
+            space_row = conn.execute(
+                "SELECT kind, owner_id FROM spaces WHERE tenant_id = ? AND id = ? LIMIT 1",
+                (ctx.tenant_id, str(existing["space_id"])),
+            ).fetchone()
+            if (
+                space_row is not None
+                and space_row["kind"] == SpaceKind.PERSONAL.value
+                and space_row["owner_id"] != ctx.user_id
+            ):
+                return False
+            authorized = conn.execute(
+                f"""
+                SELECT 1 FROM memory_attachments att
+                WHERE att.tenant_id = ? AND att.id = ?
+                  AND {write_acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, attachment_id, *write_acl_params],
+            ).fetchone()
+            return authorized is not None
 
     async def list_attachments(
         self,
@@ -8618,6 +8686,9 @@ class SqliteRepository(StorageRepository):
         resource_id: str | None = None,
         source_id: str | None = None,
         metadata: dict[str, Any] | None = None,
+        ingest_mode: AttachmentIngestMode | None = None,
+        clear_resource_id: bool = False,
+        blob_uri: str | None = None,
     ) -> AttachmentRecord | None:
         status_enum = AttachmentParseStatus(parse_status)
         write_acl_sql, write_acl_params = _scoped_acl_clause(ctx, "att", write=True)
@@ -8680,7 +8751,9 @@ class SqliteRepository(StorageRepository):
                     set_params.append(parse_error)
                 elif status_enum != AttachmentParseStatus.FAILED:
                     set_clauses.append("parse_error = NULL")
-                if resource_id is not None:
+                if clear_resource_id:
+                    set_clauses.append("resource_id = NULL")
+                elif resource_id is not None:
                     set_clauses.append("resource_id = ?")
                     set_params.append(resource_id)
                 if source_id is not None:
@@ -8689,6 +8762,12 @@ class SqliteRepository(StorageRepository):
                 if metadata is not None:
                     set_clauses.append("metadata_json = ?")
                     set_params.append(json.dumps(metadata, ensure_ascii=False))
+                if ingest_mode is not None:
+                    set_clauses.append("ingest_mode = ?")
+                    set_params.append(str(ingest_mode))
+                if blob_uri is not None:
+                    set_clauses.append("blob_uri = ?")
+                    set_params.append(blob_uri)
 
                 set_sql = ", ".join(set_clauses)
                 conn.execute(

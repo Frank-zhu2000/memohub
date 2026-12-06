@@ -51,6 +51,10 @@ class CryptoShreddedError(MemoHubError):
     """Raised when attempting to unwrap or decrypt content whose subject DEK was destroyed."""
 
 
+class UpstreamParserError(MemoHubError, RuntimeError):
+    """Raised when a remote multimodal parser (VLM/MinerU/ASR) fails or returns invalid data."""
+
+
 class QuotaExceededError(MemoHubError):
     """Raised when a tenant exceeds a configured quota dimension (mapped to HTTP 429)."""
 

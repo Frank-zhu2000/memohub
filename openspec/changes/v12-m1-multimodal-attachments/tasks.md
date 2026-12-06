@@ -16,4 +16,4 @@
 
 ## 4. Core Engine, RTBF, URI Views, REST API & Independent Review
 - [x] 4.1 Integrate attachment ingest (`sync`/`async`/`auto`), modality-aware routing (`both` vs `rag_only`), `WriteGuard` post-parse sanitization, `max_storage_bytes` quota, `usage_ledger`, `mem://.../attachments/<id>` URI views, and RTBF crypto-shredding in `engine.py`, `erasure.py`, `uri_projector.py`, and `api/app.py`.
-- [ ] 4.2 Sync `docs/openapi.json`, add end-to-end TDD suite `tests/test_v12_attachments_e2e.py`, run independent `/swarm` branch review (`reviewer`), fix any findings, and verify Ruff + Pytest (`-W error`) + AST thin-shell gates + 3-Job CI green.
+- [x] 4.2 Sync `docs/openapi.json`, add end-to-end TDD suite `tests/test_v12_attachments_e2e.py`, run independent `/swarm` branch review (`reviewer`), fix any findings, and verify Ruff + Pytest (`-W error`) + AST thin-shell gates + 3-Job CI green.

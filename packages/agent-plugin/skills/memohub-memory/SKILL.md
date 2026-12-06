@@ -154,6 +154,26 @@ description: Use MemoHub MCP tools for persistent personal and team memory: fast
 - `visibility` (`str | None`): 卸载指针可见性档位。
 - `use_decision_model` (`bool`, 默认 `false`): 是否启用 Decision Model 评估历史消息价值并计入 `usage_ledger`。
 
+### 2.14 `memory_read_attachment` — 读取多模态附件或列举空间附件
+在严格四档 ACL 与 PG `FORCE RLS` 隔离边界内读取单个多模态附件元数据与脱敏解析文本（支持可选附带 `mem://.../attachments/...` 渐进 `L0`/`L1`/`L2` 视图），或在留空 `attachment_id` 时列举目标空间下的多模态附件列表。
+- `attachment_id` (`str | None`): 目标附件 ID；非空时调用 `GET /v1/attachments/{attachment_id}`，留空时列举目标空间附件列表。
+- `space_id` (`str | None`): 目标空间 ID（通过 `/mcp/{space_id}` 挂载时自动绑定路径空间）。
+- `tier` (`str`, 默认 `"L1"`): 配合 `include_uri_view=true` 时的渐进读取层级，仅允许 `L0`、`L1` 或 `L2`。
+- `include_uri_view` (`bool`, 默认 `false`): 为 `true` 时额外调用 `GET /v1/uri/read` 附带 `uri_view` 分层摘要/全文。
+- `modality` (`str | None`): 列表模式下按模态过滤（如 `image`、`document`、`audio`、`video`）。
+- `parse_status` (`str | None`): 列表模式下按解析状态过滤（如 `pending`、`processing`、`done`、`failed`）。
+- `limit` (`int`, 默认 `50`): 列表模式最大返回条数。
+
+### 2.15 `memory_connector_status` — 查看外部同步连接器状态与游标账本
+查看目标空间下的外部数据源连接器（`watch` / `git` / `github` / `feishu` / `cloudevents`）运行状态或单个连接器的增量游标账本（仅返回 `credential_ref` 环境变量引用与脱敏元数据，严禁泄露任何明文密钥）。
+- `connector_id` (`str | None`): 目标连接器 ID；非空时读取连接器详情并按需附带游标列表，留空时列举目标空间连接器。
+- `space_id` (`str | None`): 目标空间 ID（通过 `/mcp/{space_id}` 挂载时自动绑定路径空间）。
+- `kind` (`str | None`): 列表模式下按连接器类型过滤（`watch`、`git`、`github`、`feishu`、`cloudevents`）。
+- `status` (`str | None`): 列表模式下按连接器状态过滤（如 `active`、`paused`、`error`）。
+- `include_cursors` (`bool`, 默认 `true`): 单连接器模式下是否附带游标账本（`GET /v1/connectors/{connector_id}/cursors`）。
+- `cursor_status` (`str | None`): 单连接器模式下按游标状态过滤（`active`、`tombstoned`、`error`）。
+- `limit` (`int`, 默认 `50`): 最大返回条数。
+
 ---
 
 ## 3. 核心工作流最佳实践

@@ -130,6 +130,7 @@ class BusinessEventKind(StrEnum):
     TICKET = "ticket"
     GITHUB_CI = "github_ci"
     GENERIC = "generic"
+    CLOUDEVENTS = "cloudevents"
 
 
 class ReviewPolicy(StrEnum):
@@ -474,6 +475,9 @@ class BusinessEventResponse(BaseModel):
     matched_rules: list[str] = Field(default_factory=list)
     applied_slots: list[MemorySlot] = Field(default_factory=list)
     narrative_enqueued: bool = False
+    cloudevent_id: str | None = None
+    causal_links_created: int = 0
+    event_memory_id: str | None = None
 
 
 class MemoryResource(BaseModel):
@@ -1680,3 +1684,242 @@ class AttachmentReparseRequest(BaseModel):
     ingest_mode: AttachmentIngestMode | None = None
     parse_mode: AttachmentParseMode = "sync"
     prompt_hint: str | None = Field(default=None, max_length=1000)
+
+
+# ── v1.2-M2: External Sync Connectors, Cursors & CloudEvents 1.0 ──
+
+_CREDENTIAL_REF_RE = re.compile(r"^env:[A-Z][A-Z0-9_]{0,127}\Z")
+_FORBIDDEN_CONFIG_SECRET_KEYS = frozenset(
+    {
+        "token",
+        "access_token",
+        "refresh_token",
+        "secret",
+        "client_secret",
+        "app_secret",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "access_key",
+        "secret_key",
+        "private_key",
+        "authorization",
+        "cookie",
+        "bearer",
+    }
+)
+
+
+def validate_credential_ref(ref: str | None) -> str | None:
+    """Enforce zero-plaintext credential_ref: only None or 'env:<UPPER_SNAKE_VAR>'."""
+    if ref is None:
+        return None
+    cleaned = ref.strip()
+    if not cleaned:
+        return None
+    if not _CREDENTIAL_REF_RE.fullmatch(cleaned):
+        raise ValueError(
+            "credential_ref must use 'env:<ENV_VAR_NAME>' syntax (plaintext tokens are forbidden)."
+        )
+    return cleaned
+
+
+def validate_connector_config_no_secrets(config: dict[str, Any]) -> dict[str, Any]:
+    """Recursively reject secret-like keys inside persisted sync_connectors.config."""
+
+    def _walk(obj: Any, path: str = "") -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                key_l = str(k).strip().lower()
+                if key_l in _FORBIDDEN_CONFIG_SECRET_KEYS or (
+                    any(
+                        tok in key_l
+                        for tok in ("password", "secret", "private_key", "api_key", "access_token")
+                    )
+                    and not key_l.endswith("_ref")
+                ):
+                    loc = f"{path}.{k}" if path else str(k)
+                    raise ValueError(
+                        f"Connector config key {loc!r} looks like a plaintext secret; "
+                        "use credential_ref='env:<VAR_NAME>' instead."
+                    )
+                _walk(v, f"{path}.{k}" if path else str(k))
+        elif isinstance(obj, list):
+            for idx, item in enumerate(obj):
+                _walk(item, f"{path}[{idx}]")
+
+    _walk(config)
+    return dict(config)
+
+
+class ConnectorKind(StrEnum):
+    WATCH = "watch"
+    GIT = "git"
+    GITHUB = "github"
+    FEISHU = "feishu"
+    CLOUDEVENTS = "cloudevents"
+
+
+class ConnectorStatus(StrEnum):
+    ACTIVE = "active"
+    PAUSED = "paused"
+    ERROR = "error"
+
+
+class SyncCursorStatus(StrEnum):
+    ACTIVE = "active"
+    TOMBSTONED = "tombstoned"
+    ERROR = "error"
+
+
+class SyncConnectorRecord(BaseModel):
+    """Governed external sync connector registration (zero plaintext secrets in DB)."""
+
+    id: str
+    tenant_id: str
+    space_id: str
+    subject_id: str
+    agent_id: str = "default"
+    kind: ConnectorKind
+    name: str
+    visibility: Visibility = Visibility.PRIVATE
+    uri_path: str = "mem://connectors/"
+    credential_ref: str | None = None
+    config: dict[str, Any] = Field(default_factory=dict)
+    status: ConnectorStatus = ConnectorStatus.ACTIVE
+    last_sync_at: datetime | None = None
+    last_error: str | None = None
+    cursor_count: int = 0
+    created_by: str = ""
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+    @field_validator("credential_ref")
+    @classmethod
+    def _check_cred_ref(cls, value: str | None) -> str | None:
+        return validate_credential_ref(value)
+
+    @field_validator("config")
+    @classmethod
+    def _check_config(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return validate_connector_config_no_secrets(value)
+
+
+class SyncCursorRecord(BaseModel):
+    """Per-external-item incremental sync cursor & tombstone ledger entry."""
+
+    id: str
+    tenant_id: str
+    connector_id: str
+    space_id: str
+    subject_id: str
+    external_id: str
+    external_etag: str = ""
+    content_sha256: str = ""
+    resource_id: str | None = None
+    attachment_id: str | None = None
+    source_id: str | None = None
+    uri_path: str = ""
+    status: SyncCursorStatus = SyncCursorStatus.ACTIVE
+    last_synced_at: datetime = Field(default_factory=utc_now)
+    tombstoned_at: datetime | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ConnectorCreateRequest(BaseModel):
+    """Request payload for POST /v1/spaces/{space_id}/connectors."""
+
+    kind: ConnectorKind
+    name: str = Field(min_length=1, max_length=128)
+    subject_id: str | None = None
+    visibility: Visibility = Visibility.PRIVATE
+    uri_path: str = Field(default="mem://connectors/", max_length=512)
+    credential_ref: str | None = None
+    config: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("credential_ref")
+    @classmethod
+    def _check_cred_ref(cls, value: str | None) -> str | None:
+        return validate_credential_ref(value)
+
+    @field_validator("config")
+    @classmethod
+    def _check_config(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return validate_connector_config_no_secrets(value)
+
+
+class ConnectorListResponse(BaseModel):
+    """Response payload for GET /v1/spaces/{space_id}/connectors."""
+
+    space_id: str
+    connectors: list[SyncConnectorRecord] = Field(default_factory=list)
+    total: int = 0
+    limit: int = 100
+    offset: int = 0
+
+
+class ConnectorDeleteResponse(BaseModel):
+    """Response payload for DELETE /v1/connectors/{connector_id}."""
+
+    connector_id: str
+    deleted: bool
+
+
+class SyncCursorUpsertRequest(BaseModel):
+    """Request payload for PUT /v1/connectors/{connector_id}/cursors."""
+
+    external_id: str = Field(min_length=1, max_length=512)
+    external_etag: str = Field(default="", max_length=256)
+    content_sha256: str = Field(default="", max_length=128)
+    resource_id: str | None = None
+    attachment_id: str | None = None
+    source_id: str | None = None
+    uri_path: str = Field(default="", max_length=512)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class SyncCursorListResponse(BaseModel):
+    """Response payload for GET /v1/connectors/{connector_id}/cursors."""
+
+    connector_id: str
+    cursors: list[SyncCursorRecord] = Field(default_factory=list)
+    total: int = 0
+    limit: int = 500
+    offset: int = 0
+
+
+class SyncTombstoneRequest(BaseModel):
+    """Request payload for POST /v1/connectors/{connector_id}:tombstone."""
+
+    external_ids: list[str] = Field(min_length=1, max_length=500)
+    reason: str = Field(default="upstream_deleted", max_length=256)
+
+
+class SyncTombstoneResponse(BaseModel):
+    """Response payload for POST /v1/connectors/{connector_id}:tombstone."""
+
+    connector_id: str
+    tombstoned_cursors: int = 0
+    deleted_resources: int = 0
+    deleted_attachments: int = 0
+    invalidated_memories: int = 0
+    retracted_observations: int = 0
+    recalculated_observations: int = 0
+
+
+class CloudEventEnvelope(BaseModel):
+    """CNCF CloudEvents 1.0 structured JSON envelope with optional causal extensions."""
+
+    specversion: Literal["1.0"] = "1.0"
+    id: str = Field(min_length=1, max_length=256)
+    source: str = Field(min_length=1, max_length=512)
+    type: str = Field(min_length=1, max_length=256)
+    subject: str | None = Field(default=None, max_length=256)
+    time: datetime | None = None
+    datacontenttype: str | None = Field(default="application/json", max_length=128)
+    data: dict[str, Any] = Field(default_factory=dict)
+    causationid: str | None = Field(default=None, max_length=256)
+    correlationid: str | None = Field(default=None, max_length=256)
+    visibility: Visibility | None = None
+    enqueue_narrative: bool = False

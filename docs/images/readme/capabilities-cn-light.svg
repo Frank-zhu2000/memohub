@@ -1,59 +1,59 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 572" width="1600" height="572" role="img" aria-label="MemoHub 三大核心支柱：01 同核双模与认知召回；02 零越权隔离与合规证明；03 1 厚内核 + 4 薄壳多端接入。">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 572" width="1600" height="572" role="img" aria-label="MemoHub v1.2.0 三大核心支柱：01 同核双模与多模态认知；02 零越权隔离与合规证明；03 1 厚内核 + 4 薄壳全生态。">
   <rect x="1.0" y="1" width="512.0" height="570" rx="18" fill="#ffffff" stroke="rgba(16,31,56,0.12)" stroke-width="2"/>
   <rect x="39.0" y="38" width="56" height="56" rx="12" fill="#f6f1e7"/>
   <g transform="translate(51.0 50) scale(1.3333)" fill="none" stroke="#b8863b" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9 4.5-9 4.5-9-4.5L12 2Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 17.5 9 4.5 9-4.5"/></g>
   <text x="475.0" y="72" text-anchor="end" font-family="'JetBrains Mono', SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="600" letter-spacing="1.8" fill="#b8863b">01 / CORE</text>
-  <text x="39.0" y="148" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="30" font-weight="700" fill="#101f38">同核双模与认知召回</text>
-  <text x="39.0" y="206" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="21" fill="#40536f">一套 Python 厚内核，个人单机零依赖运行</text>
-  <text x="39.0" y="243" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="21" fill="#40536f">SQLite，企业集群切换环境变量直连</text>
-  <text x="39.0" y="280" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="21" fill="#40536f">PostgreSQL 16。融合向量与中文 BM25 检索、</text>
-  <text x="39.0" y="317" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="21" fill="#40536f">双时间轴回放、1–2 跳轻图与 Reflect 溯源。</text>
-  <rect x="39.0" y="446.0" width="145.9" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
-  <text x="52.0" y="469.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="500" fill="#886025">SQLite ↔ PG16</text>
-  <rect x="193.9" y="446.0" width="152.3" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
-  <text x="206.9" y="469.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="500" fill="#886025">双时间轴 as_of</text>
-  <rect x="355.2" y="446.0" width="111.1" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
-  <text x="368.2" y="469.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="500" fill="#886025">1–2 跳轻图</text>
-  <rect x="39.0" y="492.0" width="134.0" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
-  <text x="52.0" y="515.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="500" fill="#886025">Reflect 溯源</text>
-  <rect x="182.0" y="492.0" width="118.2" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
-  <text x="195.0" y="515.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="500" fill="#886025">Dream 整理</text>
+  <text x="39.0" y="148" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="29" font-weight="700" fill="#101f38">同核双模与多模态认知</text>
+  <text x="39.0" y="204" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="20.5" fill="#40536f">单套内核无缝切换 SQLite 与 PG16 集群，</text>
+  <text x="39.0" y="240" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="20.5" fill="#40536f">原生解析图片 VLM、PDF MinerU 与音视频 ASR。</text>
+  <text x="39.0" y="276" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="20.5" fill="#40536f">融合向量与中文 BM25、双时间轴回放、1–2 跳</text>
+  <text x="39.0" y="312" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="20.5" fill="#40536f">轻图、心智模型与防幻觉 Reflect 溯源问答。</text>
+  <rect x="39.0" y="446.0" width="143.3" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
+  <text x="52.0" y="469.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="500" fill="#886025">SQLite ↔ PG16</text>
+  <rect x="191.3" y="446.0" width="137.9" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
+  <text x="204.3" y="469.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="500" fill="#886025">VLM / MinerU</text>
+  <rect x="39.0" y="492.0" width="149.4" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
+  <text x="52.0" y="515.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="500" fill="#886025">双时间轴 as_of</text>
+  <rect x="197.4" y="492.0" width="109.1" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
+  <text x="210.4" y="515.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="500" fill="#886025">1–2 跳轻图</text>
+  <rect x="315.6" y="492.0" width="131.4" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
+  <text x="328.6" y="515.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="500" fill="#886025">Reflect 溯源</text>
   <rect x="544.0" y="1" width="512.0" height="570" rx="18" fill="#ffffff" stroke="rgba(16,31,56,0.12)" stroke-width="2"/>
   <rect x="582.0" y="38" width="56" height="56" rx="12" fill="#f6f1e7"/>
   <g transform="translate(594.0 50) scale(1.3333)" fill="none" stroke="#b8863b" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></g>
   <text x="1018.0" y="72" text-anchor="end" font-family="'JetBrains Mono', SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="600" letter-spacing="1.8" fill="#b8863b">02 / GOVERNANCE</text>
-  <text x="582.0" y="148" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="30" font-weight="700" fill="#101f38">零越权隔离与合规证明</text>
-  <text x="582.0" y="206" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="21" fill="#40536f">四档 ACL SQL 下推叠加 16 表 FORCE RLS</text>
-  <text x="582.0" y="243" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="21" fill="#40536f">防越权；KMS 信封加密冷归档按需回填；</text>
-  <text x="582.0" y="280" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="21" fill="#40536f">支持被遗忘权影响预演、毁钥擦除零残留回扫、</text>
-  <text x="582.0" y="317" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="21" fill="#40536f">签名删除证书及四维租户配额与成本台账。</text>
-  <rect x="582.0" y="446.0" width="157.6" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
-  <text x="595.0" y="469.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="500" fill="#886025">四档 ACL + RLS</text>
-  <rect x="748.6" y="446.0" width="115.2" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
-  <text x="761.6" y="469.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="500" fill="#886025">团队审批流</text>
-  <rect x="872.9" y="446.0" width="146.9" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
-  <text x="885.9" y="469.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="500" fill="#886025">KMS + S3 归档</text>
-  <rect x="582.0" y="492.0" width="148.8" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
-  <text x="595.0" y="515.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="500" fill="#886025">RTBF 签名证书</text>
-  <rect x="739.9" y="492.0" width="97.4" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
-  <text x="752.9" y="515.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="500" fill="#886025">四维配额</text>
+  <text x="582.0" y="148" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="29" font-weight="700" fill="#101f38">零越权隔离与合规证明</text>
+  <text x="582.0" y="204" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="20.5" fill="#40536f">四档 ACL SQL 下推叠加 25 表 FORCE RLS</text>
+  <text x="582.0" y="240" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="20.5" fill="#40536f">防越权；附件与冷归档均以 AES-256-GCM 加密。</text>
+  <text x="582.0" y="276" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="20.5" fill="#40536f">支持被遗忘权预演、毁钥擦除零残留回扫、</text>
+  <text x="582.0" y="312" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="20.5" fill="#40536f">签名删除证书及四维租户配额与成本台账。</text>
+  <rect x="582.0" y="446.0" width="107.8" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
+  <text x="595.0" y="469.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="500" fill="#886025">25 表 RLS</text>
+  <rect x="698.8" y="446.0" width="113.6" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
+  <text x="711.8" y="469.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="500" fill="#886025">审批与撤回</text>
+  <rect x="821.3" y="446.0" width="143.0" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
+  <text x="834.3" y="469.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="500" fill="#886025">AES-256-GCM</text>
+  <rect x="582.0" y="492.0" width="111.7" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
+  <text x="595.0" y="515.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="500" fill="#886025">RTBF 证书</text>
+  <rect x="702.7" y="492.0" width="96.0" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
+  <text x="715.7" y="515.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="500" fill="#886025">四维配额</text>
   <rect x="1087.0" y="1" width="512.0" height="570" rx="18" fill="#ffffff" stroke="rgba(16,31,56,0.12)" stroke-width="2"/>
   <rect x="1125.0" y="38" width="56" height="56" rx="12" fill="#f6f1e7"/>
   <g transform="translate(1137.0 50) scale(1.3333)" fill="none" stroke="#b8863b" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2v5m6-5v5M6 7h12v4a6 6 0 0 1-12 0V7Zm6 10v5"/></g>
   <text x="1561.0" y="72" text-anchor="end" font-family="'JetBrains Mono', SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="600" letter-spacing="1.8" fill="#b8863b">03 / SHELLS</text>
-  <text x="1125.0" y="148" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="30" font-weight="700" fill="#101f38">1 厚内核 + 4 薄壳多端接入</text>
-  <text x="1125.0" y="206" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="21" fill="#40536f">全部外围薄壳零业务逻辑直连 REST/Engine，</text>
-  <text x="1125.0" y="243" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="21" fill="#40536f">不锁死任何框架。覆盖 Claude Code、Cursor、</text>
-  <text x="1125.0" y="280" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="21" fill="#40536f">Codex、OpenCode 与 AgentScope，内置 11 个</text>
-  <text x="1125.0" y="317" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="21" fill="#40536f">MCP 工具、零代码 Proxy 与 /console 治理台。</text>
-  <rect x="1125.0" y="446.0" width="160.8" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
-  <text x="1138.0" y="469.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="500" fill="#886025">Claude / Cursor</text>
-  <rect x="1294.8" y="446.0" width="121.9" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
-  <text x="1307.8" y="469.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="500" fill="#886025">11 MCP 工具</text>
-  <rect x="1425.7" y="446.0" width="136.1" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
-  <text x="1438.7" y="469.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="500" fill="#886025">零代码 Proxy</text>
-  <rect x="1125.0" y="492.0" width="110.7" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
-  <text x="1138.0" y="515.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="500" fill="#886025">Mem0 兼容</text>
-  <rect x="1244.7" y="492.0" width="96.7" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
-  <text x="1257.7" y="515.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="500" fill="#886025">/console</text>
+  <text x="1125.0" y="148" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="29" font-weight="700" fill="#101f38">1 厚内核 + 4 薄壳全生态</text>
+  <text x="1125.0" y="204" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="20.5" fill="#40536f">全部薄壳与连接器 0 内核依赖直连 REST API，</text>
+  <text x="1125.0" y="240" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="20.5" fill="#40536f">覆盖 Claude / Cursor / Codex / OpenCode，</text>
+  <text x="1125.0" y="276" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="20.5" fill="#40536f">内置 15 个 MCP 工具、目录/Git/GitHub/飞书</text>
+  <text x="1125.0" y="312" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="20.5" fill="#40536f">同步、CloudEvents 1.0 与 8 面板 /console。</text>
+  <rect x="1125.0" y="446.0" width="141.6" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
+  <text x="1138.0" y="469.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="500" fill="#886025">多端原生 Hook</text>
+  <rect x="1275.6" y="446.0" width="123.6" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
+  <text x="1288.6" y="469.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="500" fill="#886025">15 MCP 工具</text>
+  <rect x="1408.2" y="446.0" width="96.0" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
+  <text x="1421.2" y="469.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="500" fill="#886025">多源同步</text>
+  <rect x="1125.0" y="492.0" width="130.4" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
+  <text x="1138.0" y="515.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="500" fill="#886025">CloudEvents</text>
+  <rect x="1264.4" y="492.0" width="150.8" height="35" rx="7" fill="#faf6ee" stroke="#dfd1b9" stroke-width="1.5"/>
+  <text x="1277.4" y="515.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="16.5" font-weight="500" fill="#886025">8 面板 /console</text>
 </svg>

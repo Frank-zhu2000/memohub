@@ -21,6 +21,10 @@ from memohub.exceptions import ConflictError, EmbeddingDimensionError, InvalidIn
 from memohub.models import (
     AclEntry,
     AclPermission,
+    AttachmentIngestMode,
+    AttachmentModality,
+    AttachmentParseStatus,
+    AttachmentRecord,
     ColdArchiveBlob,
     EntityAliasRecord,
     EntityRecord,
@@ -81,6 +85,7 @@ from memohub.storage.base import (
     normalize_entity_name,
     normalize_restricted_uri_bucket,
     recall_filters_are_empty,
+    validate_attachment_write_preconditions,
     validate_resource_write_preconditions,
     validate_slot_write_preconditions,
 )
@@ -1017,6 +1022,61 @@ def _row_to_usage_breakdown(row: sqlite3.Row) -> UsageBreakdownItem:
         total_tokens=int(row["total_tokens"]),
         cost_usd=round(float(row["cost_usd"]), 8),
         estimated_calls=int(row["estimated_calls"]),
+    )
+
+
+def _row_to_attachment(row: sqlite3.Row) -> AttachmentRecord:
+    raw_rules = json.loads(row["matched_guard_rules_json"] or "[]")
+    matched_rules = [str(r) for r in raw_rules] if isinstance(raw_rules, list) else []
+    raw_tags = json.loads(row["tags_json"] or "[]")
+    tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
+    raw_meta = json.loads(row["metadata_json"] or "{}")
+    metadata = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+    backend_val = str(row["storage_backend"] or "local")
+    storage_backend: Literal["local", "s3"] = "s3" if backend_val == "s3" else "local"
+    ingest_val = str(row["ingest_mode"] or "rag_only")
+    ingest_mode: AttachmentIngestMode = (
+        "memory" if ingest_val == "memory" else ("both" if ingest_val == "both" else "rag_only")
+    )
+    parse_mode_val = str(row["parse_mode"] or "sync")
+    parse_mode: Literal["sync", "async"] = "async" if parse_mode_val == "async" else "sync"
+    status_val = str(row["status"] or "active")
+    status: Literal["active", "deleted"] = "deleted" if status_val == "deleted" else "active"
+    return AttachmentRecord(
+        id=str(row["id"]),
+        tenant_id=str(row["tenant_id"]),
+        space_id=str(row["space_id"]),
+        subject_id=str(row["subject_id"]),
+        agent_id=str(row["agent_id"] or "default"),
+        visibility=Visibility(str(row["visibility"])),
+        uri_path=str(row["uri_path"]),
+        filename=str(row["filename"]),
+        media_type=str(row["media_type"]),
+        modality=AttachmentModality(str(row["modality"])),
+        byte_size=int(row["byte_size"] or 0),
+        sha256=str(row["sha256"] or ""),
+        storage_backend=storage_backend,
+        blob_uri=str(row["blob_uri"] or ""),
+        encrypted=bool(row["encrypted"]),
+        kek_id=row["kek_id"],
+        subject_key_hash=row["subject_key_hash"],
+        ingest_mode=ingest_mode,
+        parse_mode=parse_mode,
+        parse_status=AttachmentParseStatus(str(row["parse_status"])),
+        parser_provider=str(row["parser_provider"] or ""),
+        extracted_text=str(row["extracted_text"] or ""),
+        summary_l0=str(row["summary_l0"] or ""),
+        pii_redacted=bool(row["pii_redacted"]),
+        matched_guard_rules=matched_rules,
+        parse_error=row["parse_error"],
+        resource_id=row["resource_id"],
+        source_id=row["source_id"],
+        tags=tags,
+        metadata=metadata,
+        status=status,
+        created_at=_parse_dt(row["created_at"]) or utc_now(),
+        updated_at=_parse_dt(row["updated_at"]) or utc_now(),
+        deleted_at=_parse_dt(row["deleted_at"]),
     )
 
 
@@ -2718,13 +2778,32 @@ class SqliteRepository(StorageRepository):
                     """,
                     subject_params,
                 )
+                attachments_filter = build_erase_space_filter(
+                    "memory_attachments", space_id, exclude_personal=exclude_personal, pg=False
+                )
+                attachments_cur = conn.execute(
+                    f"""
+                    DELETE FROM memory_attachments
+                    WHERE tenant_id = ? AND subject_id = ?{attachments_filter}
+                    """,
+                    subject_params,
+                )
                 rem_blobs_row = conn.execute(
                     """
-                    SELECT COUNT(*) AS cnt
-                    FROM cold_archive_blobs
-                    WHERE tenant_id = ? AND subject_id = ?
+                    SELECT (
+                        (
+                            SELECT COUNT(*)
+                            FROM cold_archive_blobs
+                            WHERE tenant_id = ? AND subject_id = ?
+                        ) + (
+                            SELECT COUNT(*)
+                            FROM memory_attachments
+                            WHERE tenant_id = ? AND subject_id = ?
+                              AND encrypted != 0 AND status = 'active' AND deleted_at IS NULL
+                        )
+                    ) AS cnt
                     """,
-                    (ctx.tenant_id, subject_id),
+                    (ctx.tenant_id, subject_id, ctx.tenant_id, subject_id),
                 ).fetchone()
                 remaining_blobs = int(rem_blobs_row["cnt"]) if rem_blobs_row is not None else 0
                 destroyed_keys = 0
@@ -2760,6 +2839,7 @@ class SqliteRepository(StorageRepository):
                     "mental_models": mm_cur.rowcount,
                     "entity_aliases": aliases_cur.rowcount,
                     "scoped_api_keys": scoped_keys_cur.rowcount,
+                    "memory_attachments": attachments_cur.rowcount,
                     "destroyed_keys": destroyed_keys,
                 }
 
@@ -6249,16 +6329,53 @@ class SqliteRepository(StorageRepository):
             subject_params,
         ).fetchone()
 
+        attachments_filter = build_erase_space_filter(
+            "memory_attachments", space_id, exclude_personal=exclude_personal, pg=False
+        )
+        attachments_row = conn.execute(
+            f"""
+            SELECT
+                COUNT(*) AS cnt,
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN encrypted != 0 AND status = 'active' AND deleted_at IS NULL
+                            THEN 1
+                            ELSE 0
+                        END
+                    ),
+                    0
+                ) AS enc_cnt
+            FROM memory_attachments
+            WHERE tenant_id = ? AND subject_id = ?{attachments_filter}
+            """,
+            subject_params,
+        ).fetchone()
+        attachments_count = int(attachments_row["cnt"]) if attachments_row is not None else 0
+        in_scope_enc_attachments = (
+            int(attachments_row["enc_cnt"] or 0) if attachments_row is not None else 0
+        )
+
         archive_blobs_count = int(blobs_row["cnt"]) if blobs_row is not None else 0
         total_blobs_row = conn.execute(
             """
-            SELECT COUNT(*) AS cnt FROM cold_archive_blobs
-            WHERE tenant_id = ? AND subject_id = ?
+            SELECT (
+                (
+                    SELECT COUNT(*) FROM cold_archive_blobs
+                    WHERE tenant_id = ? AND subject_id = ?
+                ) + (
+                    SELECT COUNT(*) FROM memory_attachments
+                    WHERE tenant_id = ? AND subject_id = ?
+                      AND encrypted != 0 AND status = 'active' AND deleted_at IS NULL
+                )
+            ) AS cnt
             """,
-            (ctx.tenant_id, subject_id),
+            (ctx.tenant_id, subject_id, ctx.tenant_id, subject_id),
         ).fetchone()
         total_subject_blobs = int(total_blobs_row["cnt"]) if total_blobs_row is not None else 0
-        out_of_scope_blobs = max(0, total_subject_blobs - archive_blobs_count)
+        out_of_scope_blobs = max(
+            0, total_subject_blobs - (archive_blobs_count + in_scope_enc_attachments)
+        )
         active_keys_count = 0
         if out_of_scope_blobs == 0:
             subject_hash = compute_subject_key_hash(ctx.tenant_id, subject_id)
@@ -6290,6 +6407,7 @@ class SqliteRepository(StorageRepository):
             "mental_models": int(mm_row["cnt"]) if mm_row is not None else 0,
             "entity_aliases": int(aliases_row["cnt"]) if aliases_row is not None else 0,
             "scoped_api_keys": int(scoped_keys_row["cnt"]) if scoped_keys_row is not None else 0,
+            "memory_attachments": attachments_count,
         }
         if include_orphans:
             vec_filter = build_erase_space_filter(
@@ -6747,6 +6865,14 @@ class SqliteRepository(StorageRepository):
                 """,
                 (tenant_id,),
             ).fetchone()
+            attachments_row = conn.execute(
+                """
+                SELECT COALESCE(SUM(byte_size), 0) AS attachments_bytes
+                FROM memory_attachments
+                WHERE tenant_id = ? AND status = 'active' AND deleted_at IS NULL
+                """,
+                (tenant_id,),
+            ).fetchone()
             usage_row = conn.execute(
                 """
                 SELECT
@@ -6763,11 +6889,16 @@ class SqliteRepository(StorageRepository):
         sources_bytes = int(sources_row["sources_bytes"]) if sources_row is not None else 0
         resources_bytes = int(resources_row["resources_bytes"]) if resources_row is not None else 0
         archive_bytes = int(archive_row["archive_bytes"]) if archive_row is not None else 0
+        attachments_bytes = (
+            int(attachments_row["attachments_bytes"]) if attachments_row is not None else 0
+        )
         month_tokens = int(usage_row["current_month_tokens"]) if usage_row is not None else 0
         month_cost = float(usage_row["current_month_cost_usd"]) if usage_row is not None else 0.0
         return TenantResourceUsage(
             active_memories=active_memories,
-            storage_bytes=items_bytes + sources_bytes + resources_bytes + archive_bytes,
+            storage_bytes=(
+                items_bytes + sources_bytes + resources_bytes + archive_bytes + attachments_bytes
+            ),
             current_month_tokens=month_tokens,
             current_month_cost_usd=round(month_cost, 8),
         )
@@ -8302,3 +8433,361 @@ class SqliteRepository(StorageRepository):
                     (_iso(utc_now()), ctx.tenant_id, space_id, key_id),
                 )
                 return cur.rowcount > 0
+
+    async def insert_attachment(
+        self, ctx: RequestContext, att: AttachmentRecord
+    ) -> AttachmentRecord:
+        validate_attachment_write_preconditions(ctx, att)
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                space_row = self._fetch_space_write_row(conn, ctx, att.space_id)
+                if not eval_space_write_access(ctx, att.space_id, space_row):
+                    raise PermissionError(f"Write access denied for space '{att.space_id}'")
+                if att.visibility == Visibility.RESTRICTED:
+                    self._assert_restricted_slot_writable(conn, ctx, att.space_id, att.uri_path)
+
+                existing = conn.execute(
+                    "SELECT tenant_id FROM memory_attachments WHERE id = ? LIMIT 1",
+                    (att.id,),
+                ).fetchone()
+                if existing is not None:
+                    if str(existing["tenant_id"]) != ctx.tenant_id:
+                        raise PermissionError("Cross-tenant attachment overwrite denied")
+                    raise ConflictError(f"Attachment {att.id!r} already exists")
+
+                conn.execute(
+                    """
+                    INSERT INTO memory_attachments (
+                        id, tenant_id, space_id, subject_id, agent_id, visibility, uri_path,
+                        filename, media_type, modality, byte_size, sha256,
+                        storage_backend, blob_uri, encrypted, kek_id, subject_key_hash,
+                        ingest_mode, parse_mode, parse_status, parser_provider,
+                        extracted_text, summary_l0, pii_redacted, matched_guard_rules_json,
+                        parse_error, resource_id, source_id, tags_json, metadata_json,
+                        status, created_at, updated_at, deleted_at
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?,
+                        ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?
+                    )
+                    """,
+                    (
+                        att.id,
+                        ctx.tenant_id,
+                        att.space_id,
+                        att.subject_id,
+                        att.agent_id,
+                        att.visibility.value,
+                        att.uri_path,
+                        att.filename,
+                        att.media_type,
+                        att.modality.value,
+                        int(att.byte_size),
+                        att.sha256,
+                        att.storage_backend,
+                        att.blob_uri,
+                        1 if att.encrypted else 0,
+                        att.kek_id,
+                        att.subject_key_hash,
+                        att.ingest_mode,
+                        att.parse_mode,
+                        att.parse_status.value,
+                        att.parser_provider,
+                        att.extracted_text,
+                        att.summary_l0,
+                        1 if att.pii_redacted else 0,
+                        json.dumps(list(att.matched_guard_rules), ensure_ascii=False),
+                        att.parse_error,
+                        att.resource_id,
+                        att.source_id,
+                        json.dumps(list(att.tags), ensure_ascii=False),
+                        json.dumps(att.metadata, ensure_ascii=False),
+                        att.status,
+                        _iso(att.created_at),
+                        _iso(att.updated_at),
+                        _iso(att.deleted_at),
+                    ),
+                )
+                stored = conn.execute(
+                    "SELECT * FROM memory_attachments WHERE tenant_id = ? AND id = ? LIMIT 1",
+                    (ctx.tenant_id, att.id),
+                ).fetchone()
+                assert stored is not None
+                return _row_to_attachment(stored)
+
+    async def get_attachment(
+        self, ctx: RequestContext, attachment_id: str
+    ) -> AttachmentRecord | None:
+        acl_sql, acl_params = _scoped_acl_clause(ctx, "att")
+        with self._read_conn() as conn:
+            row = conn.execute(
+                f"""
+                SELECT att.* FROM memory_attachments att
+                WHERE att.tenant_id = ? AND att.id = ?
+                  AND att.status = 'active' AND att.deleted_at IS NULL
+                  AND {acl_sql}
+                LIMIT 1
+                """,
+                [ctx.tenant_id, attachment_id, *acl_params],
+            ).fetchone()
+            return _row_to_attachment(row) if row is not None else None
+
+    async def get_attachment_by_sha256(
+        self, ctx: RequestContext, space_id: str, subject_id: str, sha256: str
+    ) -> AttachmentRecord | None:
+        if not sha256:
+            return None
+        acl_sql, acl_params = _scoped_acl_clause(ctx, "att")
+        with self._read_conn() as conn:
+            row = conn.execute(
+                f"""
+                SELECT att.* FROM memory_attachments att
+                WHERE att.tenant_id = ? AND att.space_id = ? AND att.subject_id = ?
+                  AND att.sha256 = ?
+                  AND att.status = 'active' AND att.deleted_at IS NULL
+                  AND {acl_sql}
+                ORDER BY att.created_at DESC, att.id DESC
+                LIMIT 1
+                """,
+                [ctx.tenant_id, space_id, subject_id, sha256, *acl_params],
+            ).fetchone()
+            return _row_to_attachment(row) if row is not None else None
+
+    async def list_attachments(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        modality: AttachmentModality | None = None,
+        parse_status: AttachmentParseStatus | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[AttachmentRecord], int]:
+        if limit <= 0:
+            return [], 0
+        safe_offset = max(0, offset)
+        acl_sql, acl_params = _scoped_acl_clause(ctx, "att")
+        clauses = [
+            "att.tenant_id = ?",
+            "att.space_id = ?",
+            "att.status = 'active'",
+            "att.deleted_at IS NULL",
+            acl_sql,
+        ]
+        params: list[Any] = [ctx.tenant_id, space_id, *acl_params]
+        if modality is not None:
+            clauses.append("att.modality = ?")
+            params.append(AttachmentModality(modality).value)
+        if parse_status is not None:
+            clauses.append("att.parse_status = ?")
+            params.append(AttachmentParseStatus(parse_status).value)
+        where_sql = " AND ".join(clauses)
+        with self._read_tx() as conn:
+            total_row = conn.execute(
+                f"SELECT COUNT(*) AS total FROM memory_attachments att WHERE {where_sql}",
+                params,
+            ).fetchone()
+            total = int(total_row["total"]) if total_row is not None else 0
+            rows = conn.execute(
+                f"""
+                SELECT att.* FROM memory_attachments att
+                WHERE {where_sql}
+                ORDER BY att.created_at DESC, att.id DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, safe_offset],
+            ).fetchall()
+            return [_row_to_attachment(r) for r in rows], total
+
+    async def update_attachment_parse_state(
+        self,
+        ctx: RequestContext,
+        attachment_id: str,
+        *,
+        parse_status: AttachmentParseStatus,
+        parser_provider: str | None = None,
+        extracted_text: str | None = None,
+        summary_l0: str | None = None,
+        pii_redacted: bool | None = None,
+        matched_guard_rules: list[str] | None = None,
+        parse_error: str | None = None,
+        resource_id: str | None = None,
+        source_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> AttachmentRecord | None:
+        status_enum = AttachmentParseStatus(parse_status)
+        write_acl_sql, write_acl_params = _scoped_acl_clause(ctx, "att", write=True)
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                existing = conn.execute(
+                    """
+                    SELECT id, space_id FROM memory_attachments
+                    WHERE tenant_id = ? AND id = ?
+                      AND status = 'active' AND deleted_at IS NULL
+                    LIMIT 1
+                    """,
+                    (ctx.tenant_id, attachment_id),
+                ).fetchone()
+                if existing is None:
+                    return None
+                space_row = conn.execute(
+                    "SELECT kind, owner_id FROM spaces WHERE tenant_id = ? AND id = ? LIMIT 1",
+                    (ctx.tenant_id, str(existing["space_id"])),
+                ).fetchone()
+                if (
+                    space_row is not None
+                    and space_row["kind"] == SpaceKind.PERSONAL.value
+                    and space_row["owner_id"] != ctx.user_id
+                ):
+                    raise PermissionError(
+                        "Cannot update attachment in another user's personal space"
+                    )
+                authorized = conn.execute(
+                    f"""
+                    SELECT 1 FROM memory_attachments att
+                    WHERE att.tenant_id = ? AND att.id = ?
+                      AND {write_acl_sql}
+                    LIMIT 1
+                    """,
+                    [ctx.tenant_id, attachment_id, *write_acl_params],
+                ).fetchone()
+                if authorized is None:
+                    raise PermissionError("Write ACL denied for attachment update")
+
+                set_clauses = ["parse_status = ?", "updated_at = ?"]
+                set_params: list[Any] = [status_enum.value, _iso(utc_now())]
+                if parser_provider is not None:
+                    set_clauses.append("parser_provider = ?")
+                    set_params.append(parser_provider)
+                if extracted_text is not None:
+                    set_clauses.append("extracted_text = ?")
+                    set_params.append(extracted_text)
+                if summary_l0 is not None:
+                    set_clauses.append("summary_l0 = ?")
+                    set_params.append(summary_l0)
+                if pii_redacted is not None:
+                    set_clauses.append("pii_redacted = ?")
+                    set_params.append(1 if pii_redacted else 0)
+                if matched_guard_rules is not None:
+                    set_clauses.append("matched_guard_rules_json = ?")
+                    set_params.append(json.dumps(list(matched_guard_rules), ensure_ascii=False))
+                if parse_error is not None:
+                    set_clauses.append("parse_error = ?")
+                    set_params.append(parse_error)
+                elif status_enum != AttachmentParseStatus.FAILED:
+                    set_clauses.append("parse_error = NULL")
+                if resource_id is not None:
+                    set_clauses.append("resource_id = ?")
+                    set_params.append(resource_id)
+                if source_id is not None:
+                    set_clauses.append("source_id = ?")
+                    set_params.append(source_id)
+                if metadata is not None:
+                    set_clauses.append("metadata_json = ?")
+                    set_params.append(json.dumps(metadata, ensure_ascii=False))
+
+                set_sql = ", ".join(set_clauses)
+                conn.execute(
+                    f"""
+                    UPDATE memory_attachments
+                    SET {set_sql}
+                    WHERE tenant_id = ? AND id = ?
+                      AND status = 'active' AND deleted_at IS NULL
+                    """,
+                    [*set_params, ctx.tenant_id, attachment_id],
+                )
+                updated = conn.execute(
+                    "SELECT * FROM memory_attachments WHERE tenant_id = ? AND id = ? LIMIT 1",
+                    (ctx.tenant_id, attachment_id),
+                ).fetchone()
+                return _row_to_attachment(updated) if updated is not None else None
+
+    async def soft_delete_attachment(
+        self, ctx: RequestContext, attachment_id: str
+    ) -> bool:
+        write_acl_sql, write_acl_params = _scoped_acl_clause(ctx, "att", write=True)
+        async with self._get_async_lock():
+            with self._tx() as conn:
+                existing = conn.execute(
+                    """
+                    SELECT id, space_id FROM memory_attachments
+                    WHERE tenant_id = ? AND id = ?
+                      AND status = 'active' AND deleted_at IS NULL
+                    LIMIT 1
+                    """,
+                    (ctx.tenant_id, attachment_id),
+                ).fetchone()
+                if existing is None:
+                    return False
+                space_row = conn.execute(
+                    "SELECT kind, owner_id FROM spaces WHERE tenant_id = ? AND id = ? LIMIT 1",
+                    (ctx.tenant_id, str(existing["space_id"])),
+                ).fetchone()
+                if (
+                    space_row is not None
+                    and space_row["kind"] == SpaceKind.PERSONAL.value
+                    and space_row["owner_id"] != ctx.user_id
+                ):
+                    raise PermissionError(
+                        "Cannot delete attachment in another user's personal space"
+                    )
+                authorized = conn.execute(
+                    f"""
+                    SELECT 1 FROM memory_attachments att
+                    WHERE att.tenant_id = ? AND att.id = ?
+                      AND {write_acl_sql}
+                    LIMIT 1
+                    """,
+                    [ctx.tenant_id, attachment_id, *write_acl_params],
+                ).fetchone()
+                if authorized is None:
+                    raise PermissionError("Write ACL denied for attachment deletion")
+
+                now_iso = _iso(utc_now())
+                cur = conn.execute(
+                    """
+                    UPDATE memory_attachments
+                    SET status = 'deleted', deleted_at = ?, updated_at = ?
+                    WHERE tenant_id = ? AND id = ?
+                      AND status = 'active' AND deleted_at IS NULL
+                    """,
+                    (now_iso, now_iso, ctx.tenant_id, attachment_id),
+                )
+                return cur.rowcount > 0
+
+    async def list_subject_attachments_for_erasure(
+        self, ctx: RequestContext, space_id: str | None, subject_id: str
+    ) -> list[AttachmentRecord]:
+        with self._read_conn() as conn:
+            space_row = (
+                conn.execute(
+                    "SELECT kind, owner_id FROM spaces WHERE tenant_id = ? AND id = ? LIMIT 1",
+                    (ctx.tenant_id, space_id),
+                ).fetchone()
+                if space_id is not None
+                else None
+            )
+            if not eval_subject_erase_access(ctx, space_id, subject_id, space_row):
+                return []
+            exclude_personal = space_id is None and ctx.user_id != subject_id
+            attachments_filter = build_erase_space_filter(
+                "memory_attachments", space_id, exclude_personal=exclude_personal, pg=False
+            )
+            params: list[Any] = (
+                [ctx.tenant_id, subject_id, space_id]
+                if space_id is not None
+                else [ctx.tenant_id, subject_id]
+            )
+            rows = conn.execute(
+                f"""
+                SELECT * FROM memory_attachments
+                WHERE tenant_id = ? AND subject_id = ?{attachments_filter}
+                ORDER BY created_at ASC, id ASC
+                """,
+                params,
+            ).fetchall()
+            return [_row_to_attachment(r) for r in rows]

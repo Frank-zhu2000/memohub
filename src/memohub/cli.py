@@ -148,6 +148,9 @@ def _env_fallback_secrets() -> tuple[str, ...]:
         os.getenv("MEMOHUB_JUDGE_API_KEY", ""),
         os.getenv("MEMOHUB_RERANK_API_KEY", ""),
         os.getenv("MEMOHUB_DECISION_MODEL_API_KEY", ""),
+        os.getenv("MEMOHUB_VLM_API_KEY", ""),
+        os.getenv("MEMOHUB_MINERU_API_KEY", ""),
+        os.getenv("MEMOHUB_ASR_API_KEY", ""),
         os.getenv("MEMOHUB_KMS_MASTER_KEY", ""),
         os.getenv("MEMOHUB_KMS_HTTP_TOKEN", ""),
         os.getenv("MEMOHUB_ARCHIVE_S3_ACCESS_KEY", ""),
@@ -288,6 +291,19 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
     otel_enabled = bool(cfg.enable_otel)
     otel_endpoint_configured = bool(cfg.otel_exporter_otlp_endpoint.strip())
     otel_headers_configured = bool(cfg.otel_headers_json.strip())
+    vlm_configured = bool(
+        cfg.vlm_api_key.strip() and cfg.vlm_base_url.strip() and cfg.vlm_model.strip()
+    )
+    mineru_mode = cfg.mineru_mode
+    mineru_configured = bool(
+        cfg.mineru_base_url.strip()
+        and (mineru_mode == "self_hosted" or bool(cfg.mineru_api_key.strip()))
+    )
+    asr_mode = cfg.asr_mode
+    asr_configured = bool(
+        cfg.asr_api_key.strip() and cfg.asr_base_url.strip() and cfg.asr_model.strip()
+    )
+    ffmpeg_ok = shutil.which("ffmpeg") is not None
     pg_dsn_ok = bool(cfg.postgres_dsn.strip())
     sqlite_path_ok = bool(cfg.sqlite_path.strip())
 
@@ -383,6 +399,14 @@ def collect_doctor_report(cfg: Settings) -> dict[str, Any]:
         "otel_endpoint_configured": otel_endpoint_configured,
         "otel_headers_configured": otel_headers_configured,
         "otel_service_name": cfg.otel_service_name,
+        "vlm_configured": vlm_configured,
+        "mineru_mode": mineru_mode,
+        "mineru_configured": mineru_configured,
+        "asr_mode": asr_mode,
+        "asr_configured": asr_configured,
+        "ffmpeg_available": ffmpeg_ok,
+        "attachment_dir": cfg.attachment_dir,
+        "attachment_max_bytes": int(cfg.attachment_max_bytes),
         "dream_background_enabled": bool(cfg.dream_interval_s > 0.0),
         "dream_interval_s": float(cfg.dream_interval_s),
         "offload_threshold_chars": int(cfg.offload_threshold_chars),

@@ -1124,6 +1124,9 @@ class UsageOperation(StrEnum):
     RERANK = "rerank"
     COMPACT = "compact"
     ROUTE = "route"
+    VLM = "vlm"
+    PARSE = "parse"
+    ASR = "asr"
 
 
 class QuotaDimension(StrEnum):
@@ -1566,3 +1569,114 @@ class ReExtractResponse(BaseModel):
     superseded_memory_ids: list[str] = Field(default_factory=list)
     created_memory_ids: list[str] = Field(default_factory=list)
     skipped_count: int = 0
+
+
+# ==================== v1.2-M1: Multimodal Attachments ====================
+
+
+class AttachmentModality(StrEnum):
+    IMAGE = "image"
+    DOCUMENT = "document"
+    AUDIO = "audio"
+    VIDEO = "video"
+
+
+class AttachmentParseStatus(StrEnum):
+    PENDING = "pending"
+    PROCESSING = "processing"
+    DONE = "done"
+    FAILED = "failed"
+
+
+AttachmentIngestMode = Literal["rag_only", "memory", "both"]
+AttachmentParseMode = Literal["sync", "async", "auto"]
+
+
+class AttachmentRecord(BaseModel):
+    """Governed multimodal attachment metadata record (symmetric SQLite + PG FORCE RLS)."""
+
+    id: str
+    tenant_id: str
+    space_id: str
+    subject_id: str
+    agent_id: str = "default"
+    visibility: Visibility = Visibility.PRIVATE
+    uri_path: str
+    filename: str
+    media_type: str
+    modality: AttachmentModality
+    byte_size: int = 0
+    sha256: str = ""
+    storage_backend: Literal["local", "s3"] = "local"
+    blob_uri: str = ""
+    encrypted: bool = False
+    kek_id: str | None = None
+    subject_key_hash: str | None = None
+    ingest_mode: AttachmentIngestMode = "rag_only"
+    parse_mode: Literal["sync", "async"] = "sync"
+    parse_status: AttachmentParseStatus = AttachmentParseStatus.PENDING
+    parser_provider: str = ""
+    extracted_text: str = ""
+    summary_l0: str = ""
+    pii_redacted: bool = False
+    matched_guard_rules: list[str] = Field(default_factory=list)
+    parse_error: str | None = None
+    resource_id: str | None = None
+    source_id: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    status: Literal["active", "deleted"] = "active"
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+    deleted_at: datetime | None = None
+
+
+class ParsedAttachmentResult(BaseModel):
+    """Normalized output contract returned by pluggable multimodal parsers."""
+
+    text: str
+    summary_l0: str = ""
+    parser_provider: str
+    media_type: str
+    modality: AttachmentModality
+    usage_operation: UsageOperation | None = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    model_name: str = ""
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class AttachmentIngestResponse(BaseModel):
+    """Response payload for POST /v1/spaces/{space_id}/attachments."""
+
+    attachment: AttachmentRecord
+    deduplicated: bool = False
+    chunk_count: int = 0
+    operation_id: str | None = None
+
+
+class AttachmentListResponse(BaseModel):
+    """Response payload for GET /v1/spaces/{space_id}/attachments."""
+
+    space_id: str
+    attachments: list[AttachmentRecord] = Field(default_factory=list)
+    total: int = 0
+    limit: int = 50
+    offset: int = 0
+
+
+class AttachmentDeleteResponse(BaseModel):
+    """Response payload for DELETE /v1/attachments/{attachment_id}."""
+
+    attachment_id: str
+    deleted: bool
+    blob_deleted: bool = False
+    resource_deleted: bool = False
+
+
+class AttachmentReparseRequest(BaseModel):
+    """Request payload for POST /v1/attachments/{attachment_id}:reparse."""
+
+    ingest_mode: AttachmentIngestMode | None = None
+    parse_mode: AttachmentParseMode = "sync"
+    prompt_hint: str | None = Field(default=None, max_length=1000)

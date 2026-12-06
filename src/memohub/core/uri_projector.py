@@ -16,6 +16,7 @@ from urllib.parse import unquote
 from memohub.core.slot_service import validate_slot_key
 from memohub.exceptions import InvalidInputError
 from memohub.models import (
+    AttachmentRecord,
     FactType,
     GraphQueryResponse,
     LinkType,
@@ -30,7 +31,7 @@ from memohub.models import (
     UserProfile,
 )
 
-_UriScopedT = TypeVar("_UriScopedT", MemoryItem, MemorySlot, MemoryResource)
+_UriScopedT = TypeVar("_UriScopedT", MemoryItem, MemorySlot, MemoryResource, AttachmentRecord)
 
 _WINDOWS_RESERVED_NAMES = frozenset(
     {
@@ -288,6 +289,56 @@ class UriProjector:
         """Filter resources to those strictly at or beneath normalized uri's path boundary."""
         return cls._filter_by_uri_scope(uri, resources)
 
+    @classmethod
+    def filter_attachments_for_uri(
+        cls, uri: str, attachments: list[AttachmentRecord]
+    ) -> list[AttachmentRecord]:
+        """Filter attachments to those strictly at or beneath normalized uri's path boundary."""
+        return cls._filter_by_uri_scope(uri, attachments)
+
+    @staticmethod
+    def attachment_uri(
+        space_id: str,
+        subject_id: str,
+        attachment_id: str,
+        *,
+        uri_hint: str | None = None,
+    ) -> str:
+        """Compute canonical mem:// virtual URI for a governed multimodal attachment."""
+        clean_id = attachment_id.strip().strip("/")
+        if not clean_id or "/" in clean_id or ".." in clean_id:
+            raise InvalidInputError(f"Invalid attachment_id for URI: {attachment_id!r}")
+        if uri_hint and uri_hint.strip():
+            norm_hint = UriProjector.normalize_uri(uri_hint.strip())
+            if norm_hint == "mem://":
+                candidate = f"mem://attachments/{clean_id}"
+            elif norm_hint.endswith("/attachments/"):
+                candidate = f"{norm_hint}{clean_id}"
+            elif norm_hint.endswith("/attachments"):
+                candidate = f"{norm_hint}/{clean_id}"
+            elif norm_hint.endswith("/"):
+                candidate = f"{norm_hint}attachments/{clean_id}"
+            else:
+                candidate = f"{norm_hint}/attachments/{clean_id}"
+            return UriProjector.normalize_uri(candidate)
+        if space_id == "personal" or space_id.startswith("personal:"):
+            raw_subj = space_id.split(":", 1)[1] if ":" in space_id else subject_id
+            subj = raw_subj.strip("/") or subject_id.strip("/")
+            if not subj:
+                raise InvalidInputError("Personal attachment URI requires a non-empty subject_id")
+            candidate = f"mem://personal/{subj}/attachments/{clean_id}"
+        else:
+            kind, _, rest = space_id.partition(":")
+            kind_clean = kind.strip("/")
+            if not kind_clean:
+                raise InvalidInputError(f"Invalid space_id for attachment URI: {space_id!r}")
+            rest_path = rest.replace(":", "/").strip("/") or "default"
+            candidate = f"mem://{kind_clean}/{rest_path}/attachments/{clean_id}"
+        normalized = UriProjector.normalize_uri(candidate)
+        if normalized == "mem://" or normalized.endswith("/"):
+            raise InvalidInputError(f"Resolved invalid attachment URI: {normalized!r}")
+        return normalized
+
     @staticmethod
     def slot_uri(space_id: str, subject_id: str, slot_key: str) -> str:
         """Compute canonical mem:// virtual URI for a structured memory slot."""
@@ -347,6 +398,7 @@ class UriProjector:
         profile: UserProfile | None = None,
         slots: list[MemorySlot] | None = None,
         resources: list[MemoryResource] | None = None,
+        attachments: list[AttachmentRecord] | None = None,
     ) -> list[UriNode]:
         """Compute immediate directory and file UriNodes under base_uri."""
         norm_base = self.normalize_uri(base_uri)
@@ -359,6 +411,7 @@ class UriProjector:
         dir_items: dict[str, list[MemoryItem]] = defaultdict(list)
         dir_slots: dict[str, list[MemorySlot]] = defaultdict(list)
         dir_resources: dict[str, list[MemoryResource]] = defaultdict(list)
+        dir_attachments: dict[str, list[AttachmentRecord]] = defaultdict(list)
         dir_virtual_counts: dict[str, int] = defaultdict(int)
         file_nodes: dict[str, UriNode] = {}
         slot_file_groups: dict[str, list[MemorySlot]] = defaultdict(list)
@@ -519,30 +572,61 @@ class UriProjector:
                     ),
                 )
 
+        for att in attachments or ():
+            try:
+                norm_att = self.normalize_uri(att.uri_path)
+            except InvalidInputError:
+                continue
+            if not norm_att.startswith(dir_prefix):
+                continue
+            rel = norm_att[len(dir_prefix) :]
+            if not rel:
+                continue
+            if "/" in rel:
+                child_name = rel.split("/", 1)[0]
+                dir_attachments[child_name].append(att)
+            else:
+                att_summary = att.summary_l0.strip() or att.parse_status.value
+                file_nodes.setdefault(
+                    rel,
+                    UriNode(
+                        uri=f"{dir_prefix}{rel}",
+                        name=rel,
+                        kind="file",
+                        item_count=1,
+                        abstract_l0=f"[{att.modality.value}] {att.filename}: {att_summary}",
+                        memory_id=att.id,
+                    ),
+                )
+
         all_dir_names = sorted(
             set(dir_items.keys())
             | set(dir_virtual_counts.keys())
             | set(dir_slots.keys())
             | set(dir_resources.keys())
+            | set(dir_attachments.keys())
         )
         nodes: list[UriNode] = []
         for dname in all_dir_names:
             d_items = dir_items.get(dname, [])
             d_slots = dir_slots.get(dname, [])
             d_res = dir_resources.get(dname, [])
+            d_att = dir_attachments.get(dname, [])
             d_virt = dir_virtual_counts.get(dname, 0)
-            base_abs = self._format_dir_abstract(d_items, d_virt, len(d_slots))
+            parts: list[str] = []
+            if d_items or d_slots or d_virt:
+                parts.append(self._format_dir_abstract(d_items, d_virt, len(d_slots)))
             if d_res:
-                res_abs = f"{len(d_res)} 个文档资源"
-                abstract = f"{base_abs} | {res_abs}" if (d_items or d_slots or d_virt) else res_abs
-            else:
-                abstract = base_abs
+                parts.append(f"{len(d_res)} 个文档资源")
+            if d_att:
+                parts.append(f"{len(d_att)} 个附件")
+            abstract = " | ".join(parts) if parts else "空目录"
             nodes.append(
                 UriNode(
                     uri=f"{dir_prefix}{dname}/",
                     name=dname,
                     kind="dir",
-                    item_count=len(d_items) + d_virt + len(d_slots) + len(d_res),
+                    item_count=len(d_items) + d_virt + len(d_slots) + len(d_res) + len(d_att),
                     abstract_l0=abstract,
                 )
             )
@@ -558,6 +642,7 @@ class UriProjector:
         provenance_map: dict[str, list[MemorySource]] | None = None,
         slots: list[MemorySlot] | None = None,
         resources: list[MemoryResource] | None = None,
+        attachments: list[AttachmentRecord] | None = None,
     ) -> str:
         norm_uri = self.normalize_uri(uri)
 
@@ -597,14 +682,19 @@ class UriProjector:
         scoped = self.filter_items_for_uri(target_uri, items)
         scoped_slots = self.filter_slots_for_uri(target_uri, slots or [])
         scoped_resources = self.filter_resources_for_uri(target_uri, resources or [])
+        scoped_attachments = self.filter_attachments_for_uri(target_uri, attachments or [])
 
         if effective_tier == UriTier.L0:
-            return self._render_l0_abstract(target_uri, scoped, scoped_slots, scoped_resources)
+            return self._render_l0_abstract(
+                target_uri, scoped, scoped_slots, scoped_resources, scoped_attachments
+            )
 
         if effective_tier == UriTier.L1:
-            return self._render_l1_overview(target_uri, scoped, scoped_slots, scoped_resources)
+            return self._render_l1_overview(
+                target_uri, scoped, scoped_slots, scoped_resources, scoped_attachments
+            )
 
-        if not scoped and not scoped_slots and not scoped_resources:
+        if not scoped and not scoped_slots and not scoped_resources and not scoped_attachments:
             return f"# {target_uri} (L2 Details)\n\n(空)"
 
         prov_lookup = provenance_map or {}
@@ -703,6 +793,33 @@ class UriProjector:
                 fence,
             ]
             blocks.append("\n".join(res_lines))
+
+        for att in scoped_attachments:
+            tags_str = ", ".join(f"`{t}`" for t in att.tags) if att.tags else "(none)"
+            body_text = att.extracted_text or "(pending / empty)"
+            fence = _safe_markdown_fence(body_text)
+            att_lines = [
+                f"## {att.uri_path} (`{att.id}` | {att.filename})",
+                (
+                    f"- 属性: modality=`{att.modality.value}` | media_type=`{att.media_type}` | "
+                    f"byte_size={att.byte_size} | visibility=`{att.visibility.value}` | "
+                    f"parse_status=`{att.parse_status.value}`"
+                ),
+                (
+                    f"- 解析: provider=`{att.parser_provider or '-'}` | "
+                    f"ingest_mode=`{att.ingest_mode}` | encrypted={att.encrypted} | "
+                    f"pii_redacted={att.pii_redacted}"
+                ),
+                (
+                    f"- 关联: resource_id=`{att.resource_id or '-'}` | "
+                    f"source_id=`{att.source_id or '-'}` | tags={tags_str}"
+                ),
+                "",
+                f"{fence}markdown",
+                body_text,
+                fence,
+            ]
+            blocks.append("\n".join(att_lines))
         return f"# {target_uri} (L2 Details)\n\n" + "\n\n".join(blocks)
 
     @staticmethod
@@ -711,12 +828,32 @@ class UriProjector:
         items: list[MemoryItem],
         slots: list[MemorySlot] | None = None,
         resources: list[MemoryResource] | None = None,
+        attachments: list[AttachmentRecord] | None = None,
     ) -> str:
         slot_list = slots or []
         res_list = resources or []
-        if not items and not slot_list and not res_list:
+        att_list = attachments or []
+        if not items and not slot_list and not res_list and not att_list:
             return f"# {target_uri} (L0 Abstract)\n\n共 0 条记忆。(空)"
-        if not items and not slot_list and res_list:
+        if not items and not slot_list and not res_list and att_list:
+            if len(att_list) == 1:
+                a = att_list[0]
+                return (
+                    f"# {target_uri} (L0 Abstract)\n\n"
+                    f"**{a.filename}** (`{a.modality.value}`, `{a.media_type}`, "
+                    f"{a.byte_size} bytes, status=`{a.parse_status.value}`): "
+                    f"{a.summary_l0 or a.filename}"
+                )
+            lines = [
+                f"- `{a.id}` [{a.modality.value}] {a.filename} ({a.parse_status.value}): "
+                f"{a.summary_l0 or a.filename}"
+                for a in att_list[:20]
+            ]
+            return (
+                f"# {target_uri} (L0 Abstract)\n\n共 {len(att_list)} 个多模态附件。\n\n"
+                + "\n".join(lines)
+            )
+        if not items and not slot_list and res_list and not att_list:
             if len(res_list) == 1:
                 r = res_list[0]
                 return (
@@ -729,11 +866,11 @@ class UriProjector:
                 f"# {target_uri} (L0 Abstract)\n\n共 {len(res_list)} 个文档资源。\n\n"
                 + "\n".join(lines)
             )
-        if items and not slot_list and not res_list:
+        if items and not slot_list and not res_list and not att_list:
             counts = Counter(m.fact_type.value for m in items)
             dist = ", ".join(f"{ft}: {cnt}" for ft, cnt in sorted(counts.items()))
             return f"# {target_uri} (L0 Abstract)\n\n共 {len(items)} 条记忆（{dist}）。"
-        if not items and slot_list and not res_list:
+        if not items and slot_list and not res_list and not att_list:
             return (
                 f"# {target_uri} (L0 Abstract)\n\n"
                 f"共 {len(slot_list)} 个结构化槽位（slots: {len(slot_list)}）。"
@@ -747,6 +884,8 @@ class UriProjector:
             parts.append(f"共 {len(slot_list)} 个结构化槽位（slots: {len(slot_list)}）")
         if res_list:
             parts.append(f"共 {len(res_list)} 个文档资源")
+        if att_list:
+            parts.append(f"共 {len(att_list)} 个多模态附件")
         return f"# {target_uri} (L0 Abstract)\n\n" + "，".join(parts) + "。"
 
     @staticmethod
@@ -755,10 +894,12 @@ class UriProjector:
         items: list[MemoryItem],
         slots: list[MemorySlot] | None = None,
         resources: list[MemoryResource] | None = None,
+        attachments: list[AttachmentRecord] | None = None,
     ) -> str:
         slot_list = slots or []
         res_list = resources or []
-        if not items and not slot_list and not res_list:
+        att_list = attachments or []
+        if not items and not slot_list and not res_list and not att_list:
             return f"# {target_uri} (L1 Overview)\n\n(空)"
         grouped: dict[str, list[MemoryItem]] = defaultdict(list)
         for item in items:
@@ -793,6 +934,16 @@ class UriProjector:
                 )
                 res_lines.append(r.outline_l1 or f"- {r.summary_l0}")
             sections.append("\n".join(res_lines))
+        if att_list:
+            att_lines = ["## attachments"]
+            for a in att_list:
+                date_str = a.created_at.strftime("%Y-%m-%d")
+                att_lines.append(
+                    f"- `{a.id}` ({a.modality.value}, `{a.media_type}`, {a.byte_size}B, "
+                    f"status=`{a.parse_status.value}`, pii_redacted={a.pii_redacted}, "
+                    f"{date_str}): {a.filename} — {a.summary_l0 or '(pending)'}"
+                )
+            sections.append("\n".join(att_lines))
         return f"# {target_uri} (L1 Overview)\n\n" + "\n\n".join(sections)
 
     @classmethod

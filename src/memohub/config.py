@@ -114,5 +114,28 @@ class Settings(BaseSettings):
     otel_headers_json: str = ""
     otel_timeout_s: float = Field(default=3.0, gt=0.0)
 
+    # Multimodal Attachments & Pluggable Pure-HTTP Parsers (v1.2-M1)
+    attachment_dir: str = "./data/attachments"
+    attachment_max_bytes: int = Field(default=25 * 1024 * 1024, ge=1024)
+    attachment_async_threshold_bytes: int = Field(default=2 * 1024 * 1024, ge=1024)
+
+    vlm_base_url: str = ""
+    vlm_api_key: str = ""
+    vlm_model: str = ""
+    vlm_timeout_s: float = Field(default=60.0, gt=0.0)
+
+    mineru_mode: Literal["cloud_v4", "self_hosted"] = "cloud_v4"
+    mineru_base_url: str = "https://mineru.net/api/v4"
+    mineru_api_key: str = ""
+    mineru_timeout_s: float = Field(default=120.0, gt=0.0)
+    mineru_poll_interval_s: float = Field(default=2.0, gt=0.0)
+
+    asr_mode: Literal["openai", "dashscope"] = "openai"
+    asr_base_url: str = ""
+    asr_api_key: str = ""
+    asr_model: str = ""
+    asr_timeout_s: float = Field(default=120.0, gt=0.0)
+    asr_poll_interval_s: float = Field(default=2.0, gt=0.0)
+
 
 settings = Settings()

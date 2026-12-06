@@ -5,9 +5,22 @@ import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 import uvicorn
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import (
+    Body,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -31,6 +44,7 @@ from memohub.exceptions import (
     InvalidInputError,
     QuotaExceededError,
     SignatureVerificationError,
+    UpstreamParserError,
     WriteBlockedError,
 )
 from memohub.models import (
@@ -38,6 +52,15 @@ from memohub.models import (
     AclGrantRequest,
     ArchiveRequest,
     ArchiveResponse,
+    AttachmentDeleteResponse,
+    AttachmentIngestMode,
+    AttachmentIngestResponse,
+    AttachmentListResponse,
+    AttachmentModality,
+    AttachmentParseMode,
+    AttachmentParseStatus,
+    AttachmentRecord,
+    AttachmentReparseRequest,
     BusinessEventRequest,
     BusinessEventResponse,
     CertificateVerifyResponse,
@@ -200,6 +223,13 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
         "name": "mem0-compat",
         "description": (
             "Thin Mem0 v1 / SDK v3 compatibility router delegating exclusively to `MemoHubEngine`."
+        ),
+    },
+    {
+        "name": "attachments",
+        "description": (
+            "Dual-profile encrypted multimodal attachments (image VLM, PDF MinerU, audio/video "
+            "ASR, Markdown/code), modality-aware ingestion, ACL playback, and zero-residue RTBF."
         ),
     },
 ]
@@ -474,6 +504,13 @@ async def handle_archive_integrity_error(
     return JSONResponse(status_code=502, content={"detail": str(exc)})
 
 
+@app.exception_handler(UpstreamParserError)
+async def handle_upstream_parser_error(
+    _request: Request, exc: UpstreamParserError
+) -> JSONResponse:
+    return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+
 @app.exception_handler(QuotaExceededError)
 async def handle_quota_exceeded_error(
     _request: Request, exc: QuotaExceededError
@@ -599,7 +636,11 @@ _ERR_409: dict[str, Any] = {
 }
 _ERR_410: dict[str, Any] = {
     "model": ErrorResponse,
-    "description": "Archived L0 source encryption key has been crypto-shredded and destroyed.",
+    "description": "Archived L0 source or attachment encryption key has been crypto-shredded.",
+}
+_ERR_413: dict[str, Any] = {
+    "model": ErrorResponse,
+    "description": "Uploaded attachment payload exceeds configured `MEMOHUB_ATTACHMENT_MAX_BYTES`.",
 }
 _ERR_422: dict[str, Any] = {
     "model": ErrorResponse,
@@ -2291,6 +2332,255 @@ async def revoke_scoped_api_key_endpoint(
     res = await engine.revoke_scoped_api_key(ctx, space_id, key_id)
     if not res.revoked:
         raise HTTPException(status_code=404, detail="Scoped API key not found or already revoked")
+    return res
+
+
+def _build_content_disposition(filename: str) -> str:
+    """Build RFC 5987 safe inline Content-Disposition header supporting UTF-8 filenames."""
+    clean = "".join(
+        ch for ch in filename if ord(ch) >= 32 and ch not in {'"', "\\", "/", "\r", "\n"}
+    )
+    clean = clean.strip() or "attachment.bin"
+    ascii_fallback = (
+        "".join(ch if 32 <= ord(ch) < 127 else "_" for ch in clean) or "attachment.bin"
+    )
+    encoded = quote(clean, safe="")
+    return f"inline; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
+
+
+@app.post(
+    "/v1/spaces/{space_id}/attachments",
+    tags=["attachments"],
+    response_model=AttachmentIngestResponse,
+    summary="Upload and parse a governed multimodal attachment",
+    description=(
+        "Upload an image, PDF, Markdown/code file, or audio/video clip into `space_id`. "
+        "Validates magic bytes and MIME types, stores encrypted/controlled binary payload via "
+        "dual-profile `AttachmentBlobStore`, parses via pluggable pure-HTTP VLM / MinerU / ASR / "
+        "Markdown-Code parsers (sync or async), sanitizes 100% of extracted text with WriteGuard, "
+        "and indexes according to `ingest_mode` (default `both` for images, `rag_only` otherwise)."
+    ),
+    responses={
+        202: {
+            "model": AttachmentIngestResponse,
+            "description": "Attachment persisted and queued for asynchronous background parsing.",
+        },
+        401: _ERR_401,
+        403: _ERR_403,
+        413: _ERR_413,
+        422: _ERR_422_GUARD,
+        429: _ERR_429,
+        502: _ERR_502,
+        503: _ERR_503,
+    },
+)
+async def upload_attachment_endpoint(
+    space_id: str,
+    response: Response,
+    engine: EngineDep,
+    ctx: ContextDep,
+    file: Annotated[UploadFile, File(...)],
+    subject_id: Annotated[str | None, Form()] = None,
+    visibility: Annotated[Visibility | None, Form()] = None,
+    ingest_mode: Annotated[AttachmentIngestMode | None, Form()] = None,
+    parse_mode: Annotated[AttachmentParseMode, Form()] = "auto",
+    tags: Annotated[str | None, Form()] = None,
+    prompt_hint: Annotated[str | None, Form()] = None,
+    uri_hint: Annotated[str | None, Form()] = None,
+) -> AttachmentIngestResponse:
+    max_bytes = int(engine.cfg.attachment_max_bytes)
+    raw = await file.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"Attachment payload exceeds maximum configured limit "
+                f"({max_bytes} bytes)."
+            ),
+        )
+    tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else None
+    result = await engine.ingest_attachment(
+        ctx,
+        space_id,
+        filename=file.filename or "upload.bin",
+        content=raw,
+        declared_media_type=file.content_type,
+        subject_id=subject_id,
+        visibility=visibility,
+        ingest_mode=ingest_mode,
+        parse_mode=parse_mode,
+        tags=tag_list,
+        prompt_hint=prompt_hint,
+        uri_hint=uri_hint,
+    )
+    if result.attachment.parse_status == AttachmentParseStatus.PENDING:
+        response.status_code = 202
+    return result
+
+
+@app.get(
+    "/v1/spaces/{space_id}/attachments",
+    tags=["attachments"],
+    response_model=AttachmentListResponse,
+    summary="List authorized multimodal attachments in a space",
+    description=(
+        "List active multimodal attachments visible to the caller in `space_id` under SQL-pushed "
+        "four-tier ACL and PostgreSQL `FORCE RLS`, with optional `modality` and `parse_status` "
+        "filters."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 429: _ERR_429},
+)
+async def list_attachments_endpoint(
+    space_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+    modality: Annotated[AttachmentModality | None, Query()] = None,
+    parse_status: Annotated[AttachmentParseStatus | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> AttachmentListResponse:
+    return await engine.list_attachments(
+        ctx,
+        space_id,
+        modality=modality,
+        parse_status=parse_status,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get(
+    "/v1/attachments/{attachment_id}",
+    tags=["attachments"],
+    response_model=AttachmentRecord,
+    summary="Get multimodal attachment metadata and parse status",
+    description=(
+        "Fetch metadata, parse lifecycle state, WriteGuard audit flags, and extracted text for "
+        "an active attachment enforcing SQL four-tier ACL and space-scoped API key boundaries."
+    ),
+    responses={401: _ERR_401, 404: _ERR_404},
+)
+async def get_attachment_endpoint(
+    attachment_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> AttachmentRecord:
+    att = await engine.get_attachment(ctx, attachment_id)
+    if att is None:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    return att
+
+
+@app.get(
+    "/v1/attachments/{attachment_id}/content",
+    tags=["attachments"],
+    response_class=Response,
+    summary="Stream ACL-protected original attachment bytes",
+    description=(
+        "Verify SQL four-tier ACL and space-scoped API key boundaries, decrypt KMS envelope "
+        "ciphertext (when enabled), verify SHA-256 integrity, and return the original binary bytes."
+    ),
+    responses={
+        200: {
+            "description": "Original verified attachment binary bytes.",
+            "content": {
+                "application/octet-stream": {
+                    "schema": {"type": "string", "format": "binary"}
+                }
+            },
+        },
+        401: _ERR_401,
+        404: _ERR_404,
+        410: _ERR_410,
+        429: _ERR_429,
+        502: _ERR_502,
+        503: _ERR_503,
+    },
+)
+async def get_attachment_content_endpoint(
+    attachment_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> Response:
+    found = await engine.get_attachment_content(ctx, attachment_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    att, raw = found
+    return Response(
+        content=raw,
+        media_type=att.media_type,
+        headers={
+            "Content-Disposition": _build_content_disposition(att.filename),
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@app.post(
+    "/v1/attachments/{attachment_id}:reparse",
+    tags=["attachments"],
+    response_model=AttachmentIngestResponse,
+    summary="Re-parse an existing multimodal attachment",
+    description=(
+        "Decrypt the stored original attachment payload and re-run parsing, WriteGuard "
+        "sanitization, and indexing with optional updated `ingest_mode`, `parse_mode`, or "
+        "`prompt_hint`."
+    ),
+    responses={
+        202: {
+            "model": AttachmentIngestResponse,
+            "description": "Attachment re-parse scheduled asynchronously.",
+        },
+        401: _ERR_401,
+        403: _ERR_403,
+        404: _ERR_404,
+        410: _ERR_410,
+        422: _ERR_422_GUARD,
+        429: _ERR_429,
+        502: _ERR_502,
+        503: _ERR_503,
+    },
+)
+async def reparse_attachment_endpoint(
+    attachment_id: str,
+    response: Response,
+    engine: EngineDep,
+    ctx: ContextDep,
+    req: Annotated[
+        AttachmentReparseRequest | None, Body()
+    ] = None,
+) -> AttachmentIngestResponse:
+    res = await engine.reparse_attachment(
+        ctx, attachment_id, req if req is not None else AttachmentReparseRequest()
+    )
+    if res is None:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    if res.attachment.parse_status == AttachmentParseStatus.PENDING:
+        response.status_code = 202
+    return res
+
+
+@app.delete(
+    "/v1/attachments/{attachment_id}",
+    tags=["attachments"],
+    response_model=AttachmentDeleteResponse,
+    summary="Delete a multimodal attachment, its blob, and linked RAG resource",
+    description=(
+        "Enforce write ACL and owner boundaries, remove the physical binary payload from "
+        "local/S3 storage, soft-delete the `memory_attachments` row, and delete any linked "
+        "`memory_resources` document."
+    ),
+    responses={401: _ERR_401, 403: _ERR_403, 404: _ERR_404, 503: _ERR_503},
+)
+async def delete_attachment_endpoint(
+    attachment_id: str,
+    engine: EngineDep,
+    ctx: ContextDep,
+) -> AttachmentDeleteResponse:
+    res = await engine.delete_attachment(ctx, attachment_id)
+    if not res.deleted:
+        raise HTTPException(status_code=404, detail="Attachment not found")
     return res
 
 

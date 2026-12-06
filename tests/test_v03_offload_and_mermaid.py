@@ -114,7 +114,7 @@ def test_config_env_example_and_build_ref_uri_contracts() -> None:
     env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
     assert "MEMOHUB_OFFLOAD_THRESHOLD_CHARS=8000" in env_example
 
-    assert len(StorageRepository.__abstractmethods__) == 86
+    assert len(StorageRepository.__abstractmethods__) == 94
 
     # Personal space
     assert (

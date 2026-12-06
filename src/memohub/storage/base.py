@@ -12,6 +12,10 @@ from typing import Any, Literal
 from memohub.exceptions import InvalidInputError
 from memohub.models import (
     AclEntry,
+    AttachmentIngestMode,
+    AttachmentModality,
+    AttachmentParseStatus,
+    AttachmentRecord,
     ColdArchiveBlob,
     EntityAliasRecord,
     EntityRecord,
@@ -311,6 +315,18 @@ def validate_resource_write_preconditions(ctx: RequestContext, resource: MemoryR
         raise PermissionError("Cannot write another user's private resource")
     if resource.visibility == Visibility.AGENT and resource.agent_id != ctx.agent_id:
         raise PermissionError("Cannot write another agent's resource")
+
+
+def validate_attachment_write_preconditions(
+    ctx: RequestContext, att: AttachmentRecord
+) -> None:
+    """Verify tenant, PRIVATE subject, and AGENT caller identity before attachment mutation."""
+    if att.tenant_id != ctx.tenant_id:
+        raise PermissionError("Cross-tenant attachment write denied")
+    if att.visibility == Visibility.PRIVATE and att.subject_id != ctx.user_id:
+        raise PermissionError("Cannot write another user's private attachment")
+    if att.visibility == Visibility.AGENT and att.agent_id != ctx.agent_id:
+        raise PermissionError("Cannot write another agent's attachment")
 
 
 def eval_space_write_access(
@@ -1043,7 +1059,7 @@ class StorageRepository(ABC):
     async def verify_subject_erasure_residue(
         self, ctx: RequestContext, space_id: str | None, subject_id: str
     ) -> dict[str, int]:
-        """Independent read-only post-scan verifying zero remaining rows across all 13 tables."""
+        """Independent read-only post-scan verifying zero remaining rows across all 23 tables."""
 
     @abstractmethod
     async def list_active_subject_key_ids(
@@ -1329,3 +1345,83 @@ class StorageRepository(ABC):
         self, ctx: RequestContext, space_id: str, key_id: str
     ) -> bool:
         """Revoke a space-scoped API key (setting revoked_at) enforcing space management ACL."""
+
+    @abstractmethod
+    async def insert_attachment(
+        self, ctx: RequestContext, att: AttachmentRecord
+    ) -> AttachmentRecord:
+        """Persist a new AttachmentRecord enforcing tenant isolation and 4-tier write ACL."""
+
+    @abstractmethod
+    async def get_attachment(
+        self, ctx: RequestContext, attachment_id: str
+    ) -> AttachmentRecord | None:
+        """Fetch an active AttachmentRecord enforcing tenant isolation and 4-tier SQL ACL."""
+
+    @abstractmethod
+    async def get_attachment_by_sha256(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        subject_id: str,
+        sha256: str,
+        *,
+        visibility: Visibility | None = None,
+        agent_id: str | None = None,
+        uri_prefix: str | None = None,
+        exclude_failed: bool = False,
+    ) -> AttachmentRecord | None:
+        """Fetch an active AttachmentRecord by (tenant, space, subject, sha256) with 4-tier ACL."""
+
+    @abstractmethod
+    async def can_write_attachment(
+        self, ctx: RequestContext, attachment_id: str
+    ) -> bool:
+        """Return True iff caller satisfies personal-space owner + item-level write ACL."""
+
+    @abstractmethod
+    async def list_attachments(
+        self,
+        ctx: RequestContext,
+        space_id: str,
+        *,
+        modality: AttachmentModality | None = None,
+        parse_status: AttachmentParseStatus | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[AttachmentRecord], int]:
+        """List active authorized AttachmentRecords in space_id with SQL-pushed 4-tier ACL."""
+
+    @abstractmethod
+    async def update_attachment_parse_state(
+        self,
+        ctx: RequestContext,
+        attachment_id: str,
+        *,
+        parse_status: AttachmentParseStatus,
+        parser_provider: str | None = None,
+        extracted_text: str | None = None,
+        summary_l0: str | None = None,
+        pii_redacted: bool | None = None,
+        matched_guard_rules: list[str] | None = None,
+        parse_error: str | None = None,
+        resource_id: str | None = None,
+        source_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        ingest_mode: AttachmentIngestMode | None = None,
+        clear_resource_id: bool = False,
+        blob_uri: str | None = None,
+    ) -> AttachmentRecord | None:
+        """Atomically update parse lifecycle fields on an active AttachmentRecord."""
+
+    @abstractmethod
+    async def soft_delete_attachment(
+        self, ctx: RequestContext, attachment_id: str
+    ) -> bool:
+        """Enforce write ACL and soft-delete an active AttachmentRecord."""
+
+    @abstractmethod
+    async def list_subject_attachments_for_erasure(
+        self, ctx: RequestContext, space_id: str | None, subject_id: str
+    ) -> list[AttachmentRecord]:
+        """List subject AttachmentRecords slated for erasure under eval_subject_erase_access."""

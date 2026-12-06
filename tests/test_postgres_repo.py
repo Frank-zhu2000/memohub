@@ -83,6 +83,7 @@ _TENANT_TABLES = (
     "mental_models",
     "entity_aliases",
     "scoped_api_keys",
+    "memory_attachments",
 )
 
 
@@ -280,7 +281,7 @@ def test_postgres_migration_sql_has_parity_tables_rls_and_indexes() -> None:
     assert "WHERE external_ref IS NULL AND deleted_at IS NULL" in ddl
     assert "WHERE deleted_at IS NULL" in ddl
 
-    assert len(_TENANT_TABLES) == 22
+    assert len(_TENANT_TABLES) == 23
     assert PostgresRepository._TENANT_TABLES == _TENANT_TABLES
     for table in _TENANT_TABLES:
         assert re.search(rf"CREATE TABLE IF NOT EXISTS {table}\b", ddl), table
@@ -426,6 +427,61 @@ def test_postgres_migration_sql_has_parity_tables_rls_and_indexes() -> None:
     ):
         assert col in sqlite_008_ddl, col
 
+    # 011_v12_attachments: symmetric memory_attachments table, indexes & 23rd PG FORCE RLS
+    att_match = re.search(
+        r"CREATE TABLE IF NOT EXISTS memory_attachments\s*\((.*?)\);",
+        ddl,
+        flags=re.DOTALL,
+    )
+    assert att_match is not None
+    att_body = att_match.group(1)
+    for col in (
+        "modality",
+        "byte_size",
+        "sha256",
+        "storage_backend",
+        "blob_uri",
+        "encrypted",
+        "kek_id",
+        "subject_key_hash",
+        "ingest_mode",
+        "parse_mode",
+        "parse_status",
+        "matched_guard_rules_json",
+        "tags_json",
+        "metadata_json",
+    ):
+        assert col in att_body, col
+    for idx_name in (
+        "idx_attachments_active_sha256",
+        "idx_attachments_tenant_space_status",
+        "idx_attachments_tenant_space_subj",
+        "idx_attachments_tenant_space_uri",
+        "idx_attachments_tenant_parse_status",
+    ):
+        assert idx_name in ddl, idx_name
+
+    sqlite_011 = (
+        _REPO_ROOT
+        / "src"
+        / "memohub"
+        / "storage"
+        / "migrations"
+        / "sqlite"
+        / "011_v12_attachments.sql"
+    )
+    assert sqlite_011.is_file()
+    sqlite_011_ddl = sqlite_011.read_text(encoding="utf-8")
+    assert "CREATE TABLE IF NOT EXISTS memory_attachments" in sqlite_011_ddl
+    for idx_name in (
+        "idx_attachments_active_sha256",
+        "idx_attachments_tenant_space_status",
+        "idx_attachments_tenant_space_subj",
+        "idx_attachments_tenant_space_uri",
+        "idx_attachments_tenant_parse_status",
+    ):
+        assert idx_name in sqlite_011_ddl, idx_name
+
     with pytest.raises(ValueError):
         render_postgres_migration_sql(0)
     with pytest.raises(ValueError):
@@ -451,13 +507,13 @@ def test_docker_compose_uses_named_volume_and_no_host_bind_mount() -> None:
 
 
 async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -> None:
-    # All 82 abstract methods of StorageRepository must be concrete on PostgresRepository
+    # All 93 abstract methods of StorageRepository must be concrete on PostgresRepository
     abstract_methods = {
         name
         for name, val in inspect.getmembers(StorageRepository)
         if getattr(val, "__isabstractmethod__", False)
     }
-    assert len(abstract_methods) == 86
+    assert len(abstract_methods) == 94
     for method_name in abstract_methods:
         impl = getattr(PostgresRepository, method_name)
         assert impl is not getattr(StorageRepository, method_name)
@@ -532,7 +588,7 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     pool.next_rowcount = 1
     await repo.cascade_erase_subject(boss_admin, None, "alice")
     delete_sqls = [sql for sql, _ in pool.executed if "DELETE FROM" in sql]
-    assert len(delete_sqls) == 16
+    assert len(delete_sqls) == 17
     assert any("DELETE FROM memory_slots" in sql for sql in delete_sqls)
     assert any("DELETE FROM review_queue" in sql for sql in delete_sqls)
     assert any("DELETE FROM memory_links" in sql for sql in delete_sqls)
@@ -543,6 +599,7 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
     assert any("DELETE FROM memory_tags" in sql for sql in delete_sqls)
     assert any("DELETE FROM mental_models" in sql for sql in delete_sqls)
     assert any("DELETE FROM entity_aliases" in sql for sql in delete_sqls)
+    assert any("DELETE FROM memory_attachments" in sql for sql in delete_sqls)
     assert any("UPDATE subject_keys" in sql for sql, _ in pool.executed)
     assert any(
         "DELETE FROM memory_revisions" in sql and "FROM memory_slots" in sql
@@ -720,6 +777,7 @@ async def test_postgres_repository_sets_rls_tenant_context_and_validates_dim() -
         "mental_models": 2,
         "entity_aliases": 2,
         "scoped_api_keys": 2,
+        "memory_attachments": 2,
         "destroyed_keys": 2,
     }
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("tenant_rls",))
@@ -3646,7 +3704,8 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
             {"cnt": 1},  # mental_models
             {"cnt": 2},  # entity_aliases
             {"cnt": 1},  # scoped_api_keys
-            {"cnt": 1},  # total_subject_blobs in tenant -> remaining == 0!
+            {"cnt": 2, "enc_cnt": 1},  # memory_attachments
+            {"cnt": 2},  # total_subject_blobs + encrypted attachments -> remaining == 0!
             {"cnt": 1},  # active subject_keys
         ]
     )
@@ -3669,6 +3728,7 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
         "mental_models": 1,
         "entity_aliases": 2,
         "scoped_api_keys": 1,
+        "memory_attachments": 2,
         "active_keys": 1,
     }
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_m2",))
@@ -3698,6 +3758,7 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
             {"cnt": 0},  # mental_models
             {"cnt": 0},  # entity_aliases
             {"cnt": 0},  # scoped_api_keys
+            {"cnt": 0, "enc_cnt": 0},  # memory_attachments
             {"cnt": 2},  # total_subject_blobs > 1 -> remaining == 1!
         ]
     )
@@ -3707,7 +3768,7 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
     assert not any("FROM subject_keys" in sql for sql, _ in pool.executed)
     _assert_sql_placeholders_balanced(pool)
 
-    # 3. verify_subject_erasure_residue returns all 21 keys with SQLite vec/fts indexes = 0 on PG
+    # 3. verify_subject_erasure_residue returns all 23 keys with SQLite vec/fts indexes = 0 on PG
     pool.executed.clear()
     pool.fetchall_queue.extend([[], []])  # own_mem_rows, source_derived_rows
     pool.fetchone_queue.extend(
@@ -3727,12 +3788,13 @@ async def test_postgres_v10_m2_preview_verify_keys_and_erasure_requests() -> Non
             {"cnt": 0},  # mental_models
             {"cnt": 0},  # entity_aliases
             {"cnt": 0},  # scoped_api_keys
+            {"cnt": 0, "enc_cnt": 0},  # memory_attachments
             {"cnt": 0},  # total_subject_blobs
             {"cnt": 0},  # active_subject_keys
         ]
     )
     residue = await repo.verify_subject_erasure_residue(admin, None, "alice")
-    assert len(residue) == 22
+    assert len(residue) == 23
     assert residue["memory_vec"] == 0
     assert residue["memory_fts"] == 0
     assert residue["resource_chunks_vec"] == 0
@@ -4035,7 +4097,7 @@ async def test_postgres_v10_m3_quotas_usage_ledger_and_resource_usage() -> None:
     assert "ORDER BY bucket_key ASC" in day_sql
     _assert_sql_placeholders_balanced(pool)
 
-    # 4. get_tenant_resource_usage sums items, sources, resources & archive bytes
+    # 4. get_tenant_resource_usage sums items, sources, resources, archive & attachment bytes
     pool.executed.clear()
     pool.fetchone_queue.extend(
         [
@@ -4043,12 +4105,13 @@ async def test_postgres_v10_m3_quotas_usage_ledger_and_resource_usage() -> None:
             {"sources_bytes": 3400},
             {"resources_bytes": 2560},
             {"archive_bytes": 8192},
+            {"attachments_bytes": 4096},
             {"current_month_tokens": 9500, "current_month_cost_usd": 0.0123456789},
         ]
     )
     res = await repo.get_tenant_resource_usage("t_m3", month_start=month_start)
     assert res.active_memories == 7
-    assert res.storage_bytes == 1200 + 3400 + 2560 + 8192
+    assert res.storage_bytes == 1200 + 3400 + 2560 + 8192 + 4096
     assert res.current_month_tokens == 9500
     assert res.current_month_cost_usd == 0.01234568
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_m3",))
@@ -4059,8 +4122,10 @@ async def test_postgres_v10_m3_quotas_usage_ledger_and_resource_usage() -> None:
     assert "FROM memory_resources" in pool.executed[3][0]
     assert "OCTET_LENGTH(content)" in pool.executed[3][0]
     assert "plaintext_bytes" in pool.executed[4][0]
-    assert "FROM usage_ledger" in pool.executed[5][0]
-    assert "created_at >= %s" in pool.executed[5][0]
+    assert "FROM memory_attachments" in pool.executed[5][0]
+    assert "byte_size" in pool.executed[5][0]
+    assert "FROM usage_ledger" in pool.executed[6][0]
+    assert "created_at >= %s" in pool.executed[6][0]
     _assert_sql_placeholders_balanced(pool)
 
 

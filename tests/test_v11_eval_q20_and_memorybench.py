@@ -21,7 +21,6 @@ from memohub.eval_memorybench import (
     run_memorybench,
 )
 from memohub.eval_runner import (
-    DEFAULT_DATASET_PATH,
     EvalCaseResult,
     EvalSummary,
     load_benchmark_dataset,
@@ -49,8 +48,7 @@ _ASCII_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 
 
 def test_q1_q20_dataset_schema_bilingual_balance_and_verbatim_q1_q16() -> None:
-    """evals/q1_q20_benchmark.json is default, v5.0.0, 160 cases, verbatim Q1-Q16 + 4zh/4en new."""
-    assert DEFAULT_DATASET_PATH == Path("evals/q1_q20_benchmark.json")
+    """evals/q1_q20_benchmark.json is v5.0.0, 160 cases, verbatim Q1-Q16 + 4zh/4en new."""
     assert Q1_Q20_DATASET.is_file()
 
     raw = json.loads(Q1_Q20_DATASET.read_text(encoding="utf-8"))
@@ -88,11 +86,11 @@ def test_q1_q20_dataset_schema_bilingual_balance_and_verbatim_q1_q16() -> None:
 async def test_eval_runner_default_passes_all_160_q1_q20_cases_with_diagnose(
     tmp_path: Path,
 ) -> None:
-    """Default offline run_benchmark(diagnose=True) passes 160/160 with 0 leaks/residue."""
+    """Explicit Q1-Q20 offline run_benchmark(diagnose=True) passes 160/160 with 0 leaks/residue."""
     work_dir = tmp_path / "中文v11评测工作区"
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    summary = await run_benchmark(live=False, work_dir=work_dir, diagnose=True)
+    summary = await run_benchmark(Q1_Q20_DATASET, live=False, work_dir=work_dir, diagnose=True)
     assert summary.mode == "offline"
     assert summary.dataset_version == "5.0.0"
     assert summary.total_cases == 160

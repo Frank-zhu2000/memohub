@@ -6308,6 +6308,7 @@ async def assert_v10_m2_erasure_preview_verify_and_audit_contract(
         "mental_models",
         "entity_aliases",
         "scoped_api_keys",
+        "memory_attachments",
         "active_keys",
     }
     assert admin_preview["items"] == 3  # mem_alice_team + obs_hop1 + obs_hop2
@@ -6361,6 +6362,7 @@ async def assert_v10_m2_erasure_preview_verify_and_audit_contract(
         "mental_models",
         "entity_aliases",
         "scoped_api_keys",
+        "memory_attachments",
     ):
         assert admin_preview[key] == admin_erased[key], f"Mismatch on {key}"
     assert admin_preview["active_keys"] == admin_erased["destroyed_keys"] == 0
@@ -6385,6 +6387,7 @@ async def assert_v10_m2_erasure_preview_verify_and_audit_contract(
         "mental_models",
         "entity_aliases",
         "scoped_api_keys",
+        "memory_attachments",
         "active_subject_keys",
         "memory_vec",
         "memory_fts",

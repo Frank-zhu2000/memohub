@@ -456,7 +456,11 @@ def _validate_remote_download_url(
     raw = url.strip()
     if not raw or any(ord(ch) < 32 for ch in raw):
         raise UpstreamParserError(f"{label} returned an empty or malformed download URL.")
-    parts = urlsplit(raw)
+    try:
+        parts = urlsplit(raw)
+        _ = parts.port
+    except ValueError:
+        raise UpstreamParserError(f"{label} returned a malformed download URL.") from None
     if parts.scheme.lower() not in {"http", "https"}:
         raise UpstreamParserError(
             f"{label} download URL uses disallowed scheme: {parts.scheme!r}."
@@ -471,8 +475,10 @@ def _validate_remote_download_url(
     if hostname == allowed_host:
         return raw
 
-    if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith(
-        (".local", ".internal", ".localhost")
+    if (
+        hostname in {"localhost", "localhost.localdomain"}
+        or hostname.endswith((".local", ".internal", ".localhost"))
+        or ("." not in hostname and ":" not in hostname)
     ):
         raise UpstreamParserError(
             f"{label} download URL targets a disallowed internal host: {hostname!r}."
@@ -506,7 +512,16 @@ async def _bounded_get_response(
     """Fetch remote URL with a strict response byte ceiling and redacted error handling."""
     try:
         async with client.stream("GET", url) as resp:
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                err_buf = bytearray()
+                async for chunk in resp.aiter_bytes(512):
+                    remaining = 512 - len(err_buf)
+                    if remaining <= 0:
+                        break
+                    err_buf.extend(chunk[:remaining])
+                snippet = bytes(err_buf).decode("utf-8", errors="replace")[:240]
+                detail = _redact_secret(f"HTTP {resp.status_code}: {snippet}", api_key)
+                raise UpstreamParserError(f"{label} download failed ({detail})")
             ctype = (resp.headers.get("content-type") or "").lower()
             content_len = resp.headers.get("content-length")
             if content_len and content_len.isdigit() and int(content_len) > max_bytes:
@@ -523,11 +538,6 @@ async def _bounded_get_response(
             return bytes(buf), ctype
     except UpstreamParserError:
         raise
-    except httpx.HTTPStatusError as exc:
-        detail = _redact_secret(
-            f"HTTP {exc.response.status_code}: {exc.response.text[:240]}", api_key
-        )
-        raise UpstreamParserError(f"{label} download failed ({detail})") from None
     except httpx.HTTPError as exc:
         raise UpstreamParserError(
             f"{label} download transport error: {_redact_secret(str(exc), api_key)}"

@@ -1344,12 +1344,14 @@ async def test_remote_download_ssrf_task_id_injection_and_zip_bomb_guards() -> N
     )
     from memohub.exceptions import UpstreamParserError
 
-    # 1. SSRF URL rejections
+    # 1. SSRF URL rejections (including single-label Docker/K8s hostnames & malformed ports)
     for bad_url in (
         "http://169.254.169.254/latest/meta-data",
         "http://127.0.0.1:8765/health",
         "http://10.0.0.1/secret.md",
         "http://localhost/admin",
+        "http://redis:6379/",
+        "http://example.com:notaport/file.md",
         "file:///etc/passwd",
         "https://user:pass@cdn.example.com/result.md",
     ):
@@ -1359,6 +1361,30 @@ async def test_remote_download_ssrf_task_id_injection_and_zip_bomb_guards() -> N
                 allowed_base_url="https://mineru.example.com/api/v4",
                 label="test",
             )
+
+    # 1b. Streaming 502 response raises UpstreamParserError (NOT httpx.ResponseNotRead)
+    from memohub.core.multimodal_parsers import _bounded_get_response
+
+    class _StreamingErrorBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"gateway error secret-tok-999"
+
+        async def aclose(self) -> None:
+            return None
+
+    def _stream_502(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(502, stream=_StreamingErrorBody())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_stream_502)) as stream_client:
+        with pytest.raises(UpstreamParserError) as exc_info:
+            await _bounded_get_response(
+                stream_client,
+                "https://cdn.example.com/out.zip",
+                api_key="secret-tok-999",
+                label="MinerU result",
+            )
+        assert "HTTP 502" in str(exc_info.value)
+        assert "secret-tok-999" not in str(exc_info.value)
 
     # Same host as configured base_url (e.g. self-hosted local) or public HTTPS host allowed
     assert (

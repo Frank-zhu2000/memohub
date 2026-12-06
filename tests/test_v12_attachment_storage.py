@@ -1020,3 +1020,33 @@ async def test_postgres_attachment_methods_rls_acl_and_placeholders_mock() -> No
     assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_pg",))
     assert "LEFT(memory_attachments.space_id, 9) != 'personal:'" in pool.executed[1][0]
     _assert_pg_placeholders_balanced(pool)
+
+    # 8. can_write_attachment + filtered get_attachment_by_sha256
+    pool.executed.clear()
+    pool.fetchone_queue.extend(
+        [
+            {"id": "att_pg_1", "space_id": "team:eng"},
+            {"kind": "team", "owner_id": "alice"},
+            {"?column?": 1},
+        ]
+    )
+    assert await repo.can_write_attachment(alice, "att_pg_1") is True
+    assert pool.executed[0] == ("SELECT set_config('app.tenant_id', %s, true)", ("t_pg",))
+    _assert_pg_placeholders_balanced(pool)
+
+    pool.executed.clear()
+    pool.fetchone_queue.append(row)
+    filtered = await repo.get_attachment_by_sha256(
+        alice,
+        "team:eng",
+        "alice",
+        "c" * 64,
+        visibility=Visibility.TEAM,
+        agent_id="ag_a",
+        uri_prefix="mem://team/eng",
+        exclude_failed=True,
+    )
+    assert filtered is not None and filtered.id == "att_pg_1"
+    assert "att.visibility = %s" in pool.executed[1][0]
+    assert "att.parse_status != %s" in pool.executed[1][0]
+    _assert_pg_placeholders_balanced(pool)

@@ -16,8 +16,17 @@ from memohub.api.app import app
 from memohub.cli import build_parser, export_openapi_schema
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_VERSION = "1.1.0"
+MIN_V11_VERSION = (1, 1, 0)
+HISTORICAL_V11_VERSION = "1.1.0"
 _ALLOWED_LOCK_HOSTS = frozenset({"pypi.org", "files.pythonhosted.org"})
+
+
+def _parse_semver(version_str: str) -> tuple[int, int, int]:
+    parts = version_str.split(".")
+    assert len(parts) == 3 and all(p.isdigit() for p in parts), (
+        f"Expected X.Y.Z semver, got {version_str!r}"
+    )
+    return (int(parts[0]), int(parts[1]), int(parts[2]))
 
 V11_NON_FIXTURE_DELIVERABLES: tuple[Path, ...] = (
     REPO_ROOT / "pyproject.toml",
@@ -128,16 +137,17 @@ def _collect_lock_urls(lock_doc: dict) -> list[str]:
 
 def test_v11_version_synchronized_across_all_six_artifacts() -> None:
     """pyproject.toml, __init__.py, uv.lock (canonical PyPI), Chart.yaml, CLI & openapi.json
-    are all synchronized at 1.1.0.
+    are all synchronized at >= 1.1.0.
     """
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == EXPECTED_VERSION
-    assert __version__ == EXPECTED_VERSION
+    current_version = str(pyproject["project"]["version"])
+    assert _parse_semver(current_version) >= MIN_V11_VERSION
+    assert __version__ == current_version
 
     lock_doc = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
     memohub_pkgs = [pkg for pkg in lock_doc.get("package", []) if pkg.get("name") == "memohub"]
     assert len(memohub_pkgs) == 1
-    assert memohub_pkgs[0]["version"] == EXPECTED_VERSION
+    assert memohub_pkgs[0]["version"] == current_version
 
     lock_urls = _collect_lock_urls(lock_doc)
     assert lock_urls
@@ -149,19 +159,19 @@ def test_v11_version_synchronized_across_all_six_artifacts() -> None:
     chart_doc = yaml.safe_load(
         (REPO_ROOT / "charts" / "memohub" / "Chart.yaml").read_text(encoding="utf-8")
     )
-    assert str(chart_doc["version"]) == EXPECTED_VERSION
-    assert str(chart_doc["appVersion"]) == EXPECTED_VERSION
+    assert str(chart_doc["version"]) == current_version
+    assert str(chart_doc["appVersion"]) == current_version
 
     parser = build_parser()
     version_actions = [a for a in parser._actions if "--version" in a.option_strings]
     assert len(version_actions) == 1
-    assert getattr(version_actions[0], "version", None) == f"memohub {EXPECTED_VERSION}"
+    assert getattr(version_actions[0], "version", None) == f"memohub {current_version}"
 
     openapi_path = REPO_ROOT / "docs" / "openapi.json"
     snapshot_text = openapi_path.read_text(encoding="utf-8")
     assert snapshot_text == f"{export_openapi_schema()}\n"
     schema = json.loads(snapshot_text)
-    assert schema["info"]["version"] == EXPECTED_VERSION
+    assert schema["info"]["version"] == current_version
     assert schema == app.openapi()
 
     for required_v11_path in (
@@ -185,7 +195,7 @@ def test_v11_ci_and_pypi_workflows_enforced() -> None:
     jobs = ci_doc.get("jobs", {})
     assert list(jobs.keys()) == ["lint-unit-eval", "postgres-rls-contract", "docker-team-image"]
     lint_job = jobs["lint-unit-eval"]
-    assert "Q1-Q20" in lint_job["name"]
+    assert "Q1-Q20" in lint_job["name"] or "Q1-Q24" in lint_job["name"]
     joined = "\n".join(str(step.get("run", "")) for step in lint_job.get("steps", []))
     for cmd in (
         "uv run memohub eval --json",
@@ -219,7 +229,7 @@ def test_v11_readme_and_release_report_verified_evidence() -> None:
     report = (REPO_ROOT / "docs" / "reports" / "v1.1-eval-and-release-report.md").read_text("utf-8")
 
     for required in (
-        EXPECTED_VERSION,
+        HISTORICAL_V11_VERSION,
         "Q1–Q20",
         "160",
         "evals/q1_q20_benchmark.json",
@@ -230,7 +240,7 @@ def test_v11_readme_and_release_report_verified_evidence() -> None:
     ):
         assert required in readme_zh, f"README.md missing v1.1 reference: {required!r}"
     for required_en in (
-        EXPECTED_VERSION,
+        HISTORICAL_V11_VERSION,
         "Q1–Q20",
         "160",
         "eval-memorybench",
@@ -240,7 +250,7 @@ def test_v11_readme_and_release_report_verified_evidence() -> None:
         assert required_en in readme_en, f"README_EN.md missing v1.1 reference: {required_en!r}"
 
     for required_rep in (
-        EXPECTED_VERSION,
+        HISTORICAL_V11_VERSION,
         "PR #30",
         "PR #31",
         "PR #32",

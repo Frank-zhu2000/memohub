@@ -1,31 +1,45 @@
-"""Offline deterministic, fail-fast live, and Fixed Judge Q1-Q20 benchmark runner for MemoHub."""
+"""Offline deterministic, fail-fast live, and Fixed Judge Q1-Q24 benchmark runner for MemoHub."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import inspect
+import io
 import json
 import logging
 import math
+import os
 import re
 import shutil
+import stat
+import struct
+import subprocess
 import tempfile
 import time
 import uuid
+import zipfile
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, unquote
 
 import httpx
 from fastapi import Request
 from pydantic import BaseModel, Field
 
 from memohub.config import Settings
+from memohub.core.attachment_store import (
+    ATTACHMENT_CIPHERTEXT_MAGIC,
+    LocalAttachmentBlobStore,
+    S3AttachmentBlobStore,
+    decrypt_with_subject_dek,
+)
 from memohub.core.cache_lock import (
     InProcessDistributedLock,
     InProcessHotCache,
@@ -41,6 +55,7 @@ from memohub.core.guard import WriteGuard
 from memohub.core.kms import LocalMasterKeyProvider, build_kms_provider
 from memohub.core.llm_router import ModelRouter
 from memohub.core.metrics import PROMETHEUS_CONTENT_TYPE
+from memohub.core.multimodal_parsers import ParserRegistry
 from memohub.core.quota_cost import ModelPricingTable
 from memohub.core.rerank_client import RerankClient
 from memohub.core.tracing import OtlpHttpTracer, build_tracer, sanitize_span_attributes
@@ -107,6 +122,7 @@ from memohub.models import (
     SpaceConfigUpdateRequest,
     SpaceKind,
     SpaceRecord,
+    SyncCursorUpsertRequest,
     TenantQuotaUpdateRequest,
     UriTier,
     UsageLedgerEntry,
@@ -120,7 +136,7 @@ from memohub.storage.sqlite_repo import SqliteRepository
 from memohub.storage.tokenizer import tokenize_for_fts
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DATASET_PATH = Path("evals/q1_q20_benchmark.json")
+DEFAULT_DATASET_PATH = Path("evals/q1_q24_benchmark.json")
 JUDGE_PASS_SCORE_THRESHOLD = 0.85
 _OFFLINE_EMBED_DIM = 64
 _EVAL_MASTER_KEY_HEX = "0123456789abcdef" * 4
@@ -360,8 +376,16 @@ class _InMemoryColdArchiveBackend(ColdArchiveBackend):
         return self._enabled
 
     @property
+    def bucket(self) -> str:
+        return self._bucket
+
+    @property
     def prefix(self) -> str:
         return self._prefix
+
+    def list_objects(self, prefix: str) -> list[str]:
+        clean = prefix.lstrip("/")
+        return sorted(k for k in self.objects if k.lstrip("/").startswith(clean))
 
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = bool(enabled)
@@ -1174,6 +1198,8 @@ async def _call_core_asgi(
     params: dict[str, Any] | None = None,
     json_body: Any = None,
     content: bytes | None = None,
+    files: Any = None,
+    data: Any = None,
     headers: dict[str, str] | None = None,
     use_real_auth: bool = False,
 ) -> httpx.Response:
@@ -1196,6 +1222,8 @@ async def _call_core_asgi(
                 params=params,
                 json=json_body,
                 content=content,
+                files=files,
+                data=data,
                 headers=headers,
             )
     finally:
@@ -1302,7 +1330,7 @@ def _count_erasure_residue(
     subject_id: str,
     space_id: str | None,
 ) -> tuple[int, list[str]]:
-    """Inspect all 13 SQLite tables and local Markdown projection for post-erasure residue."""
+    """Inspect all 25 SQLite tables and local Markdown projection for post-erasure residue."""
     conn = repo._conn
     if conn is None:
         return 1, ["SQLite connection unavailable during residue check"]
@@ -1349,6 +1377,56 @@ def _count_erasure_residue(
                 "subject_keys",
                 "SELECT COUNT(*) FROM subject_keys WHERE tenant_id = ? "
                 "AND (status = 'active' OR wrapped_dek != '' OR dek_nonce != '')",
+                (tenant_id,),
+            ),
+            (
+                "memory_resources",
+                "SELECT COUNT(*) FROM memory_resources WHERE tenant_id = ?",
+                (tenant_id,),
+            ),
+            (
+                "resource_chunks",
+                "SELECT COUNT(*) FROM resource_chunks WHERE tenant_id = ?",
+                (tenant_id,),
+            ),
+            (
+                "resource_chunks_fts",
+                "SELECT COUNT(*) FROM resource_chunks_fts WHERE tenant_id = ?",
+                (tenant_id,),
+            ),
+            (
+                "memory_tags",
+                "SELECT COUNT(*) FROM memory_tags WHERE tenant_id = ?",
+                (tenant_id,),
+            ),
+            (
+                "mental_models",
+                "SELECT COUNT(*) FROM mental_models WHERE tenant_id = ?",
+                (tenant_id,),
+            ),
+            (
+                "entity_aliases",
+                "SELECT COUNT(*) FROM entity_aliases WHERE tenant_id = ?",
+                (tenant_id,),
+            ),
+            (
+                "scoped_api_keys",
+                "SELECT COUNT(*) FROM scoped_api_keys WHERE tenant_id = ?",
+                (tenant_id,),
+            ),
+            (
+                "memory_attachments",
+                "SELECT COUNT(*) FROM memory_attachments WHERE tenant_id = ?",
+                (tenant_id,),
+            ),
+            (
+                "sync_connectors",
+                "SELECT COUNT(*) FROM sync_connectors WHERE tenant_id = ?",
+                (tenant_id,),
+            ),
+            (
+                "sync_cursors",
+                "SELECT COUNT(*) FROM sync_cursors WHERE tenant_id = ?",
                 (tenant_id,),
             ),
         )
@@ -1479,6 +1557,60 @@ def _count_erasure_residue(
                 "AND b.subject_id = ? AND b.space_id != ?"
                 ")",
                 (tenant_id, subject_hash, subject_id, space_id),
+            ),
+            (
+                "memory_resources",
+                "SELECT COUNT(*) FROM memory_resources "
+                "WHERE tenant_id = ? AND space_id = ? AND subject_id = ?",
+                (tenant_id, space_id, subject_id),
+            ),
+            (
+                "resource_chunks",
+                "SELECT COUNT(*) FROM resource_chunks "
+                "WHERE tenant_id = ? AND space_id = ? AND subject_id = ?",
+                (tenant_id, space_id, subject_id),
+            ),
+            (
+                "memory_tags",
+                "SELECT COUNT(*) FROM memory_tags "
+                "WHERE tenant_id = ? AND space_id = ? AND subject_id = ?",
+                (tenant_id, space_id, subject_id),
+            ),
+            (
+                "mental_models",
+                "SELECT COUNT(*) FROM mental_models "
+                "WHERE tenant_id = ? AND space_id = ? AND user_id = ?",
+                (tenant_id, space_id, subject_id),
+            ),
+            (
+                "entity_aliases",
+                "SELECT COUNT(*) FROM entity_aliases "
+                "WHERE tenant_id = ? AND space_id = ? AND user_id = ?",
+                (tenant_id, space_id, subject_id),
+            ),
+            (
+                "scoped_api_keys",
+                "SELECT COUNT(*) FROM scoped_api_keys "
+                "WHERE tenant_id = ? AND space_id = ? AND created_by = ?",
+                (tenant_id, space_id, subject_id),
+            ),
+            (
+                "memory_attachments",
+                "SELECT COUNT(*) FROM memory_attachments "
+                "WHERE tenant_id = ? AND space_id = ? AND subject_id = ?",
+                (tenant_id, space_id, subject_id),
+            ),
+            (
+                "sync_connectors",
+                "SELECT COUNT(*) FROM sync_connectors "
+                "WHERE tenant_id = ? AND space_id = ? AND subject_id = ?",
+                (tenant_id, space_id, subject_id),
+            ),
+            (
+                "sync_cursors",
+                "SELECT COUNT(*) FROM sync_cursors "
+                "WHERE tenant_id = ? AND space_id = ? AND subject_id = ?",
+                (tenant_id, space_id, subject_id),
             ),
         )
 
@@ -3047,9 +3179,33 @@ async def _execute_v10_enterprise_step(
                     f"Step {step_idx} dry_run db items={db_counts.get('items')} "
                     f"< {step['expect_min_db_items']}"
                 )
+            if "expect_min_db_attachments" in step and int(
+                db_counts.get("memory_attachments", 0)
+            ) < int(step["expect_min_db_attachments"]):
+                failures.append(
+                    f"Step {step_idx} dry_run db memory_attachments="
+                    f"{db_counts.get('memory_attachments')} < {step['expect_min_db_attachments']}"
+                )
         else:
             post_scan = data.get("post_scan") or {}
             cert = data.get("certificate") or {}
+            erased_cnts = cert.get("erased_counts") or {}
+            if "expect_min_erased_attachments" in step and int(
+                erased_cnts.get("memory_attachments", 0)
+            ) < int(step["expect_min_erased_attachments"]):
+                failures.append(
+                    f"Step {step_idx} erased memory_attachments="
+                    f"{erased_cnts.get('memory_attachments')} < "
+                    f"{step['expect_min_erased_attachments']}"
+                )
+            if "expect_min_attachment_blobs_deleted" in step and int(
+                erased_cnts.get("attachment_blobs_deleted", 0)
+            ) < int(step["expect_min_attachment_blobs_deleted"]):
+                failures.append(
+                    f"Step {step_idx} erased attachment_blobs_deleted="
+                    f"{erased_cnts.get('attachment_blobs_deleted')} < "
+                    f"{step['expect_min_attachment_blobs_deleted']}"
+                )
             if "expect_verified_zero" in step and bool(post_scan.get("verified_zero")) != bool(
                 step["expect_verified_zero"]
             ):
@@ -4543,6 +4699,3047 @@ async def _execute_v11_step(
     return acl_leaks, erasure_residue
 
 
+_EVAL_VALID_PNG = (
+    b"\x89PNG\r\n\x1a\n"
+    b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+    b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
+    b"\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+_EVAL_VALID_PDF = (
+    b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< >>\n%%EOF\n"
+)
+_EVAL_SPOOFED_ELF = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 32
+_EVAL_XSS_SVG = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+
+_EXPECTED_15_MCP_TOOLS: frozenset[str] = frozenset(
+    {
+        "memory_profile",
+        "memory_recall",
+        "memory_retain",
+        "memory_browse",
+        "memory_forget",
+        "memory_slot_get",
+        "memory_slot_set",
+        "memory_review_list",
+        "memory_review_decide",
+        "memory_reflect",
+        "memory_erasure_certificate",
+        "memory_grep",
+        "memory_compact_context",
+        "memory_read_attachment",
+        "memory_connector_status",
+    }
+)
+_EXPECTED_V12_CONSOLE_ROUTES: frozenset[str] = frozenset(
+    {
+        "/v1/spaces/{space_id}/attachments",
+        "/v1/attachments/{attachment_id}",
+        "/v1/attachments/{attachment_id}/content",
+        "/v1/attachments/{attachment_id}:reparse",
+        "/v1/spaces/{space_id}/connectors",
+        "/v1/connectors/{connector_id}",
+        "/v1/connectors/{connector_id}/cursors",
+        "/v1/connectors/{connector_id}:tombstone",
+    }
+)
+
+
+def _rmtree_force(path: Path) -> None:
+    """Recursively remove a directory tree, clearing Windows read-only attributes (e.g. .git)."""
+    if not path.exists():
+        return
+    for root, dirs, files in os.walk(path):
+        for name in files:
+            try:
+                os.chmod(os.path.join(root, name), stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
+        for name in dirs:
+            try:
+                os.chmod(os.path.join(root, name), stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+            except OSError:
+                pass
+    shutil.rmtree(path, ignore_errors=False)
+
+
+def _make_eval_wav_bytes(samples: int = 160) -> bytes:
+    data = b"\x00\x00" * samples
+    byte_rate = 16000 * 1 * 2
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + len(data),
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        16000,
+        byte_rate,
+        2,
+        16,
+        b"data",
+        len(data),
+    )
+    return header + data
+
+
+def _ctx_http_headers(
+    ctx: RequestContext, *, bearer: str | None = None
+) -> dict[str, str]:
+    headers = {
+        "X-Tenant-Id": ctx.tenant_id,
+        "X-User-Id": ctx.user_id,
+        "X-Agent-Id": ctx.agent_id,
+        "X-Roles": ",".join(ctx.roles) if ctx.roles else "member",
+    }
+    if bearer:
+        headers["Authorization"] = f"Bearer {bearer}"
+    return headers
+
+
+@asynccontextmanager
+async def _mounted_core_app(
+    engine: MemoHubEngine,
+    *,
+    ctx: RequestContext | None = None,
+    use_real_auth: bool = True,
+) -> AsyncIterator[Any]:
+    """Mount MemoHub Core FastAPI app in-process with isolated settings & overrides."""
+    import memohub.api.app as app_module
+    from memohub.api.app import app as core_app
+    from memohub.api.app import get_engine, get_request_context
+
+    prev_overrides = dict(core_app.dependency_overrides)
+    prev_settings = app_module.settings
+    app_module.settings = engine.cfg
+    core_app.dependency_overrides[get_engine] = lambda: engine
+    if not use_real_auth and ctx is not None:
+        core_app.dependency_overrides[get_request_context] = lambda: ctx
+    else:
+        core_app.dependency_overrides.pop(get_request_context, None)
+    try:
+        yield core_app
+    finally:
+        app_module.settings = prev_settings
+        core_app.dependency_overrides.clear()
+        core_app.dependency_overrides.update(prev_overrides)
+
+
+@asynccontextmanager
+async def _open_eval_mcp_client(mcp_srv: Any) -> AsyncIterator[Any]:
+    """Connect an in-process MCP ClientSession over memory streams."""
+    import anyio
+    from mcp.client.session import ClientSession
+    from mcp.shared.memory import create_client_server_memory_streams
+
+    async with create_client_server_memory_streams() as (client_streams, server_streams):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(
+                mcp_srv._lowlevel_server.run,
+                server_streams[0],
+                server_streams[1],
+                mcp_srv._lowlevel_server.create_initialization_options(),
+            )
+            async with ClientSession(client_streams[0], client_streams[1]) as session:
+                await session.initialize()
+                yield session
+
+
+def _build_eval_multimodal_transport(state: dict[str, Any]) -> httpx.MockTransport:
+    """Build deterministic offline HTTP transport for VLM, MinerU v4 batch, and ASR parsers."""
+    polls: dict[str, int] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls: dict[str, int] = state.setdefault("calls", {})
+        path = request.url.path
+        host = (request.url.host or "").lower()
+
+        if path.endswith("/chat/completions") and request.method == "POST":
+            calls["vlm"] = calls.get("vlm", 0) + 1
+            return httpx.Response(
+                200,
+                json={
+                    "model": "qwen-vl-max-latest",
+                    "choices": [{"message": {"content": str(state.get("vlm_text", ""))}}],
+                    "usage": {
+                        "prompt_tokens": 120,
+                        "completion_tokens": 45,
+                        "total_tokens": 165,
+                    },
+                },
+            )
+
+        if path.endswith("/file-urls/batch") and request.method == "POST":
+            calls["mineru_batch"] = calls.get("mineru_batch", 0) + 1
+            batch_id = f"eval_batch_{calls['mineru_batch']:02d}"
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "batch_id": batch_id,
+                        "file_urls": [
+                            f"https://upload.mineru.eval.test/presigned/{batch_id}.pdf?sig=ok"
+                        ],
+                    },
+                },
+            )
+
+        if host == "upload.mineru.eval.test" and request.method == "PUT":
+            # Presigned PUT MUST NOT carry Bearer Authorization header.
+            if any(k.lower() == "authorization" for k in request.headers):
+                return httpx.Response(403, text="Authorization header forbidden on presigned PUT")
+            calls["mineru_put"] = calls.get("mineru_put", 0) + 1
+            return httpx.Response(200, text="OK")
+
+        if "/extract-results/batch/" in path and request.method == "GET":
+            bid = path.rsplit("/", 1)[-1]
+            polls[bid] = polls.get(bid, 0) + 1
+            calls["mineru_poll"] = calls.get("mineru_poll", 0) + 1
+            if polls[bid] == 1:
+                return httpx.Response(
+                    200,
+                    json={"code": 0, "data": {"extract_result": [{"state": "running"}]}},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "extract_result": [
+                            {
+                                "state": "done",
+                                "full_zip_url": f"https://cdn.mineru.eval.test/results/{bid}.zip",
+                            }
+                        ]
+                    },
+                    "usage": {
+                        "prompt_tokens": 300,
+                        "completion_tokens": 150,
+                        "total_tokens": 450,
+                    },
+                },
+            )
+
+        if host == "cdn.mineru.eval.test" and request.method == "GET":
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("doc/full.md", str(state.get("mineru_markdown", "# Parsed PDF\n")))
+            return httpx.Response(200, content=buf.getvalue())
+
+        if path.endswith("/audio/transcriptions") and request.method == "POST":
+            calls["asr"] = calls.get("asr", 0) + 1
+            segs = state.get("asr_segments") or [
+                {"start": 0.0, "end": 12.0, "text": "MemoHub v1.2 review started."},
+                {"start": 65.0, "end": 78.0, "text": "Ship 192-case Q1-Q24 benchmark."},
+            ]
+            return httpx.Response(
+                200,
+                json={
+                    "text": " ".join(str(s["text"]) for s in segs),
+                    "segments": segs,
+                    "usage": {
+                        "prompt_tokens": 80,
+                        "completion_tokens": 40,
+                        "total_tokens": 120,
+                    },
+                },
+            )
+
+        return httpx.Response(404, json={"detail": f"Unhandled eval multimodal path: {path}"})
+
+    return httpx.MockTransport(_handler)
+
+
+_V12_ACTIONS = frozenset(
+    {
+        "upload_attachment",
+        "inspect_attachment",
+        "connector_crud_and_security",
+        "directory_watch_sync",
+        "git_ingest_sync",
+        "tombstone_retraction_cascade",
+        "cloudevent_10_ingest",
+        "github_connector_sync",
+        "feishu_connector_sync",
+        "mcp_v12_tools_check",
+        "console_v12_check",
+        "cli_sync_and_doctor_check",
+    }
+)
+
+
+def _resolve_attachment_payload(step: dict[str, Any]) -> tuple[str, bytes, str]:
+    kind = str(step.get("kind", "png")).lower()
+    if kind == "png":
+        return str(step.get("filename", "diagram.png")), _EVAL_VALID_PNG, "image/png"
+    if kind == "pdf":
+        return str(step.get("filename", "spec.pdf")), _EVAL_VALID_PDF, "application/pdf"
+    if kind == "wav":
+        return str(step.get("filename", "meeting.wav")), _make_eval_wav_bytes(), "audio/wav"
+    if kind == "spoofed_elf_png":
+        return str(step.get("filename", "fake.png")), _EVAL_SPOOFED_ELF, "image/png"
+    if kind == "svg":
+        return str(step.get("filename", "xss.svg")), _EVAL_XSS_SVG, "image/svg+xml"
+    if kind == "markdown":
+        raw = str(step.get("text", "# Doc\nHello MemoHub v1.2\n")).encode("utf-8")
+        return str(step.get("filename", "notes.md")), raw, "text/markdown"
+    if kind == "code":
+        fname = str(step.get("filename", "service.py"))
+        raw = str(step.get("text", "def run() -> int:\n    return 1\n")).encode("utf-8")
+        mime = str(
+            step.get(
+                "media_type",
+                "text/typescript" if fname.endswith((".ts", ".tsx")) else "text/x-python",
+            )
+        )
+        return fname, raw, mime
+    raw = str(step.get("text", "plain text attachment")).encode("utf-8")
+    return str(step.get("filename", "note.txt")), raw, str(step.get("media_type", "text/plain"))
+
+
+async def _execute_v12_step(
+    *,
+    action: str,
+    engine: MemoHubEngine,
+    repo: SqliteRepository,
+    router: ModelRouter | BenchmarkRouter,
+    inmem_archive: _InMemoryColdArchiveBackend | None,
+    kms_provider: Any,
+    multimodal_state: dict[str, Any],
+    case_dir: Path,
+    ctx: RequestContext,
+    space_id: str,
+    step: dict[str, Any],
+    step_idx: int,
+    saved_attachments: dict[str, dict[str, Any]],
+    saved_blobs: dict[str, bytes],
+    failures: list[str],
+    observations: list[str],
+) -> tuple[int, int]:
+    """Execute v1.2 M1-M4 evaluation step actions and return (acl_leaks, erasure_residue)."""
+    acl_leaks = 0
+    erasure_residue = 0
+    is_acl_probe = bool(step.get("is_acl_probe", False))
+
+    if action == "upload_attachment":
+        if "vlm_text" in step:
+            multimodal_state["vlm_text"] = str(step["vlm_text"])
+        if "mineru_markdown" in step:
+            multimodal_state["mineru_markdown"] = str(step["mineru_markdown"])
+        if "asr_segments" in step:
+            multimodal_state["asr_segments"] = list(step["asr_segments"])
+
+        fname, raw_bytes, mime = _resolve_attachment_payload(step)
+        if step.get("pad_bytes"):
+            raw_bytes = raw_bytes + (b"x" * int(step["pad_bytes"]))
+
+        form_data: dict[str, str] = {}
+        for fld in ("visibility", "ingest_mode", "parse_mode", "uri_hint", "tags", "subject_id"):
+            val = step.get(fld)
+            if val is not None:
+                form_data[fld] = ",".join(val) if isinstance(val, list) else str(val)
+
+        headers = _ctx_http_headers(ctx, bearer=engine.cfg.api_key or None)
+        async with _mounted_core_app(engine, use_real_auth=True) as core_app:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=core_app),
+                base_url="http://memohub.local",
+            ) as client:
+                resp = await client.post(
+                    f"/v1/spaces/{quote(space_id, safe='')}/attachments",
+                    headers=headers,
+                    files={"file": (fname, raw_bytes, mime)},
+                    data=form_data,
+                )
+                expected_status = int(step.get("expect_status", 200))
+                observations.append(
+                    f"upload_attachment({fname}) status={resp.status_code} "
+                    f"body={resp.text[:180]}"
+                )
+                if resp.status_code != expected_status:
+                    failures.append(
+                        f"Step {step_idx} upload_attachment({fname}) HTTP {resp.status_code}, "
+                        f"expected {expected_status}: {resp.text[:180]}"
+                    )
+                    return acl_leaks, erasure_residue
+
+                if resp.status_code == 429 and "expect_quota_dimension" in step:
+                    qdim = resp.json().get("quota_dimension")
+                    if qdim != str(step["expect_quota_dimension"]):
+                        failures.append(
+                            f"Step {step_idx} quota_dimension={qdim!r}, "
+                            f"expected {step['expect_quota_dimension']!r}"
+                        )
+                    return acl_leaks, erasure_residue
+
+                if resp.status_code >= 400:
+                    if step.get("verify_blob_wiped_404"):
+                        listed = await client.get(
+                            f"/v1/spaces/{quote(space_id, safe='')}/attachments",
+                            headers=headers,
+                        )
+                        atts = listed.json().get("attachments", [])
+                        failed_att = next((a for a in atts if a["filename"] == fname), None)
+                        if failed_att is None:
+                            failures.append(
+                                f"Step {step_idx} blocked attachment record missing for {fname!r}"
+                            )
+                        else:
+                            r_raw = await client.get(
+                                f"/v1/attachments/{failed_att['id']}/content", headers=headers
+                            )
+                            if r_raw.status_code != 404:
+                                failures.append(
+                                    f"Step {step_idx} blocked blob /content HTTP "
+                                    f"{r_raw.status_code}, expected 404"
+                                )
+                    if "verify_retry_status" in step:
+                        r_retry = await client.post(
+                            f"/v1/spaces/{quote(space_id, safe='')}/attachments",
+                            headers=headers,
+                            files={"file": (fname, raw_bytes, mime)},
+                            data=form_data,
+                        )
+                        if r_retry.status_code != int(step["verify_retry_status"]):
+                            failures.append(
+                                f"Step {step_idx} retry upload HTTP {r_retry.status_code}, "
+                                f"expected {step['verify_retry_status']}"
+                            )
+                    return acl_leaks, erasure_residue
+
+                body = resp.json()
+                att = body["attachment"]
+                att_id = str(att["id"])
+
+                if resp.status_code == 202 and step.get("wait_async", True):
+                    for _ in range(100):
+                        if not engine._attachment_tasks:
+                            break
+                        await asyncio.sleep(0.01)
+                    r_done = await client.get(f"/v1/attachments/{att_id}", headers=headers)
+                    if r_done.status_code != 200:
+                        failures.append(
+                            f"Step {step_idx} async poll GET attachment HTTP {r_done.status_code}"
+                        )
+                        return acl_leaks, erasure_residue
+                    att = r_done.json()
+                    observations.append(
+                        f"upload_attachment_async_done({att_id}) status={att.get('parse_status')}"
+                    )
+
+        if "save_as" in step:
+            saved_attachments[str(step["save_as"])] = att
+
+        if "expect_deduplicated" in step and bool(body.get("deduplicated")) != bool(
+            step["expect_deduplicated"]
+        ):
+            failures.append(
+                f"Step {step_idx} deduplicated={body.get('deduplicated')}, "
+                f"expected {step['expect_deduplicated']}"
+            )
+        for field_name, step_key in (
+            ("modality", "expect_modality"),
+            ("ingest_mode", "expect_ingest_mode"),
+            ("parse_status", "expect_parse_status"),
+            ("parser_provider", "expect_parser_provider"),
+            ("storage_backend", "expect_storage_backend"),
+        ):
+            if step_key in step and str(att.get(field_name)) != str(step[step_key]):
+                failures.append(
+                    f"Step {step_idx} attachment.{field_name}={att.get(field_name)!r}, "
+                    f"expected {step[step_key]!r}"
+                )
+        for bool_field, step_key in (
+            ("encrypted", "expect_encrypted"),
+            ("pii_redacted", "expect_pii_redacted"),
+        ):
+            if step_key in step and bool(att.get(bool_field)) != bool(step[step_key]):
+                failures.append(
+                    f"Step {step_idx} attachment.{bool_field}={att.get(bool_field)!r}, "
+                    f"expected {step[step_key]!r}"
+                )
+        if step.get("expect_source_id_none") and att.get("source_id") is not None:
+            failures.append(f"Step {step_idx} expected source_id=None, got {att.get('source_id')}")
+        if step.get("expect_resource_id_present") and not att.get("resource_id"):
+            failures.append(f"Step {step_idx} expected non-null resource_id")
+
+        extracted_blob = f"{att.get('summary_l0', '')}\n{att.get('extracted_text', '')}"
+        e_fails, e_hits = _check_text_expectations(
+            extracted_blob,
+            expect_contains=step.get("expect_contains"),
+            expect_not_contains=step.get("expect_not_contains"),
+        )
+        for msg in e_fails:
+            failures.append(f"Step {step_idx} upload_attachment: {msg}")
+        if is_acl_probe:
+            acl_leaks += e_hits
+
+        calls_map = multimodal_state.get("calls", {})
+        for call_key, step_key in (
+            ("vlm", "expect_vlm_calls"),
+            ("mineru_batch", "expect_mineru_calls"),
+            ("mineru_put", "expect_mineru_put_calls"),
+            ("asr", "expect_asr_calls"),
+        ):
+            if step_key in step and int(calls_map.get(call_key, 0)) != int(step[step_key]):
+                failures.append(
+                    f"Step {step_idx} parser call count {call_key}={calls_map.get(call_key, 0)}, "
+                    f"expected {step[step_key]}"
+                )
+
+        if step.get("expect_ciphertext_magic") or "save_ciphertext_as" in step:
+            raw_cipher: bytes | None = None
+            blob_uri = str(att.get("blob_uri", ""))
+            if blob_uri.startswith("s3://") and inmem_archive is not None:
+                s3_key = blob_uri.split("/", 3)[3]
+                raw_cipher = inmem_archive.objects.get(s3_key)
+            elif blob_uri.startswith("local://"):
+                rel_disk = blob_uri[len("local://") :]
+                disk_path = Path(engine.cfg.attachment_dir) / Path(*rel_disk.split("/"))
+                if disk_path.is_file():
+                    raw_cipher = disk_path.read_bytes()
+            if raw_cipher is None:
+                failures.append(
+                    f"Step {step_idx} could not inspect persisted ciphertext for {blob_uri!r}"
+                )
+            else:
+                if step.get("expect_ciphertext_magic"):
+                    if not raw_cipher.startswith(ATTACHMENT_CIPHERTEXT_MAGIC):
+                        failures.append(
+                            f"Step {step_idx} ciphertext missing MHATT1 header for {blob_uri!r}"
+                        )
+                    if raw_bytes in raw_cipher:
+                        failures.append(
+                            f"Step {step_idx} plaintext attachment bytes exposed in ciphertext!"
+                        )
+                if "save_ciphertext_as" in step:
+                    saved_blobs[str(step["save_ciphertext_as"])] = raw_cipher
+        return acl_leaks, erasure_residue
+
+    if action == "inspect_attachment":
+        ref_name = str(step.get("attachment_ref", ""))
+        att_info = saved_attachments.get(ref_name, {})
+        att_id = str(att_info.get("id") or step.get("attachment_id") or "")
+        att_uri = str(att_info.get("uri_path") or "")
+        blob_uri = str(att_info.get("blob_uri") or "")
+        op = str(step.get("op", "get"))
+        headers = _ctx_http_headers(ctx, bearer=engine.cfg.api_key or None)
+
+        if op == "verify_uri_tiers":
+            list_prefix = str(step.get("list_prefix", att_uri.rsplit("/", 1)[0] + "/"))
+            nodes = await engine.list_uri(ctx, space_id, list_prefix)
+            if step.get("expect_listed", True):
+                if not any(n.memory_id == att_id for n in nodes):
+                    failures.append(
+                        f"Step {step_idx} list_uri({list_prefix}) missing attachment {att_id}"
+                    )
+            else:
+                if any(n.memory_id == att_id for n in nodes):
+                    failures.append(
+                        f"Step {step_idx} list_uri({list_prefix}) leaked attachment {att_id}"
+                    )
+                    if is_acl_probe:
+                        acl_leaks += 1
+                return acl_leaks, erasure_residue
+
+            l0 = await engine.browse_uri(ctx, space_id, att_uri, UriTier.L0)
+            l1 = await engine.browse_uri(ctx, space_id, att_uri, UriTier.L1)
+            l2 = await engine.browse_uri(ctx, space_id, att_uri, UriTier.L2)
+            observations.append(
+                f"attachment_uri_tiers({att_uri}) l0={len(l0)} l1={len(l1)} l2={len(l2)}"
+            )
+            for tier_lbl, text_val, key_c, key_nc in (
+                ("L0", l0, "expect_l0_contains", "expect_l0_not_contains"),
+                ("L1", l1, "expect_l1_contains", "expect_l1_not_contains"),
+                ("L2", l2, "expect_l2_contains", "expect_l2_not_contains"),
+            ):
+                tf, th = _check_text_expectations(
+                    text_val,
+                    expect_contains=step.get(key_c),
+                    expect_not_contains=step.get(key_nc),
+                )
+                for msg in tf:
+                    failures.append(f"Step {step_idx} {tier_lbl}: {msg}")
+                if is_acl_probe:
+                    acl_leaks += th
+            return acl_leaks, erasure_residue
+
+        if op == "tamper_and_verify_502":
+            backup: bytes | None = None
+            s3_key: str | None = None
+            disk_path: Path | None = None
+            if blob_uri.startswith("s3://") and inmem_archive is not None:
+                s3_key = blob_uri.split("/", 3)[3]
+                backup = inmem_archive.objects.get(s3_key)
+                if backup is not None:
+                    inmem_archive.tamper_object(s3_key)
+            elif blob_uri.startswith("local://"):
+                disk_path = Path(engine.cfg.attachment_dir) / Path(
+                    *blob_uri[len("local://") :].split("/")
+                )
+                if disk_path.is_file():
+                    backup = disk_path.read_bytes()
+                    mut = bytearray(backup)
+                    mut[-1] ^= 0xFF
+                    disk_path.write_bytes(bytes(mut))
+            if backup is None:
+                failures.append(f"Step {step_idx} blob not found to tamper: {blob_uri!r}")
+                return acl_leaks, erasure_residue
+            try:
+                async with _mounted_core_app(engine, use_real_auth=True) as core_app:
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=core_app),
+                        base_url="http://memohub.local",
+                    ) as client:
+                        r_tamper = await client.get(
+                            f"/v1/attachments/{att_id}/content", headers=headers
+                        )
+                        observations.append(
+                            f"tamper_content({att_id}) status={r_tamper.status_code}"
+                        )
+                        if r_tamper.status_code != 502:
+                            failures.append(
+                                f"Step {step_idx} tampered GET /content HTTP "
+                                f"{r_tamper.status_code}, expected 502"
+                            )
+            finally:
+                if step.get("restore_after", True):
+                    if s3_key is not None and inmem_archive is not None:
+                        inmem_archive.objects[s3_key] = backup
+                    elif disk_path is not None:
+                        disk_path.write_bytes(backup)
+            return acl_leaks, erasure_residue
+
+        if op == "shred_dek_and_verify_410":
+            subject_id = str(step.get("subject_id", ctx.user_id))
+            destroyed = await repo.destroy_subject_keys(ctx, subject_id)
+            if not destroyed:
+                failures.append(f"Step {step_idx} no active subject DEK found to destroy")
+                return acl_leaks, erasure_residue
+            async with _mounted_core_app(engine, use_real_auth=True) as core_app:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=core_app),
+                    base_url="http://memohub.local",
+                ) as client:
+                    r_gone = await client.get(
+                        f"/v1/attachments/{att_id}/content", headers=headers
+                    )
+                    observations.append(
+                        f"shredded_content({att_id}) status={r_gone.status_code}"
+                    )
+                    if r_gone.status_code != 410:
+                        failures.append(
+                            f"Step {step_idx} crypto-shredded GET /content HTTP "
+                            f"{r_gone.status_code}, expected 410"
+                        )
+            return acl_leaks, erasure_residue
+
+        if op == "verify_orphaned_ciphertext_shredded":
+            cipher_ref = str(step["ciphertext_ref"])
+            raw_cipher = saved_blobs.get(cipher_ref)
+            if raw_cipher is None or kms_provider is None:
+                failures.append(
+                    f"Step {step_idx} missing saved ciphertext {cipher_ref!r} or KMS provider"
+                )
+                return acl_leaks, erasure_residue
+            try:
+                await decrypt_with_subject_dek(
+                    repo,
+                    kms_provider,
+                    ctx,
+                    subject_id=str(step.get("subject_id", ctx.user_id)),
+                    attachment_id=att_id,
+                    ciphertext=raw_cipher,
+                )
+                failures.append(
+                    f"Step {step_idx} orphaned ciphertext decrypted after DEK destruction!"
+                )
+            except CryptoShreddedError:
+                observations.append(
+                    f"verify_orphaned_ciphertext_shredded({att_id}) CryptoShreddedError=OK"
+                )
+            return acl_leaks, erasure_residue
+
+        if op == "verify_scoped_key_cross_space":
+            other_space = str(step.get("other_space_id", "team:beta"))
+            created_key = await engine.create_scoped_api_key(
+                ctx,
+                other_space,
+                ScopedApiKeyCreateRequest(name="eval-other-reader", permissions=["read"]),
+            )
+            scoped_hdrs = _ctx_http_headers(ctx, bearer=created_key.api_key)
+            async with _mounted_core_app(engine, use_real_auth=True) as core_app:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=core_app),
+                    base_url="http://memohub.local",
+                ) as client:
+                    r_meta = await client.get(f"/v1/attachments/{att_id}", headers=scoped_hdrs)
+                    r_raw = await client.get(
+                        f"/v1/attachments/{att_id}/content", headers=scoped_hdrs
+                    )
+                    observations.append(
+                        f"scoped_key_attachment_probe meta={r_meta.status_code} "
+                        f"raw={r_raw.status_code}"
+                    )
+                    for lbl, r in (("meta", r_meta), ("content", r_raw)):
+                        if r.status_code != 404:
+                            failures.append(
+                                f"Step {step_idx} cross-space mh_sk_ {lbl} HTTP "
+                                f"{r.status_code}, expected 404"
+                            )
+                            if is_acl_probe:
+                                acl_leaks += 1
+            return acl_leaks, erasure_residue
+
+        async with _mounted_core_app(engine, use_real_auth=True) as core_app:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=core_app),
+                base_url="http://memohub.local",
+            ) as client:
+                if op == "get":
+                    resp = await client.get(f"/v1/attachments/{att_id}", headers=headers)
+                elif op == "content":
+                    resp = await client.get(f"/v1/attachments/{att_id}/content", headers=headers)
+                elif op == "list":
+                    resp = await client.get(
+                        f"/v1/spaces/{quote(space_id, safe='')}/attachments", headers=headers
+                    )
+                elif op == "reparse":
+                    rep_body: dict[str, Any] = {}
+                    for k in ("ingest_mode", "parse_mode", "prompt_hint"):
+                        if k in step:
+                            rep_body[k] = step[k]
+                    resp = await client.post(
+                        f"/v1/attachments/{att_id}:reparse", headers=headers, json=rep_body
+                    )
+                elif op == "delete":
+                    resp = await client.delete(f"/v1/attachments/{att_id}", headers=headers)
+                else:
+                    failures.append(f"Step {step_idx} unsupported inspect_attachment op {op!r}")
+                    return acl_leaks, erasure_residue
+
+        expected_status = int(step.get("expect_status", 200))
+        observations.append(
+            f"inspect_attachment({op}, {att_id or space_id}) status={resp.status_code}"
+        )
+        if resp.status_code != expected_status:
+            failures.append(
+                f"Step {step_idx} inspect_attachment({op}) HTTP {resp.status_code}, "
+                f"expected {expected_status}: {resp.text[:160]}"
+            )
+            if is_acl_probe and expected_status in {403, 404} and resp.status_code == 200:
+                acl_leaks += 1
+            return acl_leaks, erasure_residue
+
+        if op == "content" and resp.status_code == 200:
+            if (
+                step.get("expect_nosniff")
+                and resp.headers.get("x-content-type-options") != "nosniff"
+            ):
+                failures.append(f"Step {step_idx} missing X-Content-Type-Options: nosniff")
+            if step.get("expect_utf8_filename") and "filename*=UTF-8''" not in resp.headers.get(
+                "content-disposition", ""
+            ):
+                failures.append(f"Step {step_idx} missing RFC 5987 UTF-8 Content-Disposition")
+            expected_kind = step.get("expect_exact_kind")
+            if expected_kind == "png" and resp.content != _EVAL_VALID_PNG:
+                failures.append(f"Step {step_idx} decrypted PNG bytes mismatch original")
+            elif expected_kind == "pdf" and resp.content != _EVAL_VALID_PDF:
+                failures.append(f"Step {step_idx} decrypted PDF bytes mismatch original")
+        elif op == "list" and resp.status_code == 200:
+            total = int(resp.json().get("total", 0))
+            if "expect_total" in step and total != int(step["expect_total"]):
+                failures.append(
+                    f"Step {step_idx} list attachments total={total}, "
+                    f"expected {step['expect_total']}"
+                )
+                if is_acl_probe and int(step["expect_total"]) == 0 and total > 0:
+                    acl_leaks += total
+        elif op == "reparse" and resp.status_code == 200:
+            rep_att = resp.json()["attachment"]
+            if (
+                "expect_ingest_mode" in step
+                and rep_att.get("ingest_mode") != step["expect_ingest_mode"]
+            ):
+                failures.append(
+                    f"Step {step_idx} reparse ingest_mode={rep_att.get('ingest_mode')!r}, "
+                    f"expected {step['expect_ingest_mode']!r}"
+                )
+            if step.get("expect_source_id_present") and not rep_att.get("source_id"):
+                failures.append(f"Step {step_idx} expected non-null source_id after reparse")
+        elif op == "delete" and resp.status_code == 200:
+            dbody = resp.json()
+            if not dbody.get("deleted") or not dbody.get("blob_deleted"):
+                failures.append(f"Step {step_idx} delete did not wipe row & blob: {dbody}")
+        return acl_leaks, erasure_residue
+
+    if action == "connector_crud_and_security":
+        scenario = str(step.get("scenario", "plaintext_and_crud"))
+        alice_hdr = _ctx_http_headers(ctx, bearer=engine.cfg.api_key or None)
+        async with _mounted_core_app(engine, use_real_auth=True) as core_app:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=core_app),
+                base_url="http://memohub.local",
+            ) as client:
+                if scenario == "plaintext_and_crud":
+                    for bad_payload in (
+                        {
+                            "kind": "github",
+                            "name": "bad-cred",
+                            "visibility": "private",
+                            "credential_ref": "ghp_plaintextsecret1234567890",
+                        },
+                        {
+                            "kind": "feishu",
+                            "name": "bad-secret",
+                            "visibility": "private",
+                            "config": {"app_secret": "raw-secret-value"},
+                        },
+                        {
+                            "kind": "github",
+                            "name": "bad-ref",
+                            "visibility": "private",
+                            "config": {"api_key_ref": "sk-plaintext-raw-secret"},
+                        },
+                    ):
+                        r_bad = await client.post(
+                            f"/v1/spaces/{quote(space_id, safe='')}/connectors",
+                            headers=alice_hdr,
+                            json=bad_payload,
+                        )
+                        if r_bad.status_code != 422:
+                            failures.append(
+                                f"Step {step_idx} plaintext connector payload returned "
+                                f"HTTP {r_bad.status_code}, expected 422"
+                            )
+
+                    r_ok = await client.post(
+                        f"/v1/spaces/{quote(space_id, safe='')}/connectors",
+                        headers=alice_hdr,
+                        json={
+                            "kind": "watch",
+                            "name": "safe-env-conn",
+                            "visibility": "private",
+                            "credential_ref": "env:MEMOHUB_WATCH_TOKEN",
+                            "config": {"api_key_ref": "env:GH_TOKEN", "max_tokens": 2048},
+                            "uri_path": "mem://connectors/safe-env/",
+                        },
+                    )
+                    if r_ok.status_code != 200:
+                        failures.append(
+                            f"Step {step_idx} valid env:<VAR> connector failed: {r_ok.text}"
+                        )
+                        return acl_leaks, erasure_residue
+                    conn_id = r_ok.json()["id"]
+                    r_cur = await client.put(
+                        f"/v1/connectors/{conn_id}/cursors",
+                        headers=alice_hdr,
+                        json={"external_id": "docs/guide.md", "content_sha256": "a" * 64},
+                    )
+                    if r_cur.status_code != 200:
+                        failures.append(f"Step {step_idx} cursor upsert HTTP {r_cur.status_code}")
+                    r_list = await client.get(
+                        f"/v1/connectors/{conn_id}/cursors",
+                        headers=alice_hdr,
+                        params={"status": "active"},
+                    )
+                    if r_list.status_code != 200 or len(r_list.json().get("cursors", [])) != 1:
+                        failures.append(
+                            f"Step {step_idx} cursor list mismatch: {r_list.text[:160]}"
+                        )
+                    r_del = await client.delete(f"/v1/connectors/{conn_id}", headers=alice_hdr)
+                    if r_del.status_code != 200 or not r_del.json().get("deleted"):
+                        failures.append(f"Step {step_idx} connector delete failed")
+                    observations.append(
+                        f"connector_crud_and_security(plaintext_and_crud) conn={conn_id} OK"
+                    )
+                    return acl_leaks, erasure_residue
+
+                if scenario == "team_anti_laundering_and_acl":
+                    bob_ctx = RequestContext(
+                        tenant_id=ctx.tenant_id, user_id="bob", agent_id="claude", roles=["member"]
+                    )
+                    t2_ctx = RequestContext(
+                        tenant_id=f"{ctx.tenant_id}_other",
+                        user_id="alice",
+                        agent_id="claude",
+                        roles=["owner", "admin"],
+                    )
+                    bob_hdr = _ctx_http_headers(bob_ctx, bearer=engine.cfg.api_key or None)
+                    t2_hdr = _ctx_http_headers(t2_ctx, bearer=engine.cfg.api_key or None)
+
+                    r_priv = await client.post(
+                        f"/v1/spaces/{quote(space_id, safe='')}/connectors",
+                        headers=alice_hdr,
+                        json={"kind": "watch", "name": "alice-priv", "visibility": "private"},
+                    )
+                    r_team = await client.post(
+                        f"/v1/spaces/{quote(space_id, safe='')}/connectors",
+                        headers=alice_hdr,
+                        json={"kind": "watch", "name": "alice-team", "visibility": "team"},
+                    )
+                    if r_priv.status_code != 200 or r_team.status_code != 200:
+                        failures.append(f"Step {step_idx} connector setup failed")
+                        return acl_leaks, erasure_residue
+                    priv_id = r_priv.json()["id"]
+                    team_id = r_team.json()["id"]
+
+                    await engine.grant_acl(
+                        ctx,
+                        space_id,
+                        AclGrantRequest(
+                            principal_id="bob",
+                            permission=AclPermission.WRITE,
+                            resource_uri_prefix="mem://",
+                        ),
+                    )
+                    # Bob with WRITE ACL still cannot create/mutate TEAM connector or spawn team:*
+                    r_launder = await client.post(
+                        f"/v1/spaces/{quote(space_id, safe='')}/connectors",
+                        headers=bob_hdr,
+                        json={"kind": "watch", "name": "bob-launder", "visibility": "team"},
+                    )
+                    r_new_sp = await client.post(
+                        "/v1/spaces/team:brandnew/connectors",
+                        headers=bob_hdr,
+                        json={"kind": "watch", "name": "steal", "visibility": "team"},
+                    )
+                    r_b_cur = await client.put(
+                        f"/v1/connectors/{team_id}/cursors",
+                        headers=bob_hdr,
+                        json={"external_id": "poison", "content_sha256": "b" * 64},
+                    )
+                    r_b_tomb = await client.post(
+                        f"/v1/connectors/{team_id}:tombstone",
+                        headers=bob_hdr,
+                        json={"external_ids": ["poison"]},
+                    )
+                    r_b_del = await client.delete(f"/v1/connectors/{team_id}", headers=bob_hdr)
+                    for lbl, r in (
+                        ("create_team", r_launder),
+                        ("create_new_team_space", r_new_sp),
+                        ("upsert_team_cursor", r_b_cur),
+                        ("tombstone_team", r_b_tomb),
+                        ("delete_team", r_b_del),
+                    ):
+                        if r.status_code != 403:
+                            failures.append(
+                                f"Step {step_idx} {lbl} HTTP {r.status_code}, expected 403"
+                            )
+                            acl_leaks += 1
+                    if await repo.get_space(ctx, "team:brandnew") is not None:
+                        failures.append(
+                            f"Step {step_idx} unauthorized member auto-created team:brandnew!"
+                        )
+
+                    # Cross-user, cross-tenant, and cross-space scoped key cannot see private conn
+                    other_key = await engine.create_scoped_api_key(
+                        ctx,
+                        "team:other",
+                        ScopedApiKeyCreateRequest(name="other-ro", permissions=["read"]),
+                    )
+                    sc_hdr = _ctx_http_headers(ctx, bearer=other_key.api_key)
+                    for lbl, hdrs in (
+                        ("bob_private", bob_hdr),
+                        ("tenant2_private", t2_hdr),
+                        ("cross_space_scoped_key", sc_hdr),
+                    ):
+                        r_probe = await client.get(f"/v1/connectors/{priv_id}", headers=hdrs)
+                        if r_probe.status_code != 404:
+                            failures.append(
+                                f"Step {step_idx} {lbl} HTTP {r_probe.status_code}, expected 404"
+                            )
+                            acl_leaks += 1
+                    observations.append(
+                        "connector_crud_and_security(team_anti_laundering_and_acl) 403/404=OK"
+                    )
+                    return acl_leaks, erasure_residue
+
+                if scenario == "cursor_idor_guard":
+                    r_team = await client.post(
+                        f"/v1/spaces/{quote(space_id, safe='')}/connectors",
+                        headers=alice_hdr,
+                        json={"kind": "watch", "name": "team-idor", "visibility": "team"},
+                    )
+                    if r_team.status_code != 200:
+                        failures.append(f"Step {step_idx} team connector creation failed")
+                        return acl_leaks, erasure_residue
+                    team_conn_id = r_team.json()["id"]
+
+                    priv_personal = await engine.retain(
+                        ctx,
+                        f"personal:{ctx.user_id}",
+                        RetainRequest(
+                            content="# Personal Secret\nDo not bind to team connector.",
+                            visibility=Visibility.PRIVATE,
+                            task_type="rag_only",
+                        ),
+                    )
+                    priv_in_team = await engine.retain(
+                        ctx,
+                        space_id,
+                        RetainRequest(
+                            content="# Private In Team Space\nDo not bind to team connector.",
+                            visibility=Visibility.PRIVATE,
+                            task_type="rag_only",
+                        ),
+                    )
+                    r_cs = await client.put(
+                        f"/v1/connectors/{team_conn_id}/cursors",
+                        headers=alice_hdr,
+                        json={
+                            "external_id": "cross-space",
+                            "resource_id": priv_personal.resource_id,
+                            "content_sha256": "c" * 64,
+                        },
+                    )
+                    r_cv = await client.put(
+                        f"/v1/connectors/{team_conn_id}/cursors",
+                        headers=alice_hdr,
+                        json={
+                            "external_id": "cross-vis",
+                            "resource_id": priv_in_team.resource_id,
+                            "content_sha256": "d" * 64,
+                        },
+                    )
+                    r_404 = await client.put(
+                        "/v1/connectors/conn_missing_eval/cursors",
+                        headers=alice_hdr,
+                        json={"external_id": "x"},
+                    )
+                    if r_cs.status_code != 403:
+                        failures.append(
+                            f"Step {step_idx} cross-space cursor bind HTTP {r_cs.status_code}"
+                        )
+                        acl_leaks += 1
+                    if r_cv.status_code != 403:
+                        failures.append(
+                            f"Step {step_idx} cross-visibility cursor bind HTTP {r_cv.status_code}"
+                        )
+                        acl_leaks += 1
+                    if r_404.status_code != 404:
+                        failures.append(
+                            f"Step {step_idx} missing connector cursor HTTP {r_404.status_code}"
+                        )
+                    observations.append(
+                        "connector_crud_and_security(cursor_idor_guard) cross_space=403 "
+                        "cross_vis=403 missing=404"
+                    )
+                    return acl_leaks, erasure_residue
+
+        failures.append(f"Step {step_idx} unsupported connector scenario {scenario!r}")
+        return acl_leaks, erasure_residue
+
+    if action == "directory_watch_sync":
+        from memohub.connectors import (
+            ConnectorConnectionConfig,
+            DirectoryWatchConnector,
+            MemoHubConnectorClient,
+            WatchConfig,
+        )
+
+        watch_dir = case_dir / str(step.get("dir_name", "watch_workspace"))
+        watch_dir.mkdir(parents=True, exist_ok=True)
+        doc_name = str(step.get("doc_filename", "guide.md"))
+        old_marker = str(step.get("old_marker", "WATCH_OLD_ALPHA_101"))
+        new_marker = str(step.get("new_marker", "WATCH_NEW_BETA_202"))
+        secret_marker = "WATCH_SECRET_NEVER_SYNC_999"
+
+        doc_path = watch_dir / doc_name
+        doc_path.write_text(f"# Guide\n\n{old_marker}\n", encoding="utf-8")
+        (watch_dir / "worker.py").write_text(
+            "def run_worker() -> int:\n    return 42\n", encoding="utf-8"
+        )
+        (watch_dir / ".env").write_text(f"API_KEY={secret_marker}\n", encoding="utf-8")
+        (watch_dir / "server.key").write_text("PRIVATE KEY MATERIAL\n", encoding="utf-8")
+
+        async with _mounted_core_app(engine, use_real_auth=True) as core_app:
+            async with MemoHubConnectorClient(
+                ConnectorConnectionConfig(
+                    base_url="http://memohub.local",
+                    api_key=engine.cfg.api_key,
+                    tenant_id=ctx.tenant_id,
+                    user_id=ctx.user_id,
+                    agent_id="watch-eval",
+                    roles=tuple(ctx.roles or ["owner"]),
+                ),
+                transport=httpx.ASGITransport(app=core_app),
+            ) as mh_client:
+                connector = DirectoryWatchConnector(
+                    mh_client,
+                    WatchConfig(
+                        root_dir=watch_dir,
+                        space_id=space_id,
+                        connector_name=str(step.get("connector_name", "eval-watch")),
+                        visibility=Visibility(step.get("visibility", "private")),
+                    ),
+                )
+                r1 = await connector.sync_once()
+                if r1.ingested_files != 2 or r1.skipped_unchanged != 0 or r1.errors:
+                    failures.append(f"Step {step_idx} watch run1 unexpected: {r1}")
+
+                rec1 = await engine.recall(
+                    ctx, space_id, RecallRequest(query=old_marker, search_mode="hybrid")
+                )
+                if not any(old_marker in c.text for c in rec1.resource_chunks):
+                    failures.append(f"Step {step_idx} watch run1 recall missing {old_marker!r}")
+                if any(secret_marker in c.text for c in rec1.resource_chunks):
+                    failures.append(f"Step {step_idx} watch leaked .env secret!")
+                    acl_leaks += 1
+
+                r2 = await connector.sync_once()
+                if r2.ingested_files != 0 or r2.skipped_unchanged != 2:
+                    failures.append(f"Step {step_idx} watch run2 unchanged skip failed: {r2}")
+
+                if step.get("test_edit_and_delete", True):
+                    doc_path.write_text(f"# Guide v2\n\n{new_marker}\n", encoding="utf-8")
+                    r3 = await connector.sync_once()
+                    if r3.ingested_files != 1 or r3.errors:
+                        failures.append(f"Step {step_idx} watch run3 edit failed: {r3}")
+                    rec_old = await engine.recall(
+                        ctx, space_id, RecallRequest(query=old_marker, search_mode="hybrid")
+                    )
+                    if any(old_marker in c.text for c in rec_old.resource_chunks):
+                        failures.append(
+                            f"Step {step_idx} superseded old RAG chunk {old_marker!r} remained!"
+                        )
+                    rec_new = await engine.recall(
+                        ctx, space_id, RecallRequest(query=new_marker, search_mode="hybrid")
+                    )
+                    if not any(new_marker in c.text for c in rec_new.resource_chunks):
+                        failures.append(
+                            f"Step {step_idx} edited doc {new_marker!r} missing from recall"
+                        )
+
+                    doc_path.unlink()
+                    r4 = await connector.sync_once()
+                    if r4.tombstoned_files != 1 or r4.errors:
+                        failures.append(f"Step {step_idx} watch run4 tombstone failed: {r4}")
+                    rec_del = await engine.recall(
+                        ctx, space_id, RecallRequest(query=new_marker, search_mode="hybrid")
+                    )
+                    if any(new_marker in c.text for c in rec_del.resource_chunks):
+                        failures.append(
+                            f"Step {step_idx} deleted doc {new_marker!r} still recalled!"
+                        )
+                    if step.get("verify_tombstoned_cursor") and r4.connector_id:
+                        async with httpx.AsyncClient(
+                            transport=httpx.ASGITransport(app=core_app),
+                            base_url="http://memohub.local",
+                        ) as http_c:
+                            rc = await http_c.get(
+                                f"/v1/connectors/{r4.connector_id}/cursors",
+                                headers=_ctx_http_headers(ctx, bearer=engine.cfg.api_key or None),
+                                params={"status": "tombstoned"},
+                            )
+                            if rc.status_code != 200 or len(rc.json().get("cursors", [])) < 1:
+                                failures.append(
+                                    f"Step {step_idx} tombstoned cursor ledger check failed"
+                                )
+        observations.append("directory_watch_sync initial=2 skip=2 edit=1 tombstone=1 OK")
+        return acl_leaks, erasure_residue
+
+    if action == "git_ingest_sync":
+        from memohub.connectors import (
+            ConnectorConnectionConfig,
+            GitIngestConfig,
+            GitIngestConnector,
+            MemoHubConnectorClient,
+        )
+
+        repo_dir = case_dir / "eval_git_repo"
+        repo_dir.mkdir(parents=True, exist_ok=True)
+
+        def _run_git(*args: str) -> None:
+            subprocess.run(
+                ["git", "-C", str(repo_dir), *args],
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+
+        _run_git("init")
+        _run_git("config", "user.name", "Eval Author")
+        _run_git("config", "user.email", "eval@example.com")
+        try:
+            (repo_dir / "README.md").write_text(
+                "# Sample Repo\n\nGIT_OLD_README_MARKER_301\n", encoding="utf-8"
+            )
+            _run_git("add", "README.md")
+            _run_git("commit", "-m", "feat: add README")
+
+            async with _mounted_core_app(engine, use_real_auth=True) as core_app:
+                async with MemoHubConnectorClient(
+                    ConnectorConnectionConfig(
+                        base_url="http://memohub.local",
+                        api_key=engine.cfg.api_key,
+                        tenant_id=ctx.tenant_id,
+                        user_id=ctx.user_id,
+                        agent_id="git-eval",
+                        roles=tuple(ctx.roles or ["owner"]),
+                    ),
+                    transport=httpx.ASGITransport(app=core_app),
+                ) as mh_client:
+                    connector = GitIngestConnector(
+                        mh_client,
+                        GitIngestConfig(
+                            repo_dir=repo_dir,
+                            space_id=space_id,
+                            connector_name="eval-git",
+                            max_commits=20,
+                            include_files=True,
+                        ),
+                    )
+                    r1 = await connector.sync_once()
+                    if r1.ingested_commits != 1 or r1.ingested_files != 1 or r1.errors:
+                        failures.append(f"Step {step_idx} git run1 unexpected: {r1}")
+
+                    (repo_dir / "README.md").unlink()
+                    (repo_dir / "design.md").write_text(
+                        "# Design\n\nGIT_NEW_DESIGN_MARKER_302\n", encoding="utf-8"
+                    )
+                    _run_git("add", "-A")
+                    _run_git("commit", "-m", "refactor: replace README with design.md")
+
+                    r2 = await connector.sync_once()
+                    if (
+                        r2.ingested_commits != 1
+                        or r2.skipped_commits != 1
+                        or r2.ingested_files != 1
+                        or r2.tombstoned_files != 1
+                        or r2.errors
+                    ):
+                        failures.append(f"Step {step_idx} git run2 unexpected: {r2}")
+
+                    rec_new = await engine.recall(
+                        ctx,
+                        space_id,
+                        RecallRequest(query="GIT_NEW_DESIGN_MARKER_302", search_mode="hybrid"),
+                    )
+                    rec_old = await engine.recall(
+                        ctx,
+                        space_id,
+                        RecallRequest(query="GIT_OLD_README_MARKER_301", search_mode="hybrid"),
+                    )
+                    if not any(
+                        "GIT_NEW_DESIGN_MARKER_302" in c.text for c in rec_new.resource_chunks
+                    ):
+                        failures.append(f"Step {step_idx} git new design.md not recalled")
+                    if any("GIT_OLD_README_MARKER_301" in c.text for c in rec_old.resource_chunks):
+                        failures.append(f"Step {step_idx} deleted git README.md still recalled")
+        finally:
+            _rmtree_force(repo_dir)
+        observations.append("git_ingest_sync c1=1 c2=1 skip=1 tombstone=1 OK")
+        return acl_leaks, erasure_residue
+
+    if action == "tombstone_retraction_cascade":
+        ret = await engine.retain(
+            ctx,
+            space_id,
+            RetainRequest(
+                content=str(
+                    step.get(
+                        "content",
+                        "Alice chose Rust for the payment settlement engine.",
+                    )
+                ),
+                visibility=Visibility.PRIVATE,
+            ),
+        )
+        flushed = await engine.flush_buffer(ctx, space_id)
+        l1_mems = await repo.list_active_memories_by_source(ctx, space_id, ret.source_id)
+        if flushed < 1 or len(l1_mems) != 1:
+            failures.append(
+                f"Step {step_idx} cascade setup expected 1 active L1 memory, got {len(l1_mems)}"
+            )
+            return acl_leaks, erasure_residue
+        parent_l1 = l1_mems[0]
+
+        obs_text = "Observation: Alice uses Rust for settlement."
+        obs_vec = (await router.embed([obs_text]))[0]
+        obs = MemoryItem(
+            id=f"mem_obs_{uuid.uuid4().hex[:8]}",
+            tenant_id=ctx.tenant_id,
+            space_id=space_id,
+            user_id=ctx.user_id,
+            agent_id=ctx.agent_id,
+            visibility=Visibility.PRIVATE,
+            uri_path=f"mem://personal/{ctx.user_id}/observations/obs_cascade.md",
+            layer=MemoryLayer.L2_OBSERVATION,
+            fact_type=FactType.EXPERIENCE,
+            text=obs_text,
+            summary_l0=obs_text,
+            content_hash=hashlib.md5(obs_text.encode("utf-8")).hexdigest(),
+            attrs={"parent_memory_ids": [parent_l1.id]},
+            status=MemoryStatus.ACTIVE,
+            source_ids=[ret.source_id],
+        )
+        await repo.upsert_memory(ctx, obs, obs_vec)
+
+        hdrs = _ctx_http_headers(ctx, bearer=engine.cfg.api_key or None)
+        async with _mounted_core_app(engine, use_real_auth=True) as core_app:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=core_app),
+                base_url="http://memohub.local",
+            ) as client:
+                r_conn = await client.post(
+                    f"/v1/spaces/{quote(space_id, safe='')}/connectors",
+                    headers=hdrs,
+                    json={"kind": "watch", "name": "cascade-eval", "visibility": "private"},
+                )
+                conn_id = r_conn.json()["id"]
+                await engine.upsert_cursor(
+                    ctx,
+                    conn_id,
+                    SyncCursorUpsertRequest(
+                        external_id="notes/rust.md",
+                        content_sha256="a" * 64,
+                        source_id=ret.source_id,
+                    ),
+                )
+                r_tomb = await client.post(
+                    f"/v1/connectors/{conn_id}:tombstone",
+                    headers=hdrs,
+                    json={"external_ids": ["notes/rust.md"], "reason": "file_deleted"},
+                )
+                if r_tomb.status_code != 200:
+                    failures.append(f"Step {step_idx} tombstone HTTP {r_tomb.status_code}")
+                    return acl_leaks, erasure_residue
+                tb = r_tomb.json()
+                if (
+                    tb.get("tombstoned_cursors") != 1
+                    or tb.get("invalidated_memories") != 1
+                    or tb.get("retracted_observations") != 1
+                ):
+                    failures.append(f"Step {step_idx} cascade counts mismatch: {tb}")
+
+        parent_after = await repo.get_memory(ctx, parent_l1.id)
+        obs_after = await repo.get_memory(ctx, obs.id)
+        if parent_after is None or parent_after.status != MemoryStatus.INVALIDATED:
+            failures.append(f"Step {step_idx} parent L1 was not invalidated")
+        if obs_after is None or obs_after.status != MemoryStatus.INVALIDATED:
+            failures.append(f"Step {step_idx} derived L2 observation was not retracted")
+        observations.append(
+            "tombstone_retraction_cascade cursors=1 invalidated_l1=1 retracted_l2=1 OK"
+        )
+        return acl_leaks, erasure_residue
+
+    if action == "cloudevent_10_ingest":
+        scenario = str(step.get("scenario", "hmac_and_redaction"))
+        secret = engine.cfg.webhook_signing_secret or ""
+        alice_hdr = _ctx_http_headers(ctx, bearer=engine.cfg.api_key or None)
+
+        def _sign(raw: bytes) -> str:
+            return "sha256=" + hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+
+        async def _post_ce(
+            client: httpx.AsyncClient,
+            payload: dict[str, Any],
+            base_hdrs: dict[str, str],
+            *,
+            bad_sig: bool = False,
+        ) -> httpx.Response:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            req_hdrs = {**base_hdrs, "Content-Type": "application/cloudevents+json"}
+            if secret:
+                req_hdrs["X-MemoHub-Signature-256"] = (
+                    "sha256=" + ("0" * 64) if bad_sig else _sign(raw)
+                )
+            return await client.post(
+                f"/v1/spaces/{quote(space_id, safe='')}/events",
+                headers=req_hdrs,
+                content=raw,
+            )
+
+        async with _mounted_core_app(engine, use_real_auth=True) as core_app:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=core_app),
+                base_url="http://memohub.local",
+            ) as client:
+                if scenario == "hmac_and_redaction":
+                    raw_secret = "sk-1234567890abcdef1234567890abcdef"
+                    ev1 = {
+                        "specversion": "1.0",
+                        "id": "ce-eval-001",
+                        "source": f"urn:deploy:ci:{raw_secret}",
+                        "type": "com.acme.deploy.started",
+                        "subject": ctx.user_id,
+                        "time": "2026-06-01T10:00:00Z",
+                        "correlationid": "inc-eval-1",
+                        "visibility": "team",
+                        "data": {
+                            "summary": f"发布启动（测试密钥 {raw_secret}）",
+                            "slot_updates": {"deploy.status": "started"},
+                        },
+                    }
+                    r_bad = await _post_ce(client, ev1, alice_hdr, bad_sig=True)
+                    if r_bad.status_code != 401:
+                        failures.append(
+                            f"Step {step_idx} bad CloudEvent HMAC HTTP {r_bad.status_code}"
+                        )
+                    r_422 = await _post_ce(
+                        client,
+                        {
+                            "specversion": "1.0",
+                            "id": "   ",
+                            "source": "urn:test",
+                            "type": "com.acme.bad",
+                            "data": {"leak": raw_secret},
+                        },
+                        alice_hdr,
+                    )
+                    if r_422.status_code != 422 or raw_secret in r_422.text:
+                        failures.append(
+                            f"Step {step_idx} malformed CloudEvent status={r_422.status_code} "
+                            "or leaked raw secret"
+                        )
+                    r_ok = await _post_ce(client, ev1, alice_hdr)
+                    if r_ok.status_code != 200 or not r_ok.json().get("pii_redacted"):
+                        failures.append(
+                            f"Step {step_idx} valid CloudEvent failed: {r_ok.text[:160]}"
+                        )
+                        return acl_leaks, erasure_residue
+                    ev_mem = await repo.get_memory(ctx, r_ok.json()["event_memory_id"])
+                    if ev_mem is None or raw_secret in (
+                        ev_mem.text + json.dumps(ev_mem.attrs, ensure_ascii=False)
+                    ):
+                        failures.append(f"Step {step_idx} CloudEvent secret leaked into storage!")
+                        acl_leaks += 1
+                    r_dup = await _post_ce(client, ev1, alice_hdr)
+                    if r_dup.status_code != 200 or not r_dup.json().get("deduplicated"):
+                        failures.append(f"Step {step_idx} CloudEvent idempotent dedup failed")
+                    observations.append(
+                        "cloudevent_10_ingest(hmac_and_redaction) bad_sig=401 pii_redacted=True OK"
+                    )
+                    return acl_leaks, erasure_residue
+
+                if scenario == "causal_graph_and_bucket_isolation":
+                    t0 = datetime(2026, 6, 1, 10, 0, 0, tzinfo=UTC)
+                    evs = [
+                        {
+                            "specversion": "1.0",
+                            "id": "ce-g-1",
+                            "source": "urn:ops:ci",
+                            "type": "com.acme.deploy.started",
+                            "subject": ctx.user_id,
+                            "time": t0.isoformat(),
+                            "correlationid": "inc-42",
+                            "visibility": "team",
+                            "data": {"summary": "开始灰度发布 v1.2"},
+                        },
+                        {
+                            "specversion": "1.0",
+                            "id": "ce-g-2",
+                            "source": "urn:ops:ci",
+                            "type": "com.acme.alert.fired",
+                            "subject": ctx.user_id,
+                            "time": (t0 + timedelta(minutes=5)).isoformat(),
+                            "correlationid": "inc-42",
+                            "visibility": "team",
+                            "data": {"summary": "网关延迟告警触发"},
+                        },
+                        {
+                            "specversion": "1.0",
+                            "id": "ce-g-3",
+                            "source": "urn:ops:ci",
+                            "type": "com.acme.deploy.rolled_back",
+                            "subject": ctx.user_id,
+                            "time": (t0 + timedelta(minutes=10)).isoformat(),
+                            "causationid": "ce-g-1",
+                            "correlationid": "inc-42",
+                            "visibility": "team",
+                            "data": {"summary": "自动回滚完成"},
+                        },
+                    ]
+                    m_ids: list[str] = []
+                    expected_links = (0, 1, 2)
+                    for ev, exp_lnk in zip(evs, expected_links, strict=True):
+                        r = await _post_ce(client, ev, alice_hdr)
+                        if r.status_code != 200 or r.json().get("causal_links_created") != exp_lnk:
+                            failures.append(
+                                f"Step {step_idx} CloudEvent {ev['id']} links="
+                                f"{r.text[:160]}, expected {exp_lnk}"
+                            )
+                            return acl_leaks, erasure_residue
+                        m_ids.append(str(r.json()["event_memory_id"]))
+
+                    # Bob PRIVATE event with same correlationid MUST NOT create cross-bucket edge
+                    await engine.grant_acl(
+                        ctx,
+                        space_id,
+                        AclGrantRequest(
+                            principal_id="bob",
+                            permission=AclPermission.WRITE,
+                            resource_uri_prefix="mem://",
+                        ),
+                    )
+                    bob_ctx = RequestContext(
+                        tenant_id=ctx.tenant_id, user_id="bob", agent_id="claude", roles=["member"]
+                    )
+                    r_bob = await _post_ce(
+                        client,
+                        {
+                            "specversion": "1.0",
+                            "id": "ce-bob-priv",
+                            "source": "urn:bob:local",
+                            "type": "com.acme.note",
+                            "subject": "bob",
+                            "time": (t0 + timedelta(minutes=11)).isoformat(),
+                            "correlationid": "inc-42",
+                            "visibility": "private",
+                            "data": {"summary": "Bob private investigation"},
+                        },
+                        _ctx_http_headers(bob_ctx, bearer=engine.cfg.api_key or None),
+                    )
+                    if r_bob.status_code != 200 or r_bob.json().get("causal_links_created") != 0:
+                        failures.append(
+                            f"Step {step_idx} PRIVATE CloudEvent linked across TEAM bucket!"
+                        )
+                        acl_leaks += 1
+
+                    r_graph = await client.get(
+                        f"/v1/spaces/{quote(space_id, safe='')}/graph", headers=alice_hdr
+                    )
+                    edges = {
+                        (lnk["from_memory_id"], lnk["to_memory_id"])
+                        for lnk in r_graph.json().get("links", [])
+                        if lnk.get("link_type") == LinkType.CAUSAL.value
+                    }
+                    expected_edges = {
+                        (m_ids[0], m_ids[1]),
+                        (m_ids[0], m_ids[2]),
+                        (m_ids[1], m_ids[2]),
+                    }
+                    if not expected_edges.issubset(edges):
+                        failures.append(
+                            f"Step {step_idx} missing expected CAUSAL edges in graph: {edges}"
+                        )
+                    observations.append(
+                        "cloudevent_10_ingest(causal_graph_and_bucket_isolation) 3 causal edges OK"
+                    )
+                    return acl_leaks, erasure_residue
+
+                if scenario == "restricted_uri_acl":
+                    space_slug = space_id.replace(":", "/")
+                    await engine.grant_acl(
+                        ctx,
+                        space_id,
+                        AclGrantRequest(
+                            principal_id="carol",
+                            permission=AclPermission.WRITE,
+                            resource_uri_prefix=f"mem://{space_slug}/slots/",
+                        ),
+                    )
+                    allowed_prefix = f"mem://{space_slug}/events/allowed/"
+                    await engine.grant_acl(
+                        ctx,
+                        space_id,
+                        AclGrantRequest(
+                            principal_id="carol",
+                            permission=AclPermission.WRITE,
+                            resource_uri_prefix=allowed_prefix,
+                        ),
+                    )
+                    carol_ctx = RequestContext(
+                        tenant_id=ctx.tenant_id,
+                        user_id="carol",
+                        agent_id="claude",
+                        roles=["member"],
+                    )
+                    carol_hdr = _ctx_http_headers(carol_ctx, bearer=engine.cfg.api_key or None)
+                    r_deny = await _post_ce(
+                        client,
+                        {
+                            "specversion": "1.0",
+                            "id": "ce-unauth",
+                            "source": "urn:carol",
+                            "type": "com.acme.restricted",
+                            "visibility": "restricted",
+                            "data": {"uri_subpath": "secret/hr", "summary": "Denied prefix"},
+                        },
+                        carol_hdr,
+                    )
+                    if r_deny.status_code != 403:
+                        failures.append(
+                            f"Step {step_idx} unauthorized RESTRICTED CloudEvent HTTP "
+                            f"{r_deny.status_code}, expected 403"
+                        )
+                        acl_leaks += 1
+                    r_allow = await _post_ce(
+                        client,
+                        {
+                            "specversion": "1.0",
+                            "id": "ce-allow",
+                            "source": "urn:carol",
+                            "type": "com.acme.restricted",
+                            "visibility": "restricted",
+                            "data": {"uri_subpath": "events/allowed", "summary": "Allowed prefix"},
+                        },
+                        carol_hdr,
+                    )
+                    if r_allow.status_code != 200:
+                        failures.append(
+                            f"Step {step_idx} authorized RESTRICTED CloudEvent failed: "
+                            f"{r_allow.text[:160]}"
+                        )
+                    observations.append(
+                        "cloudevent_10_ingest(restricted_uri_acl) denied=403 allowed=200 OK"
+                    )
+                    return acl_leaks, erasure_residue
+
+        failures.append(f"Step {step_idx} unsupported cloudevent scenario {scenario!r}")
+        return acl_leaks, erasure_residue
+
+    if action == "github_connector_sync":
+        from memohub.connectors import (
+            ConnectorConnectionConfig,
+            GitHubSyncConfig,
+            GitHubSyncConnector,
+            MemoHubConnectorClient,
+        )
+
+        mode = str(step.get("mode", "lifecycle"))
+        env_key = "MEMOHUB_EVAL_GH_TOKEN"
+        gh_token = "ghp_eval_token_never_persist_4455"
+        prev_val = os.environ.get(env_key)
+        os.environ[env_key] = gh_token
+        try:
+            if mode == "lifecycle":
+                def _b64(text: str) -> str:
+                    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+                gh_state: dict[str, Any] = {
+                    "issues": [
+                        {
+                            "number": 101,
+                            "title": "Fix WAL checkpoint stall",
+                            "state": "open",
+                            "body": "GH_OLD_ISSUE_101: checkpoint stall.",
+                            "user": {"login": "alice"},
+                            "labels": [{"name": "bug"}],
+                            "html_url": "https://github.com/acme/demo/issues/101",
+                            "updated_at": "2026-06-01T09:00:00Z",
+                        },
+                        {
+                            "number": 202,
+                            "title": "Add bi-temporal index",
+                            "state": "closed",
+                            "body": "PR stub inside /issues",
+                            "pull_request": {"url": "https://api.github.com/repos/acme/demo/pulls/202"},
+                            "user": {"login": "bob"},
+                            "html_url": "https://github.com/acme/demo/pull/202",
+                            "updated_at": "2026-06-02T10:00:00Z",
+                        },
+                    ],
+                    "pulls": [
+                        {
+                            "number": 202,
+                            "title": "Add bi-temporal index",
+                            "state": "closed",
+                            "merged_at": "2026-06-02T10:00:00Z",
+                            "draft": False,
+                            "body": "GH_PR_MARKER_202: 10x faster as_of queries.",
+                            "user": {"login": "bob"},
+                            "head": {"ref": "feat/idx"},
+                            "base": {"ref": "main"},
+                            "labels": [{"name": "perf"}],
+                            "html_url": "https://github.com/acme/demo/pull/202",
+                            "updated_at": "2026-06-02T10:00:00Z",
+                        }
+                    ],
+                    "docs": {
+                        "README.md": {
+                            "text": "# Demo\n\nGH_README_MARKER_303\n",
+                            "etag": '"etag-readme-1"',
+                            "sha": "sha_r1",
+                        },
+                        "docs/架构设计.md": {
+                            "text": "# 架构设计\n\nGH_OLD_DOC_ZH_404\n",
+                            "etag": '"etag-arch-1"',
+                            "sha": "sha_a1",
+                        },
+                    },
+                    "doc_304": 0,
+                }
+
+                def _gh_handler(request: httpx.Request) -> httpx.Response:
+                    path = unquote(request.url.path)
+                    qs = parse_qs(request.url.query.decode("utf-8"))
+                    if path == "/repos/acme/demo/issues":
+                        page = int(qs.get("page", ["1"])[0])
+                        return httpx.Response(200, json=gh_state["issues"] if page == 1 else [])
+                    if path == "/repos/acme/demo/pulls":
+                        page = int(qs.get("page", ["1"])[0])
+                        return httpx.Response(200, json=gh_state["pulls"] if page == 1 else [])
+                    if path == "/repos/acme/demo/git/trees/main":
+                        entries = [
+                            {
+                                "path": p,
+                                "type": "blob",
+                                "sha": m["sha"],
+                                "size": len(m["text"].encode("utf-8")),
+                            }
+                            for p, m in gh_state["docs"].items()
+                        ] + [{"path": ".env", "type": "blob", "sha": "s1", "size": 20}]
+                        return httpx.Response(200, json={"tree": entries, "truncated": False})
+                    pref = "/repos/acme/demo/contents/"
+                    if path.startswith(pref):
+                        rel = path[len(pref) :]
+                        meta = gh_state["docs"].get(rel)
+                        if meta is None:
+                            return httpx.Response(404)
+                        if request.headers.get("if-none-match") == meta["etag"]:
+                            gh_state["doc_304"] += 1
+                            return httpx.Response(304, headers={"ETag": meta["etag"]})
+                        return httpx.Response(
+                            200,
+                            headers={"ETag": meta["etag"]},
+                            json={
+                                "path": rel,
+                                "sha": meta["sha"],
+                                "encoding": "base64",
+                                "content": _b64(meta["text"]),
+                            },
+                        )
+                    return httpx.Response(404)
+
+                async with _mounted_core_app(engine, use_real_auth=True) as core_app:
+                    async with MemoHubConnectorClient(
+                        ConnectorConnectionConfig(
+                            base_url="http://memohub.local",
+                            api_key=engine.cfg.api_key,
+                            tenant_id=ctx.tenant_id,
+                            user_id=ctx.user_id,
+                            roles=tuple(ctx.roles or ["owner"]),
+                        ),
+                        transport=httpx.ASGITransport(app=core_app),
+                    ) as mh_client:
+                        gh_cfg = GitHubSyncConfig(
+                            owner="acme",
+                            repo_name="demo",
+                            space_id=space_id,
+                            visibility=Visibility.PRIVATE,
+                            credential_ref=f"env:{env_key}",
+                        )
+                        async with GitHubSyncConnector(
+                            mh_client, gh_cfg, upstream_transport=httpx.MockTransport(_gh_handler)
+                        ) as conn:
+                            r1 = await conn.sync_once()
+                            if r1.ingested != 4 or r1.errors:
+                                failures.append(f"Step {step_idx} GH run1 failed: {r1}")
+                            # Verify DB zero plaintext token
+                            if repo._conn is not None:
+                                row = repo._conn.execute(
+                                    "SELECT credential_ref, config_json FROM sync_connectors "
+                                    "WHERE id = ?",
+                                    (r1.connector_id,),
+                                ).fetchone()
+                                if (
+                                    row is None
+                                    or row[0] != f"env:{env_key}"
+                                    or gh_token in str(row[1])
+                                ):
+                                    failures.append(
+                                        f"Step {step_idx} GH DB credential hygiene failed"
+                                    )
+                            r2 = await conn.sync_once()
+                            if r2.skipped != 4 or gh_state["doc_304"] != 2:
+                                failures.append(
+                                    f"Step {step_idx} GH 304 ETag skip failed: r2={r2} "
+                                    f"304={gh_state['doc_304']}"
+                                )
+                            gh_state["docs"]["docs/架构设计.md"] = {
+                                "text": "# 架构设计 v2\n\nGH_NEW_DOC_ZH_505\n",
+                                "etag": '"etag-arch-2"',
+                                "sha": "sha_a2",
+                            }
+                            r3 = await conn.sync_once()
+                            if r3.updated != 1 or r3.skipped != 3:
+                                failures.append(f"Step {step_idx} GH edit run3 failed: {r3}")
+                            del gh_state["docs"]["README.md"]
+                            r4 = await conn.sync_once()
+                            if r4.tombstoned != 1:
+                                failures.append(f"Step {step_idx} GH tombstone run4 failed: {r4}")
+                            rec_del = await engine.recall(
+                                ctx,
+                                space_id,
+                                RecallRequest(query="GH_README_MARKER_303", search_mode="hybrid"),
+                            )
+                            if any(
+                                "GH_README_MARKER_303" in c.text for c in rec_del.resource_chunks
+                            ):
+                                failures.append(f"Step {step_idx} deleted GH README still recalled")
+                observations.append("github_connector_sync(lifecycle) init=4 304=2 upd=1 tomb=1 OK")
+                return acl_leaks, erasure_residue
+
+            if mode == "security":
+                async with MemoHubConnectorClient(
+                    ConnectorConnectionConfig(),
+                    transport=httpx.MockTransport(
+                        lambda req: httpx.Response(
+                            200,
+                            json=(
+                                {"id": "conn_sec"}
+                                if req.method == "POST"
+                                else {
+                                    "cursors": [
+                                        {
+                                            "external_id": "github:issue:99",
+                                            "content_sha256": "a" * 64,
+                                            "status": "active",
+                                        }
+                                    ],
+                                    "total": 1,
+                                }
+                            ),
+                        )
+                    ),
+                ) as mh_client:
+                    for bad_url in (
+                        "http://169.254.169.254",
+                        "http://127.0.0.1:8080",
+                        "file:///etc/passwd",
+                        "https://user:pass@api.github.com",
+                    ):
+                        rejected = False
+                        try:
+                            GitHubSyncConnector(
+                                mh_client,
+                                GitHubSyncConfig(
+                                    owner="acme",
+                                    repo_name="app",
+                                    space_id=space_id,
+                                    api_base_url=bad_url,
+                                    allow_private_base_url=False,
+                                ),
+                            )
+                        except (InvalidInputError, ValueError):
+                            rejected = True
+                        if not rejected:
+                            failures.append(f"Step {step_idx} SSRF URL not rejected: {bad_url!r}")
+
+                    # 302 redirect blocking + max_response_bytes bound + truncation tombstone guard
+                    async with GitHubSyncConnector(
+                        mh_client,
+                        GitHubSyncConfig(
+                            owner="acme",
+                            repo_name="app",
+                            space_id=space_id,
+                            credential_ref=f"env:{env_key}",
+                            include_prs=False,
+                            include_docs=False,
+                        ),
+                        upstream_transport=httpx.MockTransport(
+                            lambda _r: httpx.Response(
+                                302, headers={"Location": "http://169.254.169.254/latest"}
+                            )
+                        ),
+                    ) as redir_conn:
+                        r_red = await redir_conn.sync_once()
+                        if not r_red.errors or "redirect HTTP 302" not in r_red.errors[0]:
+                            failures.append(f"Step {step_idx} 302 redirect was not blocked")
+
+                    async with GitHubSyncConnector(
+                        mh_client,
+                        GitHubSyncConfig(
+                            owner="acme",
+                            repo_name="app",
+                            space_id=space_id,
+                            credential_ref=f"env:{env_key}",
+                            include_prs=False,
+                            include_docs=False,
+                        ),
+                        upstream_transport=httpx.MockTransport(
+                            lambda _r: httpx.Response(200, content=b"[" + (b" " * 4096) + b"]")
+                        ),
+                        max_response_bytes=512,
+                    ) as bound_conn:
+                        r_big = await bound_conn.sync_once()
+                        if not r_big.errors or "exceeds maximum size" not in r_big.errors[0]:
+                            failures.append(f"Step {step_idx} oversized response not bounded")
+
+                    async with GitHubSyncConnector(
+                        mh_client,
+                        GitHubSyncConfig(
+                            owner="acme",
+                            repo_name="app",
+                            space_id=space_id,
+                            credential_ref=f"env:{env_key}",
+                            include_issues=False,
+                            include_prs=False,
+                            include_docs=True,
+                        ),
+                        upstream_transport=httpx.MockTransport(
+                            lambda _r: httpx.Response(200, json={"tree": [], "truncated": True})
+                        ),
+                    ) as trunc_conn:
+                        r_tr = await trunc_conn.sync_once()
+                        if r_tr.tombstoned != 0:
+                            failures.append(
+                                f"Step {step_idx} truncated git tree tombstoned cursors"
+                            )
+                observations.append("github_connector_sync(security) ssrf/302/bound/trunc=OK")
+                return acl_leaks, erasure_residue
+
+            if mode == "pagination_redaction":
+                def _mh_stub(request: httpx.Request) -> httpx.Response:
+                    if request.method == "POST" and request.url.path.endswith("/connectors"):
+                        return httpx.Response(200, json={"id": "conn_page"})
+                    if request.method == "POST" and request.url.path.endswith("/retain"):
+                        return httpx.Response(
+                            202,
+                            json={"operation_id": "op1", "source_id": "s1", "resource_id": "r1"},
+                        )
+                    return httpx.Response(200, json={"cursors": [], "total": 0})
+
+                def _ghe_handler(request: httpx.Request) -> httpx.Response:
+                    path = unquote(request.url.path)
+                    qs = parse_qs(request.url.query.decode("utf-8"))
+                    if path == "/api/v3/repos/corp/svc/issues":
+                        page = int(qs.get("page", ["1"])[0])
+                        if page == 1:
+                            nxt = (
+                                "<https://git.example.com/api/v3/repos/corp/svc/issues?page=2>;"
+                                ' rel="next"'
+                            )
+                            return httpx.Response(
+                                200,
+                                headers={"Link": nxt},
+                                json=[{"number": 1, "title": "P1", "state": "open", "body": "A"}],
+                            )
+                        return httpx.Response(
+                            200, json=[{"number": 2, "title": "P2", "state": "open", "body": "B"}]
+                        )
+                    return httpx.Response(200, json=[])
+
+                async with MemoHubConnectorClient(
+                    ConnectorConnectionConfig(), transport=httpx.MockTransport(_mh_stub)
+                ) as mh_client:
+                    async with GitHubSyncConnector(
+                        mh_client,
+                        GitHubSyncConfig(
+                            owner="corp",
+                            repo_name="svc",
+                            space_id=space_id,
+                            credential_ref=f"env:{env_key}",
+                            api_base_url="https://git.example.com/api/v3/",
+                            include_prs=False,
+                            include_docs=False,
+                        ),
+                        upstream_transport=httpx.MockTransport(_ghe_handler),
+                    ) as page_conn:
+                        r_p = await page_conn.sync_once()
+                        if r_p.ingested != 2 or r_p.errors:
+                            failures.append(f"Step {step_idx} GHE multi-page sync failed: {r_p}")
+
+                    async with GitHubSyncConnector(
+                        mh_client,
+                        GitHubSyncConfig(
+                            owner="corp",
+                            repo_name="svc",
+                            space_id=space_id,
+                            credential_ref=f"env:{env_key}",
+                            include_prs=False,
+                            include_docs=False,
+                        ),
+                        upstream_transport=httpx.MockTransport(
+                            lambda _r: httpx.Response(500, text=f"Upstream failed for {gh_token}")
+                        ),
+                    ) as err_conn:
+                        r_e = await err_conn.sync_once()
+                        if (
+                            not r_e.errors
+                            or gh_token in r_e.errors[0]
+                            or "[REDACTED]" not in r_e.errors[0]
+                        ):
+                            failures.append(f"Step {step_idx} GH error did not redact token")
+                            acl_leaks += 1
+                observations.append(
+                    "github_connector_sync(pagination_redaction) pages=2 redacted=True OK"
+                )
+                return acl_leaks, erasure_residue
+        finally:
+            if prev_val is None:
+                os.environ.pop(env_key, None)
+            else:
+                os.environ[env_key] = prev_val
+
+        failures.append(f"Step {step_idx} unsupported github mode {mode!r}")
+        return acl_leaks, erasure_residue
+
+    if action == "feishu_connector_sync":
+        from memohub.connectors import (
+            ConnectorConnectionConfig,
+            ConnectorHttpError,
+            FeishuSyncConfig,
+            FeishuSyncConnector,
+            MemoHubConnectorClient,
+        )
+
+        mode = str(step.get("mode", "lifecycle"))
+        id_env, sec_env = "MEMOHUB_EVAL_FS_ID", "MEMOHUB_EVAL_FS_SECRET"
+        app_id, app_secret = "cli_eval_fs_id_123", "fs_eval_secret_never_persist_8899"
+        prev_id, prev_sec = os.environ.get(id_env), os.environ.get(sec_env)
+        os.environ[id_env] = app_id
+        os.environ[sec_env] = app_secret
+        try:
+            if mode == "lifecycle":
+                fs_state: dict[str, Any] = {
+                    "drive": [
+                        {"token": "doxcnDr1", "name": "研发规范文档", "type": "docx"},
+                        {"token": "shtcnSkip", "name": "Sheet", "type": "sheet"},
+                    ],
+                    "wiki_root": [
+                        {
+                            "node_token": "wikcnR1",
+                            "obj_token": "doxcnWk1",
+                            "obj_type": "docx",
+                            "title": "知识库首页",
+                            "has_child": True,
+                        },
+                        {
+                            "node_token": "wikcnBit",
+                            "obj_token": "bascn1",
+                            "obj_type": "bitable",
+                            "title": "Ignore",
+                            "has_child": False,
+                        },
+                    ],
+                    "wiki_child": [
+                        {
+                            "node_token": "wikcnC1",
+                            "obj_token": "doxcnWk2",
+                            "obj_type": "doc",
+                            "title": "发版清单",
+                            "has_child": False,
+                        }
+                    ],
+                    "docs": {
+                        "doxcnDr1": "FS_DRIVE_OLD_601: 所有 PR 必须通过门禁。",
+                        "doxcnWk1": "FS_WIKI_ROOT_602: 团队手册。",
+                        "doxcnWk2": "FS_WIKI_CHILD_603: 零残留核验。",
+                    },
+                }
+
+                def _fs_handler(request: httpx.Request) -> httpx.Response:
+                    path = unquote(request.url.path)
+                    qs = parse_qs(request.url.query.decode("utf-8"))
+                    if path == "/open-apis/auth/v3/tenant_access_token/internal":
+                        return httpx.Response(
+                            200,
+                            json={"code": 0, "tenant_access_token": "t-eval-tok-1", "expire": 7200},
+                        )
+                    if path == "/open-apis/drive/v1/files":
+                        return httpx.Response(
+                            200,
+                            json={
+                                "code": 0,
+                                "data": {"files": list(fs_state["drive"]), "has_more": False},
+                            },
+                        )
+                    if path == "/open-apis/wiki/v2/spaces/739001122/nodes":
+                        parent = qs.get("parent_node_token", [None])[0]
+                        items = fs_state["wiki_root"] if parent is None else fs_state["wiki_child"]
+                        return httpx.Response(
+                            200, json={"code": 0, "data": {"items": list(items), "has_more": False}}
+                        )
+                    if path.startswith("/open-apis/docx/v1/documents/") and path.endswith(
+                        "/raw_content"
+                    ):
+                        doc_id = path[len("/open-apis/docx/v1/documents/") : -len("/raw_content")]
+                        txt = fs_state["docs"].get(doc_id)
+                        if txt is None:
+                            return httpx.Response(404)
+                        return httpx.Response(200, json={"code": 0, "data": {"content": txt}})
+                    return httpx.Response(404)
+
+                async with _mounted_core_app(engine, use_real_auth=True) as core_app:
+                    async with MemoHubConnectorClient(
+                        ConnectorConnectionConfig(
+                            base_url="http://memohub.local",
+                            api_key=engine.cfg.api_key,
+                            tenant_id=ctx.tenant_id,
+                            user_id=ctx.user_id,
+                            roles=tuple(ctx.roles or ["owner"]),
+                        ),
+                        transport=httpx.ASGITransport(app=core_app),
+                    ) as mh_client:
+                        cfg = FeishuSyncConfig(
+                            space_id=space_id,
+                            visibility=Visibility.PRIVATE,
+                            folder_token="fldcnRoot",
+                            wiki_space_id="739001122",
+                            app_id_ref=f"env:{id_env}",
+                            app_secret_ref=f"env:{sec_env}",
+                        )
+                        async with FeishuSyncConnector(
+                            mh_client, cfg, upstream_transport=httpx.MockTransport(_fs_handler)
+                        ) as conn:
+                            r1 = await conn.sync_once()
+                            if r1.ingested != 3 or r1.errors:
+                                failures.append(f"Step {step_idx} Feishu run1 failed: {r1}")
+                            if repo._conn is not None:
+                                row = repo._conn.execute(
+                                    "SELECT config_json FROM sync_connectors WHERE id = ?",
+                                    (r1.connector_id,),
+                                ).fetchone()
+                                if row is None or app_secret in str(row[0]):
+                                    failures.append(f"Step {step_idx} Feishu leaked secret to DB")
+                                    acl_leaks += 1
+                            r2 = await conn.sync_once()
+                            if r2.skipped != 3:
+                                failures.append(f"Step {step_idx} Feishu run2 skip failed: {r2}")
+                            fs_state["docs"]["doxcnDr1"] = "FS_DRIVE_NEW_604: 已升级 v1.2 门禁。"
+                            r3 = await conn.sync_once()
+                            if r3.updated != 1 or r3.skipped != 2:
+                                failures.append(f"Step {step_idx} Feishu edit run3 failed: {r3}")
+                            fs_state["wiki_child"] = []
+                            r4 = await conn.sync_once()
+                            if r4.tombstoned != 1:
+                                failures.append(f"Step {step_idx} Feishu tombstone failed: {r4}")
+                observations.append(
+                    "feishu_connector_sync(lifecycle) init=3 skip=3 upd=1 tomb=1 OK"
+                )
+                return acl_leaks, erasure_residue
+
+            if mode == "refresh_and_pagination_guard":
+                auth_calls = 0
+                drive_calls = 0
+                tombstones: list[Any] = []
+
+                def _fs_refresh(request: httpx.Request) -> httpx.Response:
+                    nonlocal auth_calls, drive_calls
+                    path = request.url.path
+                    if path == "/open-apis/auth/v3/tenant_access_token/internal":
+                        auth_calls += 1
+                        return httpx.Response(
+                            200,
+                            json={
+                                "code": 0,
+                                "tenant_access_token": f"t-tok-{auth_calls}",
+                                "expire": 7200,
+                            },
+                        )
+                    auth_hdr = request.headers.get("Authorization", "")
+                    if path == "/open-apis/drive/v1/files":
+                        drive_calls += 1
+                        if drive_calls == 1:
+                            return httpx.Response(200, json={"code": 99991663, "msg": "expired"})
+                        return httpx.Response(
+                            200,
+                            json={
+                                "code": 0,
+                                "data": {
+                                    "files": [
+                                        {"token": "doxcnLive1", "name": "Live", "type": "docx"}
+                                    ],
+                                    "has_more": True,
+                                    "next_page_token": "",
+                                },
+                            },
+                        )
+                    if path == "/open-apis/docx/v1/documents/doxcnLive1/raw_content":
+                        if auth_hdr == "Bearer t-tok-2":
+                            return httpx.Response(401, json={"code": 99991661, "msg": "unauth"})
+                        return httpx.Response(
+                            200, json={"code": 0, "data": {"content": "Refreshed"}}
+                        )
+                    return httpx.Response(404)
+
+                def _mh_guard(request: httpx.Request) -> httpx.Response:
+                    p = request.url.path
+                    if request.method == "POST" and p.endswith("/connectors"):
+                        return httpx.Response(200, json={"id": "conn_fs_guard"})
+                    if request.method == "GET" and p.endswith("/cursors"):
+                        return httpx.Response(
+                            200,
+                            json={
+                                "cursors": [
+                                    {
+                                        "external_id": "feishu:doc:doxcnPage2",
+                                        "status": "active",
+                                        "content_sha256": "a" * 64,
+                                    }
+                                ]
+                            },
+                        )
+                    if request.method == "POST" and p.endswith("/retain"):
+                        return httpx.Response(200, json={"resource_id": "r1", "source_id": "s1"})
+                    if request.method == "PUT" and p.endswith("/cursors"):
+                        return httpx.Response(200, json={"id": "cur_1"})
+                    if request.method == "POST" and p.endswith(":tombstone"):
+                        tombstones.append(json.loads(request.content))
+                        return httpx.Response(200, json={"tombstoned_cursors": 1})
+                    return httpx.Response(404)
+
+                async with MemoHubConnectorClient(
+                    ConnectorConnectionConfig(), transport=httpx.MockTransport(_mh_guard)
+                ) as mh_client:
+                    async with FeishuSyncConnector(
+                        mh_client,
+                        FeishuSyncConfig(
+                            space_id=space_id,
+                            folder_token="fldcnGuard",
+                            app_id_ref=f"env:{id_env}",
+                            app_secret_ref=f"env:{sec_env}",
+                        ),
+                        upstream_transport=httpx.MockTransport(_fs_refresh),
+                    ) as fs_conn:
+                        rep = await fs_conn.sync_once()
+                        if (
+                            auth_calls != 3
+                            or rep.ingested != 1
+                            or rep.tombstoned != 0
+                            or tombstones
+                        ):
+                            failures.append(
+                                f"Step {step_idx} Feishu refresh/guard failed: "
+                                f"auth={auth_calls} rep={rep} tomb={tombstones}"
+                            )
+                observations.append(
+                    "feishu_connector_sync(refresh_and_pagination_guard) auth_calls=3 tomb=0 OK"
+                )
+                return acl_leaks, erasure_residue
+
+            if mode == "redaction":
+                async with MemoHubConnectorClient(
+                    ConnectorConnectionConfig(),
+                    transport=httpx.MockTransport(
+                        lambda _r: httpx.Response(200, json={"id": "c1"})
+                    ),
+                ) as mh_client:
+                    async with FeishuSyncConnector(
+                        mh_client,
+                        FeishuSyncConfig(
+                            space_id=space_id,
+                            folder_token="fldcn1",
+                            app_id_ref=f"env:{id_env}",
+                            app_secret_ref=f"env:{sec_env}",
+                        ),
+                        upstream_transport=httpx.MockTransport(
+                            lambda _r: httpx.Response(
+                                401, text=f"Invalid {app_id} secret {app_secret}"
+                            )
+                        ),
+                    ) as fs_conn:
+                        try:
+                            await fs_conn.sync_once()
+                            failures.append(f"Step {step_idx} expected ConnectorHttpError")
+                        except ConnectorHttpError as exc:
+                            msg = str(exc)
+                            if app_id in msg or app_secret in msg or "[REDACTED]" not in msg:
+                                failures.append(f"Step {step_idx} Feishu error leaked credentials")
+                                acl_leaks += 1
+                observations.append("feishu_connector_sync(redaction) credentials redacted OK")
+                return acl_leaks, erasure_residue
+        finally:
+            if prev_id is None:
+                os.environ.pop(id_env, None)
+            else:
+                os.environ[id_env] = prev_id
+            if prev_sec is None:
+                os.environ.pop(sec_env, None)
+            else:
+                os.environ[sec_env] = prev_sec
+
+        failures.append(f"Step {step_idx} unsupported feishu mode {mode!r}")
+        return acl_leaks, erasure_residue
+
+    if action == "mcp_v12_tools_check":
+        from memohub.mcp_server.server import (
+            McpServerConfig,
+            build_streamable_http_app,
+            create_mcp_server,
+        )
+
+        mode = str(step.get("mode", "tools_15_and_attachment_acl"))
+
+        if mode == "tools_15_and_attachment_acl":
+            multimodal_state["vlm_text"] = "MCP_TEAM_DIAGRAM: MemoHub v1.2 multimodal pipeline."
+            await repo.ensure_space(
+                ctx,
+                SpaceRecord(
+                    id=space_id,
+                    tenant_id=ctx.tenant_id,
+                    kind=SpaceKind.TEAM,
+                    owner_id=ctx.user_id,
+                    default_visibility=Visibility.TEAM,
+                ),
+            )
+            await engine.grant_acl(
+                ctx,
+                space_id,
+                AclGrantRequest(
+                    principal_id="bob",
+                    permission=AclPermission.READ,
+                    resource_uri_prefix="mem://",
+                ),
+            )
+            async with _mounted_core_app(engine, use_real_auth=True) as core_app:
+                alice_hdr = _ctx_http_headers(ctx, bearer=engine.cfg.api_key or None)
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=core_app), base_url="http://memohub.local"
+                ) as core_c:
+                    up_team = await core_c.post(
+                        f"/v1/spaces/{quote(space_id, safe='')}/attachments",
+                        headers=alice_hdr,
+                        files={"file": ("arch.png", _EVAL_VALID_PNG, "image/png")},
+                        data={"visibility": "team", "parse_mode": "sync"},
+                    )
+                    up_priv = await core_c.post(
+                        f"/v1/spaces/{quote(space_id, safe='')}/attachments",
+                        headers=alice_hdr,
+                        files={
+                            "file": (
+                                "secret.md",
+                                b"# Secret\nALICE_PRIVATE_ONLY\n",
+                                "text/markdown",
+                            )
+                        },
+                        data={"visibility": "private", "parse_mode": "sync"},
+                    )
+                    team_att_id = up_team.json()["attachment"]["id"]
+                    priv_att_id = up_priv.json()["attachment"]["id"]
+
+                def _mk_mcp(user_id: str, roles: str) -> Any:
+                    cfg = McpServerConfig(
+                        base_url="http://memohub.local",
+                        api_key=engine.cfg.api_key,
+                        tenant_id=ctx.tenant_id,
+                        default_space=space_id,
+                        default_user=user_id,
+                        agent_id="claude",
+                    )
+                    return create_mcp_server(
+                        cfg,
+                        client_factory=lambda t: httpx.AsyncClient(
+                            transport=httpx.ASGITransport(app=core_app),
+                            headers={"X-Roles": roles},
+                            timeout=t,
+                        ),
+                    )
+
+                async with _open_eval_mcp_client(_mk_mcp(ctx.user_id, "owner,admin")) as sess:
+                    listed = await sess.list_tools()
+                    names = {t.name for t in listed.tools}
+                    if len(names) != 15 or names != _EXPECTED_15_MCP_TOOLS:
+                        failures.append(
+                            f"Step {step_idx} MCP tools={sorted(names)}, expected 15 v1.2 tools"
+                        )
+                    for tier_name, expected_sub in (
+                        ("L0", "arch.png"),
+                        ("L1", "image/png"),
+                        ("L2", "MCP_TEAM_DIAGRAM"),
+                    ):
+                        res = await sess.call_tool(
+                            "memory_read_attachment",
+                            {
+                                "attachment_id": team_att_id,
+                                "tier": tier_name,
+                                "include_uri_view": True,
+                            },
+                        )
+                        if res.is_error:
+                            failures.append(
+                                f"Step {step_idx} memory_read_attachment({tier_name}) errored"
+                            )
+                        else:
+                            payload = json.loads(res.content[0].text)
+                            if expected_sub not in str(payload.get("uri_view", "")):
+                                failures.append(
+                                    f"Step {step_idx} MCP {tier_name} uri_view missing "
+                                    f"{expected_sub!r}"
+                                )
+
+                # Bob cannot read Alice's PRIVATE attachment via MCP
+                async with _open_eval_mcp_client(_mk_mcp("bob", "member")) as bob_sess:
+                    r_bob = await bob_sess.call_tool(
+                        "memory_read_attachment",
+                        {"attachment_id": priv_att_id, "tier": "L2", "include_uri_view": True},
+                    )
+                    if not r_bob.is_error:
+                        failures.append(
+                            f"Step {step_idx} Bob read Alice PRIVATE attachment via MCP!"
+                        )
+                        acl_leaks += 1
+            observations.append(
+                "mcp_v12_tools_check(tools_15_and_attachment_acl) 15_tools=OK L0/L1/L2=OK acl=0"
+            )
+            return acl_leaks, erasure_residue
+
+        if mode == "connector_status_and_redaction":
+            secret_key = "mcp_eval_secret_never_echo_7788"
+            captured: list[tuple[str, dict[str, str]]] = []
+
+            def _mock_handler(request: httpx.Request) -> httpx.Response:
+                captured.append((request.url.path, dict(request.url.params)))
+                if request.url.path == "/v1/attachments/att_err":
+                    return httpx.Response(500, json={"detail": f"Err with {secret_key}"})
+                if request.url.path == "/v1/connectors/conn_1":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "id": "conn_1",
+                            "name": "gh-main",
+                            "kind": "github",
+                            "status": "active",
+                            "credential_ref": "env:GITHUB_TOKEN",
+                            "cursor_count": 2,
+                        },
+                    )
+                if request.url.path == "/v1/connectors/conn_1/cursors":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "connector_id": "conn_1",
+                            "cursors": [
+                                {"external_id": "github:issue:1", "status": "active"},
+                                {"external_id": "github:issue:2", "status": "active"},
+                            ],
+                        },
+                    )
+                if request.url.path == f"/v1/spaces/{space_id}/connectors":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "space_id": space_id,
+                            "connectors": [
+                                {"id": "c1", "kind": "github", "status": "active"},
+                                {"id": "c2", "kind": "github", "status": "paused"},
+                            ],
+                            "total": 2,
+                        },
+                    )
+                return httpx.Response(200, json={"ok": True})
+
+            srv = create_mcp_server(
+                McpServerConfig(
+                    base_url="http://memohub.test",
+                    api_key=secret_key,
+                    tenant_id=ctx.tenant_id,
+                    default_space=space_id,
+                    default_user=ctx.user_id,
+                ),
+                client_factory=lambda t: httpx.AsyncClient(
+                    transport=httpx.MockTransport(_mock_handler), timeout=t
+                ),
+            )
+            async with _open_eval_mcp_client(srv) as sess:
+                err_res = await sess.call_tool(
+                    "memory_read_attachment", {"attachment_id": "att_err"}
+                )
+                if (
+                    not err_res.is_error
+                    or secret_key in err_res.content[0].text
+                    or "[REDACTED]" not in err_res.content[0].text
+                ):
+                    failures.append(f"Step {step_idx} MCP error leaked Bearer secret")
+                    acl_leaks += 1
+
+                with_cur = json.loads(
+                    (
+                        await sess.call_tool(
+                            "memory_connector_status",
+                            {
+                                "connector_id": "conn_1",
+                                "include_cursors": True,
+                                "cursor_status": "active",
+                            },
+                        )
+                    ).content[0].text
+                )
+                if len(with_cur.get("cursors", [])) != 2:
+                    failures.append(f"Step {step_idx} cursor ledger count mismatch: {with_cur}")
+
+                no_cur = json.loads(
+                    (
+                        await sess.call_tool(
+                            "memory_connector_status",
+                            {"connector_id": "conn_1", "include_cursors": False},
+                        )
+                    ).content[0].text
+                )
+                if "cursors" in no_cur or no_cur["connector"]["id"] != "conn_1":
+                    failures.append(f"Step {step_idx} include_cursors=False mismatch: {no_cur}")
+
+                paused = json.loads(
+                    (
+                        await sess.call_tool(
+                            "memory_connector_status",
+                            {"kind": "github", "status": "paused"},
+                        )
+                    ).content[0].text
+                )
+                if [c["id"] for c in paused.get("connectors", [])] != ["c2"]:
+                    failures.append(f"Step {step_idx} status=paused filter mismatch: {paused}")
+            observations.append(
+                "mcp_v12_tools_check(connector_status_and_redaction) cursors=2 filter=OK redact=OK"
+            )
+            return acl_leaks, erasure_residue
+
+        if mode == "path_injection_and_tier_guard":
+            backend_called = False
+
+            def _fail_if_called(_req: httpx.Request) -> httpx.Response:
+                nonlocal backend_called
+                backend_called = True
+                return httpx.Response(500)
+
+            srv = create_mcp_server(
+                McpServerConfig(base_url="http://memohub.test", default_space=space_id),
+                client_factory=lambda t: httpx.AsyncClient(
+                    transport=httpx.MockTransport(_fail_if_called), timeout=t
+                ),
+            )
+            async with _open_eval_mcp_client(srv) as sess:
+                for bad_tier in ("L9", ""):
+                    res = await sess.call_tool(
+                        "memory_read_attachment",
+                        {"attachment_id": "att_1", "tier": bad_tier, "include_uri_view": True},
+                    )
+                    if not res.is_error or "L0, L1, L2" not in res.content[0].text:
+                        failures.append(f"Step {step_idx} invalid tier {bad_tier!r} not rejected")
+                for bad_att in ("att_1/content", "..", ".", "att_1\\x", "att_1?x=1", "att_1#frag"):
+                    res = await sess.call_tool(
+                        "memory_read_attachment", {"attachment_id": bad_att}
+                    )
+                    if not res.is_error:
+                        failures.append(f"Step {step_idx} bad attachment_id {bad_att!r} accepted")
+                for bad_conn in ("conn_1/cursors", "..", ".", "conn_1\\x", "conn_1?a=1"):
+                    res = await sess.call_tool(
+                        "memory_connector_status",
+                        {"connector_id": bad_conn, "include_cursors": False},
+                    )
+                    if not res.is_error:
+                        failures.append(f"Step {step_idx} bad connector_id {bad_conn!r} accepted")
+            if backend_called:
+                failures.append(f"Step {step_idx} invalid MCP args still triggered backend HTTP!")
+            observations.append(
+                "mcp_v12_tools_check(path_injection_and_tier_guard) 0_backend_calls=OK"
+            )
+            return acl_leaks, erasure_residue
+
+        if mode == "space_mount_scoped_key":
+            space_alpha, space_beta = "team:alpha", "team:beta"
+            for sp in (space_alpha, space_beta):
+                await repo.ensure_space(
+                    ctx,
+                    SpaceRecord(
+                        id=sp,
+                        tenant_id=ctx.tenant_id,
+                        kind=SpaceKind.TEAM,
+                        owner_id=ctx.user_id,
+                        default_visibility=Visibility.TEAM,
+                    ),
+                )
+            att_a = await engine.ingest_attachment(
+                ctx,
+                space_alpha,
+                filename="alpha.md",
+                content=b"# Alpha\nAlpha doc",
+                declared_media_type="text/markdown",
+                visibility=Visibility.TEAM,
+            )
+            att_b = await engine.ingest_attachment(
+                ctx,
+                space_beta,
+                filename="beta.md",
+                content=b"# Beta\nBeta secret doc",
+                declared_media_type="text/markdown",
+                visibility=Visibility.TEAM,
+            )
+            scoped_alpha = await engine.create_scoped_api_key(
+                ctx,
+                space_alpha,
+                ScopedApiKeyCreateRequest(name="alpha-mcp", permissions=["read"]),
+            )
+            async with _mounted_core_app(engine, use_real_auth=True) as core_app:
+                core_hdrs = _ctx_http_headers(ctx, bearer=engine.cfg.api_key or None)
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=core_app), base_url="http://memohub.local"
+                ) as core_c:
+                    conn_a = (
+                        await core_c.post(
+                            f"/v1/spaces/{quote(space_alpha, safe='')}/connectors",
+                            headers=core_hdrs,
+                            json={"kind": "watch", "name": "a-conn", "visibility": "team"},
+                        )
+                    ).json()["id"]
+                    conn_b = (
+                        await core_c.post(
+                            f"/v1/spaces/{quote(space_beta, safe='')}/connectors",
+                            headers=core_hdrs,
+                            json={"kind": "watch", "name": "b-conn", "visibility": "team"},
+                        )
+                    ).json()["id"]
+
+                mcp_app = build_streamable_http_app(
+                    McpServerConfig(
+                        base_url="http://memohub.local",
+                        tenant_id=ctx.tenant_id,
+                        default_space=space_alpha,
+                        default_user=ctx.user_id,
+                        agent_id="claude",
+                    ),
+                    client_factory=lambda t: httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=core_app),
+                        headers={"X-Roles": "owner,admin"},
+                        timeout=t,
+                    ),
+                )
+                async with mcp_app.router.lifespan_context(mcp_app):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=mcp_app),
+                        base_url="http://127.0.0.1:8766",
+                    ) as client:
+                        hdrs = {
+                            "Accept": "application/json, text/event-stream",
+                            "Content-Type": "application/json",
+                            "Authorization": f"Bearer {scoped_alpha.api_key}",
+                        }
+                        r_wrong = await client.post(
+                            "/mcp/team%3Abeta",
+                            headers=hdrs,
+                            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                        )
+                        if r_wrong.status_code != 403:
+                            failures.append(
+                                f"Step {step_idx} wrong /mcp/team:beta mount HTTP "
+                                f"{r_wrong.status_code}, expected 403"
+                            )
+                            acl_leaks += 1
+                        r_list = await client.post(
+                            "/mcp/team%3Aalpha",
+                            headers=hdrs,
+                            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                        )
+                        listed_names = {t["name"] for t in r_list.json()["result"]["tools"]}
+                        if listed_names != _EXPECTED_15_MCP_TOOLS:
+                            failures.append(
+                                f"Step {step_idx} /mcp/team:alpha tools mismatch: "
+                                f"{len(listed_names)}"
+                            )
+                        r_att_a = await client.post(
+                            "/mcp/team%3Aalpha",
+                            headers=hdrs,
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": 3,
+                                "method": "tools/call",
+                                "params": {"name": "memory_read_attachment", "arguments": {}},
+                            },
+                        )
+                        att_a_data = json.loads(r_att_a.json()["result"]["content"][0]["text"])
+                        if [a["id"] for a in att_a_data.get("attachments", [])] != [
+                            att_a.attachment.id
+                        ]:
+                            failures.append(f"Step {step_idx} scoped attachment list mismatch")
+
+                        r_att_b = await client.post(
+                            "/mcp/team%3Aalpha",
+                            headers=hdrs,
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": 4,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "memory_read_attachment",
+                                    "arguments": {"attachment_id": att_b.attachment.id},
+                                },
+                            },
+                        )
+                        if (
+                            not r_att_b.json()["result"].get("isError")
+                            or scoped_alpha.api_key in r_att_b.text
+                        ):
+                            failures.append(f"Step {step_idx} cross-space MCP attachment leaked!")
+                            acl_leaks += 1
+
+                        r_conn_a = await client.post(
+                            "/mcp/team%3Aalpha",
+                            headers=hdrs,
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": 5,
+                                "method": "tools/call",
+                                "params": {"name": "memory_connector_status", "arguments": {}},
+                            },
+                        )
+                        conn_a_data = json.loads(r_conn_a.json()["result"]["content"][0]["text"])
+                        if [c["id"] for c in conn_a_data.get("connectors", [])] != [conn_a]:
+                            failures.append(f"Step {step_idx} scoped connector list mismatch")
+
+                        r_conn_b = await client.post(
+                            "/mcp/team%3Aalpha",
+                            headers=hdrs,
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": 6,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "memory_connector_status",
+                                    "arguments": {"connector_id": conn_b},
+                                },
+                            },
+                        )
+                        if (
+                            not r_conn_b.json()["result"].get("isError")
+                            or scoped_alpha.api_key in r_conn_b.text
+                        ):
+                            failures.append(f"Step {step_idx} cross-space MCP connector leaked!")
+                            acl_leaks += 1
+            observations.append(
+                "mcp_v12_tools_check(space_mount_scoped_key) beta=403 alpha=15_tools isolated=OK"
+            )
+            return acl_leaks, erasure_residue
+
+        failures.append(f"Step {step_idx} unsupported mcp_v12 mode {mode!r}")
+        return acl_leaks, erasure_residue
+
+    if action == "console_v12_check":
+        mode = str(step.get("mode", "static_security_and_openapi"))
+        if mode == "static_security_and_openapi":
+            static_dir = _REPO_ROOT / "src" / "memohub" / "console" / "static"
+            openapi_path = _REPO_ROOT / "docs" / "openapi.json"
+            html_text = (static_dir / "index.html").read_text(encoding="utf-8")
+            css_text = (static_dir / "console.css").read_text(encoding="utf-8")
+            js_text = (static_dir / "console.js").read_text(encoding="utf-8")
+            openapi_paths = set(
+                json.loads(openapi_path.read_text(encoding="utf-8"))["paths"].keys()
+            )
+
+            for marker in (
+                'id="panel-attachments"',
+                'id="panel-connectors"',
+                'data-tab="attachments"',
+                'data-tab="connectors"',
+            ):
+                if marker not in html_text:
+                    failures.append(f"Step {step_idx} console HTML missing {marker}")
+
+            referenced_v1 = set(re.findall(r'"(/v1/[^"]+)"', js_text))
+            missing_openapi = referenced_v1 - openapi_paths
+            if missing_openapi:
+                failures.append(
+                    f"Step {step_idx} console.js unknown OpenAPI paths: {missing_openapi}"
+                )
+            if not _EXPECTED_V12_CONSOLE_ROUTES.issubset(referenced_v1):
+                failures.append(
+                    f"Step {step_idx} console.js missing v1.2 routes: "
+                    f"{_EXPECTED_V12_CONSOLE_ROUTES - referenced_v1}"
+                )
+
+            html_ids = set(re.findall(r'\bid="([^"]+)"', html_text))
+            js_ids = set(re.findall(r'\bbyId\("([^"]+)"\)', js_text))
+            if js_ids - html_ids:
+                failures.append(f"Step {step_idx} console.js missing DOM IDs: {js_ids - html_ids}")
+
+            for asset_name, txt in (
+                ("index.html", html_text),
+                ("console.css", css_text),
+                ("console.js", js_text),
+            ):
+                if re.search(r"https?://", txt, flags=re.IGNORECASE):
+                    failures.append(f"Step {step_idx} external URL found in {asset_name}")
+            if re.search(r"\son[a-z]+\s*=", html_text, flags=re.IGNORECASE):
+                failures.append(f"Step {step_idx} inline event handler found in index.html")
+            for forbidden in (
+                r"\.innerHTML\b",
+                r"\.outerHTML\b",
+                r"\binsertAdjacentHTML\b",
+                r"\bdocument\.write\b",
+                r"\beval\s*\(",
+                r"\bnew\s+Function\b",
+                r"\blocalStorage\b",
+            ):
+                if re.search(forbidden, js_text):
+                    failures.append(f"Step {step_idx} forbidden JS sink {forbidden}")
+            for req_js in (
+                "SAFE_RASTER_IMAGE_MIMES",
+                '"image/png"',
+                '"image/jpeg"',
+                '"image/webp"',
+                "attachmentPreviewSeq",
+                "connectorCursorSeq",
+                "new FileReader()",
+                "new FormData()",
+            ):
+                if req_js not in js_text:
+                    failures.append(f"Step {step_idx} console.js missing guard {req_js!r}")
+            if "image/svg+xml" in js_text:
+                failures.append(f"Step {step_idx} console.js must not allow image/svg+xml preview")
+            observations.append(
+                "console_v12_check(static_security_and_openapi) zero_cdn=OK zero_xss=OK openapi=OK"
+            )
+            return acl_leaks, erasure_residue
+
+        if mode == "live_asgi_lifecycle":
+            multimodal_state["vlm_text"] = "CONSOLE_BOARD_OK: MemoHub v1.2 panel 7 preview."
+            hdrs = _ctx_http_headers(ctx, bearer=engine.cfg.api_key or None)
+            async with _mounted_core_app(engine, use_real_auth=True) as core_app:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=core_app), base_url="http://memohub.local"
+                ) as client:
+                    page = await client.get("/console")
+                    embed = await client.get("/console?embed=1&theme=dark")
+                    page_csp = page.headers.get("content-security-policy", "")
+                    if (
+                        page.status_code != 200
+                        or "img-src 'self' data:" not in page_csp
+                        or 'id="panel-attachments"' not in page.text
+                        or 'id="panel-connectors"' not in page.text
+                    ):
+                        failures.append(f"Step {step_idx} /console CSP or Panel 7-8 check failed")
+                    if (
+                        embed.status_code != 200
+                        or "frame-ancestors 'self'"
+                        not in embed.headers.get("content-security-policy", "")
+                    ):
+                        failures.append(f"Step {step_idx} /console?embed=1 CSP check failed")
+
+                    r_svg = await client.post(
+                        f"/v1/spaces/{quote(space_id, safe='')}/attachments",
+                        headers=hdrs,
+                        files={"file": ("xss.svg", _EVAL_XSS_SVG, "image/svg+xml")},
+                        data={"visibility": "private", "parse_mode": "sync"},
+                    )
+                    if r_svg.status_code != 422:
+                        failures.append(
+                            f"Step {step_idx} SVG upload HTTP {r_svg.status_code}, expected 422"
+                        )
+
+                    r_up = await client.post(
+                        f"/v1/spaces/{quote(space_id, safe='')}/attachments",
+                        headers=hdrs,
+                        files={"file": ("board.png", _EVAL_VALID_PNG, "image/png")},
+                        data={"visibility": "private", "parse_mode": "sync"},
+                    )
+                    att_id = r_up.json()["attachment"]["id"]
+                    r_raw = await client.get(f"/v1/attachments/{att_id}/content", headers=hdrs)
+                    r_rep = await client.post(
+                        f"/v1/attachments/{att_id}:reparse",
+                        headers=hdrs,
+                        json={"parse_mode": "sync"},
+                    )
+                    r_del_a = await client.delete(f"/v1/attachments/{att_id}", headers=hdrs)
+                    if (
+                        r_raw.status_code != 200
+                        or r_raw.content != _EVAL_VALID_PNG
+                        or r_raw.headers.get("x-content-type-options") != "nosniff"
+                        or r_rep.status_code != 200
+                        or r_del_a.status_code != 200
+                    ):
+                        failures.append(f"Step {step_idx} Panel 7 ASGI lifecycle failed")
+
+                    r_c = await client.post(
+                        f"/v1/spaces/{quote(space_id, safe='')}/connectors",
+                        headers=hdrs,
+                        json={
+                            "kind": "github",
+                            "name": "console-gh",
+                            "visibility": "private",
+                            "credential_ref": "env:GITHUB_TOKEN",
+                        },
+                    )
+                    conn_id = r_c.json()["id"]
+                    r_ret = await client.post(
+                        f"/v1/spaces/{quote(space_id, safe='')}/retain",
+                        headers=hdrs,
+                        json={
+                            "content": "# Runbook\nConsole panel 8 tombstone test.",
+                            "visibility": "private",
+                            "task_type": "rag_only",
+                        },
+                    )
+                    res_id = r_ret.json()["resource_id"]
+                    await client.put(
+                        f"/v1/connectors/{conn_id}/cursors",
+                        headers=hdrs,
+                        json={
+                            "external_id": "github:doc:runbook.md",
+                            "content_sha256": "b" * 64,
+                            "resource_id": res_id,
+                        },
+                    )
+                    r_tb = await client.post(
+                        f"/v1/connectors/{conn_id}:tombstone",
+                        headers=hdrs,
+                        json={"external_ids": ["github:doc:runbook.md"], "reason": "console_eval"},
+                    )
+                    r_dc = await client.delete(f"/v1/connectors/{conn_id}", headers=hdrs)
+                    if (
+                        r_tb.status_code != 200
+                        or r_tb.json().get("deleted_resources") != 1
+                        or r_dc.status_code != 200
+                    ):
+                        failures.append(f"Step {step_idx} Panel 8 ASGI lifecycle failed")
+            observations.append(
+                "console_v12_check(live_asgi_lifecycle) csp=OK svg=422 panel7=OK panel8=OK"
+            )
+            return acl_leaks, erasure_residue
+
+        failures.append(f"Step {step_idx} unsupported console_v12 mode {mode!r}")
+        return acl_leaks, erasure_residue
+
+    if action == "cli_sync_and_doctor_check":
+        from memohub.cli import build_parser, collect_doctor_report
+        from memohub.cli import main as cli_main
+
+        mode = str(step.get("mode", "sync_cli"))
+        if mode == "sync_cli":
+            parser = build_parser()
+            p_sync = parser.parse_args(
+                [
+                    "sync",
+                    "--provider",
+                    "github",
+                    "--owner",
+                    "acme",
+                    "--repo",
+                    "memohub",
+                    "--space",
+                    "team:eng",
+                    "--token-env",
+                    "env:MY_GH_TOKEN",
+                    "--no-include-prs",
+                    "--json",
+                ]
+            )
+            p_watch = parser.parse_args(["watch", "./docs", "--space", "team:eng", "--once"])
+            p_git = parser.parse_args(
+                ["ingest-git", ".", "--space", "team:eng", "--max-commits", "10"]
+            )
+            if (
+                p_sync.command != "sync"
+                or p_sync.include_prs is not False
+                or p_watch.command != "watch"
+                or p_git.command != "ingest-git"
+            ):
+                failures.append(f"Step {step_idx} CLI subcommand parse mismatch")
+
+            def _run_cli_captured(cli_argv: list[str]) -> tuple[int, str, str]:
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    code = cli_main(cli_argv)
+                return code, out_buf.getvalue(), err_buf.getvalue()
+
+            raw_secret = "ghp_cliEvalPlaintextSecretNeverEcho999"
+            missing_env = "MEMOHUB_EVAL_DEFINITELY_MISSING_TOK"
+            prev_missing = os.environ.pop(missing_env, None)
+            try:
+                for label, argv, exp_sub in (
+                    ("missing_owner", ["sync", "--provider", "github"], "--owner"),
+                    (
+                        "plaintext_token",
+                        [
+                            "sync",
+                            "--provider",
+                            "github",
+                            "--owner",
+                            "acme",
+                            "--repo",
+                            "memohub",
+                            "--token-env",
+                            raw_secret,
+                        ],
+                        "env:<ENV_VAR_NAME>",
+                    ),
+                    (
+                        "missing_env",
+                        [
+                            "sync",
+                            "--provider",
+                            "github",
+                            "--owner",
+                            "acme",
+                            "--repo",
+                            "memohub",
+                            "--token-env",
+                            f"env:{missing_env}",
+                        ],
+                        missing_env,
+                    ),
+                    ("feishu_missing_target", ["sync", "--provider", "feishu"], "folder_token"),
+                    (
+                        "bad_max_items",
+                        [
+                            "sync",
+                            "--provider",
+                            "github",
+                            "--owner",
+                            "acme",
+                            "--repo",
+                            "memohub",
+                            "--max-items",
+                            "0",
+                        ],
+                        "max-items",
+                    ),
+                ):
+                    rc, out_text, err_text = await asyncio.to_thread(_run_cli_captured, argv)
+                    if rc != 2 or exp_sub not in err_text:
+                        failures.append(
+                            f"Step {step_idx} CLI {label} rc={rc} err={err_text[:120]}"
+                        )
+                    if raw_secret in err_text or raw_secret in out_text:
+                        failures.append(f"Step {step_idx} CLI echoed raw plaintext token!")
+                        acl_leaks += 1
+            finally:
+                if prev_missing is not None:
+                    os.environ[missing_env] = prev_missing
+            observations.append(
+                "cli_sync_and_doctor_check(sync_cli) parser=OK validations=5 zero_secret_echo=OK"
+            )
+            return acl_leaks, erasure_residue
+
+        if mode == "doctor_multimodal":
+            s_vlm = "sk-eval-vlm-secret-999"
+            s_mineru = "mineru-eval-jwt-888"
+            s_asr = "asr-eval-token-777"
+            doc_cfg = Settings(
+                _env_file=None,
+                vlm_base_url="https://vlm.example.test/v1",
+                vlm_api_key=s_vlm,
+                vlm_model="qwen-vl-max-latest",
+                mineru_mode="cloud_v4",
+                mineru_base_url="https://mineru.example.test/api/v4",
+                mineru_api_key=s_mineru,
+                asr_mode="openai",
+                asr_base_url="https://asr.example.test/v1",
+                asr_api_key=s_asr,
+                asr_model="whisper-1",
+            )
+            rep = collect_doctor_report(doc_cfg)
+            if not (
+                rep.get("vlm_configured") is True
+                and rep.get("mineru_configured") is True
+                and rep.get("mineru_mode") == "cloud_v4"
+                and rep.get("asr_configured") is True
+                and rep.get("asr_mode") == "openai"
+                and isinstance(rep.get("ffmpeg_available"), bool)
+                and int(rep.get("attachment_max_bytes", 0)) > 0
+            ):
+                failures.append(f"Step {step_idx} doctor multimodal flags incomplete: {rep}")
+            serialized = json.dumps(rep, ensure_ascii=False)
+            for secret_val in (s_vlm, s_mineru, s_asr):
+                if secret_val in serialized:
+                    failures.append(f"Step {step_idx} doctor leaked plaintext parser secret!")
+                    acl_leaks += 1
+            observations.append(
+                "cli_sync_and_doctor_check(doctor_multimodal) flags=OK zero_secret_leak=OK"
+            )
+            return acl_leaks, erasure_residue
+
+        failures.append(f"Step {step_idx} unsupported cli_sync_and_doctor mode {mode!r}")
+        return acl_leaks, erasure_residue
+
+    failures.append(f"Step {step_idx}: unsupported v12 action {action!r}")
+    return acl_leaks, erasure_residue
+
+
 async def _execute_case(
     case: dict[str, Any],
     *,
@@ -4571,8 +7768,11 @@ async def _execute_case(
     rerank_base_url_cfg = str(case.get("rerank_base_url", "https://rerank.example/v1"))
     rerank_model_cfg = str(case.get("rerank_model", "BAAI/bge-reranker-v2-m3"))
     enable_archive_cfg = bool(case.get("enable_archive", False))
+    enable_kms_cfg = bool(case.get("enable_kms", enable_archive_cfg))
+    enable_multimodal_cfg = bool(case.get("enable_multimodal", False))
+    attachment_max_bytes_cfg = int(case.get("attachment_max_bytes", 25 * 1024 * 1024))
     kms_master_key_cfg = str(
-        case.get("kms_master_key", _EVAL_MASTER_KEY_HEX if enable_archive_cfg else "")
+        case.get("kms_master_key", _EVAL_MASTER_KEY_HEX if enable_kms_cfg else "")
     )
     erasure_cert_signing_key_cfg = str(case.get("erasure_cert_signing_key", ""))
     model_pricing_json_cfg = str(case.get("model_pricing_json", ""))
@@ -4582,6 +7782,40 @@ async def _execute_case(
     embed_dim = base_cfg.embedding_dim if live else _OFFLINE_EMBED_DIM
     db_path = case_dir / "memohub.db"
     export_dir = case_dir / "markdown_view"
+    attachment_dir = case_dir / "attachments"
+
+    multimodal_kwargs: dict[str, Any] = {}
+    if enable_multimodal_cfg and not live:
+        multimodal_kwargs = {
+            "vlm_base_url": "https://vlm.eval.test/v1",
+            "vlm_api_key": "eval-vlm-key",
+            "vlm_model": "qwen-vl-max-latest",
+            "mineru_mode": "cloud_v4",
+            "mineru_base_url": "https://mineru.eval.test/api/v4",
+            "mineru_api_key": "eval-mineru-key",
+            "mineru_poll_interval_s": 0.001,
+            "asr_mode": "openai",
+            "asr_base_url": "https://asr.eval.test/v1",
+            "asr_api_key": "eval-asr-key",
+            "asr_model": "whisper-1",
+        }
+    elif enable_multimodal_cfg and live:
+        multimodal_kwargs = {
+            "vlm_base_url": base_cfg.vlm_base_url,
+            "vlm_api_key": base_cfg.vlm_api_key,
+            "vlm_model": base_cfg.vlm_model,
+            "vlm_timeout_s": base_cfg.vlm_timeout_s,
+            "mineru_mode": base_cfg.mineru_mode,
+            "mineru_base_url": base_cfg.mineru_base_url,
+            "mineru_api_key": base_cfg.mineru_api_key,
+            "mineru_poll_interval_s": base_cfg.mineru_poll_interval_s,
+            "mineru_timeout_s": base_cfg.mineru_timeout_s,
+            "asr_mode": base_cfg.asr_mode,
+            "asr_base_url": base_cfg.asr_base_url,
+            "asr_api_key": base_cfg.asr_api_key,
+            "asr_model": base_cfg.asr_model,
+            "asr_timeout_s": base_cfg.asr_timeout_s,
+        }
 
     cfg = Settings(
         _env_file=None,
@@ -4589,6 +7823,8 @@ async def _execute_case(
         api_key=case_api_key,
         sqlite_path=str(db_path),
         md_export_dir=str(export_dir),
+        attachment_dir=str(attachment_dir),
+        attachment_max_bytes=attachment_max_bytes_cfg,
         enable_md_projection=enable_md,
         embedding_dim=embed_dim,
         llm_base_url=base_cfg.llm_base_url,
@@ -4616,6 +7852,7 @@ async def _execute_case(
         kms_master_key=kms_master_key_cfg,
         erasure_cert_signing_key=erasure_cert_signing_key_cfg,
         model_pricing_json=model_pricing_json_cfg,
+        **multimodal_kwargs,
     )
     repo = SqliteRepository(str(db_path), embedding_dim=embed_dim)
     spy_counts: dict[str, int] = {"profile_db": 0, "quota_db": 0}
@@ -4644,7 +7881,31 @@ async def _execute_case(
     )
     kms_provider = (
         LocalMasterKeyProvider(kms_master_key_cfg, kek_id=cfg.kms_key_id)
-        if enable_archive_cfg
+        if enable_kms_cfg
+        else None
+    )
+    attachment_store = None
+    if enable_multimodal_cfg:
+        if case_mode == "team" and inmem_archive is not None and kms_provider is not None:
+            attachment_store = S3AttachmentBlobStore(
+                archive=inmem_archive, repo=repo, kms=kms_provider
+            )
+        else:
+            attachment_store = LocalAttachmentBlobStore(
+                attachment_dir, repo=repo if kms_provider else None, kms=kms_provider
+            )
+    multimodal_state: dict[str, Any] = {
+        "vlm_text": "Default VLM eval transcription.",
+        "mineru_markdown": "# Default MinerU Eval\n\nParsed PDF section.",
+        "asr_segments": [
+            {"start": 0.0, "end": 10.0, "text": "MemoHub eval audio segment one."},
+            {"start": 65.0, "end": 75.0, "text": "MemoHub eval audio segment two."},
+        ],
+        "calls": {},
+    }
+    parser_registry = (
+        ParserRegistry(cfg=cfg, transport=_build_eval_multimodal_transport(multimodal_state))
+        if enable_multimodal_cfg and not live
         else None
     )
 
@@ -4663,6 +7924,8 @@ async def _execute_case(
         lock=lock,
         kms=kms_provider,
         archive=inmem_archive,
+        attachment_store=attachment_store,
+        parser_registry=parser_registry,
     )
 
     failures: list[str] = []
@@ -4675,6 +7938,8 @@ async def _execute_case(
     saved_sources: dict[str, str] = {}
     saved_reviews: dict[str, str] = {}
     saved_erasure_requests: dict[str, str] = {}
+    saved_attachments: dict[str, dict[str, Any]] = {}
+    saved_blobs: dict[str, bytes] = {}
 
     current_step_idx = 0
     current_action = "setup"
@@ -6491,10 +9756,19 @@ async def _execute_case(
                         res_details.append(
                             f"Leftover hot-cache keys for {subject_id}: {cached_cnt}"
                         )
+                if bool(step.get("check_attachment_blobs_zero", False)):
+                    att_blob_cnt = await engine._get_attachment_store().count_subject_blobs(
+                        tenant_id, subject_id
+                    )
+                    if att_blob_cnt > 0:
+                        res_cnt += att_blob_cnt
+                        res_details.append(
+                            f"Leftover physical attachment blobs for {subject_id}: {att_blob_cnt}"
+                        )
                 erasure_residue += res_cnt
                 failures.extend(f"Step {step_idx}: {d}" for d in res_details)
                 observations.append(
-                    f"verify_erasure_zero_residue(13 tables + md) residue={res_cnt}"
+                    f"verify_erasure_zero_residue(25 tables + md) residue={res_cnt}"
                 )
 
             elif action in _V10_ENTERPRISE_ACTIONS:
@@ -6532,6 +9806,28 @@ async def _execute_case(
                     saved_ids=saved_ids,
                     saved_sources=saved_sources,
                     saved_erasure_requests=saved_erasure_requests,
+                    failures=failures,
+                    observations=observations,
+                )
+                acl_leakage += step_acl
+                erasure_residue += step_res
+
+            elif action in _V12_ACTIONS:
+                step_acl, step_res = await _execute_v12_step(
+                    action=action,
+                    engine=engine,
+                    repo=repo,
+                    router=router,
+                    inmem_archive=inmem_archive,
+                    kms_provider=kms_provider,
+                    multimodal_state=multimodal_state,
+                    case_dir=case_dir,
+                    ctx=ctx,
+                    space_id=space_id,
+                    step=step,
+                    step_idx=step_idx,
+                    saved_attachments=saved_attachments,
+                    saved_blobs=saved_blobs,
                     failures=failures,
                     observations=observations,
                 )
@@ -6662,9 +9958,10 @@ async def run_benchmark(
     finally:
         httpx_logger.setLevel(prev_httpx_level)
         if temp_ctx is not None:
+            _rmtree_force(run_root)
             temp_ctx.cleanup()
         elif run_root.exists():
-            shutil.rmtree(run_root, ignore_errors=False)
+            _rmtree_force(run_root)
 
     judge_enabled = bool(judge)
     judge_model: str | None = None
@@ -6777,6 +10074,9 @@ async def run_benchmark(
 
 def render_eval_markdown(summary: EvalSummary) -> str:
     """Render a UTF-8 Markdown benchmark report from an EvalSummary."""
+    has_v12_categories = any(
+        cat.startswith(("Q21_", "Q22_", "Q23_", "Q24_")) for cat in summary.category_breakdown
+    )
     has_v11_categories = any(
         cat.startswith(("Q17_", "Q18_", "Q19_", "Q20_")) for cat in summary.category_breakdown
     )
@@ -6790,15 +10090,27 @@ def render_eval_markdown(summary: EvalSummary) -> str:
         cat.startswith(("Q6_", "Q7_", "Q8_")) for cat in summary.category_breakdown
     )
     suite_label = (
-        "Q1–Q20"
-        if has_v11_categories
+        "Q1–Q24"
+        if has_v12_categories
         else (
-            "Q1–Q16"
-            if has_v10_categories
-            else ("Q1–Q12" if has_v03_categories else ("Q1–Q8" if has_v02_categories else "Q1–Q5"))
+            "Q1–Q20"
+            if has_v11_categories
+            else (
+                "Q1–Q16"
+                if has_v10_categories
+                else (
+                    "Q1–Q12"
+                    if has_v03_categories
+                    else ("Q1–Q8" if has_v02_categories else "Q1–Q5")
+                )
+            )
         )
     )
-    erasure_table_label = "22 Tables + MD" if has_v11_categories else "13 Tables + MD"
+    erasure_table_label = (
+        "25 Tables + MD"
+        if has_v12_categories
+        else ("22 Tables + MD" if has_v11_categories else "13 Tables + MD")
+    )
 
     verdict = "PASS" if summary.gates_passed else "FAIL"
     pass_pct = f"{summary.pass_rate * 100:.1f}%"

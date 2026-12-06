@@ -449,6 +449,36 @@ def _sanitize_task_id(task_id: str, *, label: str) -> str:
     return quote(clean, safe="-._~")
 
 
+def _is_non_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        if _is_non_public_ip(ip_obj.ipv4_mapped):
+            return True
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+        or not ip_obj.is_global
+    )
+
+
+def _looks_like_obfuscated_ip(hostname: str) -> bool:
+    """Detect decimal/hex/octal/short-form IPv4 literals (e.g. 127.1, 0177.0.0.1, 2130706433)."""
+    labels = hostname.split(".")
+    last = labels[-1]
+    if last.isdigit():
+        return True
+    if last.startswith(("0x", "0X")):
+        try:
+            int(last, 16)
+            return True
+        except ValueError:
+            return False
+    return False
+
+
 def _validate_remote_download_url(
     url: str, *, allowed_base_url: str, label: str
 ) -> str:
@@ -487,16 +517,14 @@ def _validate_remote_download_url(
         ip_obj = ipaddress.ip_address(hostname)
     except ValueError:
         ip_obj = None
-    if ip_obj is not None and (
-        ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-        or ip_obj.is_unspecified
-    ):
+    if ip_obj is not None:
+        if _is_non_public_ip(ip_obj):
+            raise UpstreamParserError(
+                f"{label} download URL targets a disallowed non-public IP address."
+            )
+    elif _looks_like_obfuscated_ip(hostname):
         raise UpstreamParserError(
-            f"{label} download URL targets a disallowed non-public IP address."
+            f"{label} download URL targets a disallowed obfuscated IP literal."
         )
     return raw
 
@@ -539,8 +567,9 @@ async def _bounded_get_response(
     except UpstreamParserError:
         raise
     except httpx.HTTPError as exc:
+        detail = _redact_secret(str(exc), api_key) or type(exc).__name__
         raise UpstreamParserError(
-            f"{label} download transport error: {_redact_secret(str(exc), api_key)}"
+            f"{label} download transport error ({type(exc).__name__}): {detail}"
         ) from None
 
 
@@ -926,6 +955,37 @@ class MinerUClient:
         media_type: str,
     ) -> ParsedAttachmentResult:
         headers = {"Authorization": f"Bearer {api_key}"}
+
+        # Real MinerU Cloud v4 local-file flow: POST /file-urls/batch -> presigned PUT ->
+        # poll GET /extract-results/batch/{batch_id}. Falls back to /extract/task on 404/405.
+        batch_url = f"{base_url}/file-urls/batch"
+        batch_payload: dict[str, Any] = {
+            "enable_formula": True,
+            "enable_table": True,
+            "files": [{"name": filename, "is_ocr": True}],
+        }
+        try:
+            batch_resp = await client.post(batch_url, headers=headers, json=batch_payload)
+        except httpx.HTTPError as exc:
+            raise UpstreamParserError(
+                f"MinerU cloud_v4 batch submit transport error: "
+                f"{_redact_secret(str(exc), api_key)}"
+            ) from None
+
+        if batch_resp.status_code not in {404, 405}:
+            return await self._finish_cloud_v4_batch(
+                client,
+                batch_resp=batch_resp,
+                headers=headers,
+                base_url=base_url,
+                api_key=api_key,
+                timeout_s=timeout_s,
+                poll_interval_s=poll_interval_s,
+                filename=filename,
+                content=content,
+                media_type=media_type,
+            )
+
         submit_url = f"{base_url}/extract/task"
         submit_payload: dict[str, Any] = {
             "filename": filename,
@@ -1049,6 +1109,186 @@ class MinerUClient:
                 "filename": filename,
                 "mode": "cloud_v4",
                 "task_id": task_id,
+                "polls": poll_count,
+            },
+        )
+
+    async def _finish_cloud_v4_batch(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        batch_resp: httpx.Response,
+        headers: dict[str, str],
+        base_url: str,
+        api_key: str,
+        timeout_s: float,
+        poll_interval_s: float,
+        filename: str,
+        content: bytes,
+        media_type: str,
+    ) -> ParsedAttachmentResult:
+        try:
+            batch_resp.raise_for_status()
+            batch_body = batch_resp.json()
+        except httpx.HTTPStatusError as exc:
+            detail = _redact_secret(
+                f"HTTP {exc.response.status_code}: {exc.response.text[:300]}", api_key
+            )
+            raise UpstreamParserError(f"MinerU cloud_v4 batch submit failed ({detail})") from None
+        except ValueError as exc:
+            raise UpstreamParserError(
+                f"MinerU cloud_v4 batch submit returned invalid JSON: "
+                f"{_redact_secret(str(exc), api_key)}"
+            ) from None
+
+        if not isinstance(batch_body, dict):
+            raise UpstreamParserError("MinerU cloud_v4 batch response must be a JSON object.")
+        batch_code = batch_body.get("code")
+        if batch_code is not None and (isinstance(batch_code, bool) or batch_code != 0):
+            err_msg = _redact_secret(str(batch_body.get("msg") or batch_code), api_key)
+            raise UpstreamParserError(f"MinerU cloud_v4 batch rejected: {err_msg}")
+
+        data = batch_body.get("data") if isinstance(batch_body.get("data"), dict) else batch_body
+        batch_id = data.get("batch_id")
+        file_urls = data.get("file_urls")
+        if (
+            not isinstance(batch_id, str)
+            or not batch_id.strip()
+            or not isinstance(file_urls, list)
+            or not file_urls
+            or not isinstance(file_urls[0], str)
+            or not file_urls[0].strip()
+        ):
+            raise UpstreamParserError(
+                "MinerU cloud_v4 batch response missing 'batch_id' or 'file_urls'."
+            )
+        safe_batch_id = _sanitize_task_id(batch_id, label="MinerU cloud_v4 batch")
+        batch_id = batch_id.strip()
+        upload_url = _validate_remote_download_url(
+            file_urls[0].strip(), allowed_base_url=base_url, label="MinerU upload"
+        )
+
+        # Upload raw PDF bytes directly to presigned URL without Authorization header.
+        try:
+            put_resp = await client.put(upload_url, content=content)
+            put_resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            detail = _redact_secret(
+                f"HTTP {exc.response.status_code}: {exc.response.text[:300]}", api_key
+            )
+            raise UpstreamParserError(f"MinerU cloud_v4 upload PUT failed ({detail})") from None
+        except httpx.HTTPError as exc:
+            parsed_upload = urlsplit(upload_url)
+            safe_target = f"{parsed_upload.scheme}://{parsed_upload.netloc}{parsed_upload.path}"
+            raise UpstreamParserError(
+                f"MinerU cloud_v4 upload PUT transport error ({safe_target}): "
+                f"{type(exc).__name__}"
+            ) from None
+
+        deadline = time.monotonic() + timeout_s
+        poll_url = f"{base_url}/extract-results/batch/{safe_batch_id}"
+        poll_count = 0
+        final_body: dict[str, Any] = batch_body
+        markdown_text: str | None = None
+
+        while True:
+            poll_count += 1
+            try:
+                poll_resp = await client.get(poll_url, headers=headers)
+                poll_resp.raise_for_status()
+                poll_body = poll_resp.json()
+            except httpx.HTTPStatusError as exc:
+                detail = _redact_secret(
+                    f"HTTP {exc.response.status_code}: {exc.response.text[:300]}", api_key
+                )
+                raise UpstreamParserError(f"MinerU cloud_v4 batch poll failed ({detail})") from None
+            except httpx.HTTPError as exc:
+                raise UpstreamParserError(
+                    f"MinerU cloud_v4 batch poll transport error: "
+                    f"{_redact_secret(str(exc), api_key)}"
+                ) from None
+            except ValueError as exc:
+                raise UpstreamParserError(
+                    f"MinerU cloud_v4 batch poll returned invalid JSON: "
+                    f"{_redact_secret(str(exc), api_key)}"
+                ) from None
+
+            if not isinstance(poll_body, dict):
+                raise UpstreamParserError("MinerU cloud_v4 batch poll response must be JSON.")
+            poll_code = poll_body.get("code")
+            if poll_code is not None and (isinstance(poll_code, bool) or poll_code != 0):
+                err_msg = _redact_secret(
+                    str(poll_body.get("msg") or poll_body.get("error") or poll_code), api_key
+                )
+                raise UpstreamParserError(
+                    f"MinerU cloud_v4 batch {batch_id} poll rejected: {err_msg}"
+                )
+            final_body = poll_body
+            poll_data = (
+                poll_body.get("data") if isinstance(poll_body.get("data"), dict) else poll_body
+            )
+            extract_list = poll_data.get("extract_result")
+            entry = (
+                extract_list[0]
+                if isinstance(extract_list, list)
+                and extract_list
+                and isinstance(extract_list[0], dict)
+                else poll_data
+            )
+            state = str(entry.get("state") or entry.get("status") or "").strip().lower()
+
+            if state in {"done", "completed", "succeeded", "success"}:
+                markdown_text = self._extract_inline_markdown(entry)
+                if markdown_text is None:
+                    result_url = (
+                        entry.get("markdown_url")
+                        or entry.get("full_md_url")
+                        or entry.get("full_zip_url")
+                        or entry.get("result_url")
+                    )
+                    if not isinstance(result_url, str) or not result_url.strip():
+                        raise UpstreamParserError(
+                            f"MinerU cloud_v4 batch {batch_id} completed without markdown or URL."
+                        )
+                    markdown_text = await self._fetch_markdown_url(
+                        client,
+                        result_url.strip(),
+                        api_key=api_key,
+                        allowed_base_url=base_url,
+                    )
+                break
+
+            if state in {"failed", "error", "cancelled", "canceled"}:
+                err_msg = _redact_secret(
+                    str(entry.get("err_msg") or entry.get("error") or state), api_key
+                )
+                raise UpstreamParserError(f"MinerU cloud_v4 batch {batch_id} failed: {err_msg}")
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise UpstreamParserError(
+                    f"MinerU cloud_v4 batch {batch_id} timed out after {timeout_s}s."
+                )
+            await asyncio.sleep(min(poll_interval_s, remaining))
+
+        prompt_tokens, completion_tokens = self._emit_usage_if_present(
+            final_body, model_name="mineru-cloud_v4"
+        )
+        assert markdown_text is not None
+        return ParsedAttachmentResult(
+            text=markdown_text,
+            summary_l0=_build_summary_l0(markdown_text, fallback=filename),
+            parser_provider="mineru:cloud_v4",
+            media_type=media_type,
+            modality=AttachmentModality.DOCUMENT,
+            usage_operation=UsageOperation.PARSE,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            model_name="mineru-cloud_v4",
+            metadata={
+                "filename": filename,
+                "mode": "cloud_v4",
+                "batch_id": batch_id,
                 "polls": poll_count,
             },
         )
@@ -1363,6 +1603,18 @@ class AsrClient:
                 files={"file": (audio_filename, audio_bytes, audio_media_type)},
                 data=form_data,
             )
+            if (
+                resp.status_code in {400, 422}
+                and "response_format" in resp.text.lower()
+                and form_data.get("response_format") == "verbose_json"
+            ):
+                fallback_data = {**form_data, "response_format": "json"}
+                resp = await client.post(
+                    url,
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    files={"file": (audio_filename, audio_bytes, audio_media_type)},
+                    data=fallback_data,
+                )
             resp.raise_for_status()
             body = resp.json()
         except httpx.HTTPStatusError as exc:

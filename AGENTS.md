@@ -23,22 +23,27 @@ MemoHub 是面向 **多 Harness × 个人日常 × 团队协作 × 企业 Agent 
 4. **「1 厚内核 + 3 薄壳（含第 4 Web 治理薄壳）」分层边界**
    - 厚内核：`src/memohub/core/` + `src/memohub/storage/` + `src/memohub/models.py`。
    - 通用薄壳：`src/memohub/mcp_server/` + `packages/agent-plugin/`（Agent Plugins 1.0）。
-   - 体验薄壳：`plugins/claude-code/`（`SessionStart / UserPromptSubmit / Stop`，严格 Fail-Open，零额外 Tool Call）及多 Harness 原生薄壳（`plugins/cursor/`、`plugins/codex/`、`plugins/opencode/`、`src/memohub/adapters/`）。
-   - Infra 薄壳：`src/memohub/api/`（REST `/v1/*` + `/compat/mem0/v1/memories`）、`src/memohub/proxy/`（LLM Proxy）与 `src/memohub/console/`（FastAPI `/console` 零构建 Web 治理薄壳）。
-   - **硬禁区**：所有薄壳（Hook / MCP / SKILL / Proxy / Adapter / CLI / Web Console / REST 路由层）**严禁包含抽取、向量化、ACL 判断、分词或直接 SQL/DB 逻辑**，必须统一委派 `MemoHubEngine` 或纯 HTTP `/v1/*` API。
+   - 体验薄壳：`plugins/claude-code/`（`SessionStart / UserPromptSubmit / Stop`，严格 Fail-Open，零额外 Tool Call）及多 Harness 原生薄壳（`plugins/cursor/`、`plugins/codex/`、`plugins/opencode/`、`src/memohub/adapters/`、`src/memohub/connectors/` 纯 HTTP 同步连接器）。
+   - Infra 薄壳：`src/memohub/api/`（REST `/v1/*` + `/compat/mem0/v1/memories`）、`src/memohub/proxy/`（LLM Proxy）与 `src/memohub/console/`（FastAPI `/console` 零构建 8 面板 Web 治理薄壳）。
+   - **硬禁区**：所有薄壳（Hook / Connector / MCP / SKILL / Proxy / Adapter / CLI / Web Console / REST 路由层）**严禁包含抽取、向量化、ACL 判断、分词或直接 SQL/DB 逻辑**，必须统一委派 `MemoHubEngine` 或纯 HTTP `/v1/*` API。
 5. **DB 唯一真相源 + 透明可读投影**
    - 所有双时间轴（`valid_from/valid_to/recorded_at/expired_at/mentioned_at`）、四档 ACL、溯源（`memory_provenance`）、修订史（`memory_revisions`）与级联删除必须在 DB 事务中一致落库。
    - 通过 `mem://` 虚拟 URI 提供 L0/L1/L2 渐进读取；Personal 模式同步本地 `.md` 投影并支持校验回写；Team 模式严禁绕过 API 直接读写 `.md`。
 6. **协议合规红线**
    - 仅净室借鉴 `OpenViking` 虚拟目录分层理念，**严禁复制任何 AGPL 代码**。
    - 严禁引入 `memt-1.0`（PolyForm NC）任何代码。
-7. **版本范围红线（v0.1 / v0.2 / v0.3 / v1.0 / v1.1 已完成）**
+7. **版本范围红线（v0.1 / v0.2 / v0.3 / v1.0 / v1.1 / v1.2 已完成）**
    - **实线已完成（v0.1.0 – v1.0.0）**：双模存储、写入守卫、DB-backed `Per-User Buffer` 批抽 + MD5 去重 + UUID→整数映射、双时间轴 `as_of`、双层 User Profile 快路径、向量+中文 BM25 RRF 混合召回、`mem://` L0-L2 & MD 投影、四档 ACL/溯源/级联删除、MCP+Skill、Claude Code/Cursor/Codex/OpenCode 原生薄壳、`/compat/mem0`、结构化槽位 `memory_slot` + 业务事件适配器、团队审批流 `review_queue` + 一键撤回、轻量零代码 `LLM Proxy`、关系型 1–2 跳轻图 `entities` & `memory_links` + 可选云端 Rerank、同可见性桶 `L2_observation` + Dream 整理 + PG `FOR SHARE`、`Reflect` 逐层下钻问答、超长工具日志符号化卸载 `refs/*.md` + Mermaid 轻图视图、Redis 7 热缓存与分布式锁、KMS 信封加密 + S3/MinIO 密文冷归档、RTBF `dry_run` + DEK Crypto-Shredding + `HMAC-SHA256` 签名证书、四维配额与五类成本台账 + `/metrics` + Helm Chart、零构建 `/console` 第 4 薄壳与 128 题 `Q1–Q16` 基准。
    - **实线已完成（v1.1.0，M1–M4，22 张 PG `FORCE RLS` 表 / 86 个仓储方法 / 13 个 MCP 工具 / 59 路径 74 操作）**：
      - **M1（`v11-m1-rag-grep-and-recall-quality`）**：`task_type=rag_only` 资源切块与多标签、ACL 受控 `POST /v1/uri/grep`（含 ReDoS 防护）、零 LLM 意图与相对时间窗路由、`session_id` 去重与前缀差分、`memohub-bash` 跨平台虚拟文件 CLI、`memory_grep`。
      - **M2（`v11-m2-memory-evolution-and-mental-models`）**：混合双时间轴临时记忆过期、Dream 四动作演化 + `procedure` 轨道 + `:feedback` 调权、溯源级联撤回（`:invalidate` / `:forget`）、零 LLM 缓存心智模型（`/mental-models`）、实体别名与 `MEMOHUB_DECISION_MODEL_*`。
      - **M3（`v11-m3-compaction-console-ops-and-otel`）**：目标导向 `compact-context` + `memory_compact_context`、`/mcp/{space_id}` 挂载、空间级 API Key（`mh_sk_`）、人工编辑/回滚/批量重抽（+ `/console` 运维台）、S3 删除证明归档核验、零开销零 PII OTLP/Langfuse 追踪。
      - **M4（`v11-m4-benchmarks-diagnoser-and-release`）**：MIT MemoryBench 适配器（`eval-memorybench`）、四桶确定性失败归因诊断器（`eval --diagnose`）、160 题双语 `Q1–Q20` 默认基准、PyPI OIDC 发布流与 `v1.1.0` 发版验收。
+   - **实线已完成（v1.2.0，M1–M4，25 张 PG `FORCE RLS` 表 / 102 个仓储方法 / 15 个 MCP 工具 / 67 路径 87 操作 / 15 标签 / 8 面板 `/console` / 192 题 `Q1–Q24`）**：
+     - **M1（`v12-m1-multimodal-attachments`）**：纯 HTTP 可插拔多模态解析器（`VlmClient` / `MinerUClient` Cloud v4 & 自建 / `AsrClient` 零强制 `ffmpeg` / `MarkdownCodeParser`）、双模密文附件存储 `AttachmentBlobStore`（`./data/attachments` AES-256-GCM ↔ KMS 共享 DEK S3/MinIO）、`WriteGuard` 脱敏、`GET /v1/attachments/{id}/content`（篡改 `502`、毁钥 `410`）、`mem://.../attachments/` 与 25 表 RTBF 零残留。
+     - **M2（`v12-m2-local-watch-git-and-cloudevents`）**：100% 纯 HTTP 同步连接器薄壳（`src/memohub/connectors/` AST 强制 0 内核/DB 导入）、`memohub watch <dir>`（热监听、敏感文件硬排除、SHA-256 增量同步、编辑清理、删源 `:tombstone`）、`memohub ingest-git <repo>`（Git 提交与跟踪文件增量同步）、CloudEvents 1.0（`application/cloudevents+json`、HMAC 验签、同可见性桶 `LinkType.CAUSAL` 因果边）。
+     - **M3（`v12-m3-github-feishu-console-mcp`）**：`memohub sync --provider github|feishu`（GitHub Issues/PRs/Docs ETag 304 + 飞书 Drive/Wiki/Docx 内存 `tenant_access_token` 自动刷新、仅存 `env:<VAR>` 凭据引用）、第 14–15 个 MCP 工具（`memory_read_attachment` / `memory_connector_status`）与 `/console` 第 7–8 面板（`attachments` / `connectors`）。
+     - **M4（`v12-m4-benchmarks-live-showcase-release`）**：192 题双语 `Q1–Q24` 默认基准（`evals/q1_q24_benchmark.json`，兼容 160/128/96/64/40）、多模态 VLM/MinerU/ASR 与 MIT MemoryBench（`LongMemEval-S` & `LoCoMo`）真机全绿验收、26/26 OpenSpec 规范、双语展示页与 `v1.2.0` 发版验收。
 8. **同级只读参考库查阅原则**
    - 父目录 `..\` 下存放的参考源码库仅作只读参考，**必须按文件名/主题定点精准查阅，严禁全量递归扫描**，严禁修改父目录中任何非 `memohub` 文件。
 
@@ -116,10 +121,13 @@ memohub/
 │   ├── config.py                    # 双模配置 Settings
 │   ├── exceptions.py                # 领域异常（ConfigurationError / WriteBlockedError 等）
 │   ├── models.py                    # 核心领域模型
-│   ├── core/                        # 厚内核：guard / llm_router / buffer_worker / engine / uri_projector
-│   ├── storage/                     # StorageRepository + tokenizer + sqlite_repo + postgres_repo + migrations/
-│   ├── api/                         # 薄壳：FastAPI /v1/* + /compat/mem0/v1/*
-│   └── mcp_server/                  # 薄壳：FastMCP 工具转发
+│   ├── core/                        # 厚内核：guard / llm_router / buffer_worker / multimodal_parsers / attachment_store / engine / uri_projector
+│   ├── storage/                     # 102 方法 StorageRepository + tokenizer + sqlite_repo + postgres_repo + 001–012 migrations/
+│   ├── api/                         # 薄壳：FastAPI /v1/* + /compat/mem0/v1/* + /metrics（67 路径 / 87 操作）
+│   ├── console/                     # 第 4 薄壳：零构建 8 面板 Web 治理台（含 attachments / connectors）
+│   ├── connectors/                  # 薄壳：纯 HTTP 同步连接器（watch / git / github / feishu，AST 0 内核导入）
+│   ├── proxy/                       # 薄壳：零代码 OpenAI/Anthropic 透明 LLM Proxy
+│   └── mcp_server/                  # 薄壳：FastMCP 15 个纯 HTTP 工具转发（含 /mcp/{space_id}）
 ├── packages/agent-plugin/           # 薄壳：Agent Plugins 1.0（plugin.json + mcp.json + SKILL.md）
 ├── plugins/claude-code/             # 薄壳：Claude Code 原生 Hook（Fail-Open）
 └── tests/                           # 单元测试、契约测试、集成测试与可选 live/postgres 套件

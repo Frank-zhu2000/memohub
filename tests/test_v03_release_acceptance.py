@@ -178,6 +178,7 @@ def test_v03_ci_workflow_enforces_96_64_40_eval_gates_and_3_jobs() -> None:
         "Q1-Q12" in lint_job["name"]
         or "Q1-Q16" in lint_job["name"]
         or "Q1-Q20" in lint_job["name"]
+        or "Q1-Q24" in lint_job["name"]
     )
 
     run_commands = [str(step.get("run", "")) for step in lint_job.get("steps", [])]

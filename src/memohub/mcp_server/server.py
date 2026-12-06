@@ -86,6 +86,24 @@ def _encode_segment(val: str) -> str:
     return quote(val, safe="")
 
 
+def _validate_path_id(val: str, *, field_name: str) -> str:
+    """Reject path traversal, slashes, query/fragment delimiters, or control chars in IDs."""
+    cleaned = val.strip()
+    if (
+        not cleaned
+        or len(cleaned) > 256
+        or cleaned in {".", ".."}
+        or any(
+            ch in {"/", "\\", "?", "#"} or ch.isspace() or ord(ch) < 32 or ord(ch) == 127
+            for ch in cleaned
+        )
+    ):
+        raise MemoHubToolError(
+            f"Invalid {field_name}: must be a single path-safe identifier without slashes or '..'."
+        )
+    return cleaned
+
+
 def _build_headers(config: McpServerConfig) -> dict[str, str]:
     headers = {
         "X-Tenant-Id": config.tenant_id,
@@ -619,7 +637,7 @@ def create_mcp_server(
             )
 
         if attachment_id is not None and attachment_id.strip():
-            clean_id = attachment_id.strip()
+            clean_id = _validate_path_id(attachment_id, field_name="attachment_id")
             record = await _request_json(
                 client_factory,
                 cfg,
@@ -665,7 +683,7 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """Inspect one sync connector (with optional cursors) or list space sync connectors."""
         if connector_id is not None and connector_id.strip():
-            clean_id = connector_id.strip()
+            clean_id = _validate_path_id(connector_id, field_name="connector_id")
             conn_data = await _request_json(
                 client_factory,
                 cfg,
@@ -697,10 +715,11 @@ def create_mcp_server(
             }
 
         target_space = _resolve_space(space_id, cfg)
-        params: dict[str, Any] = {"limit": limit}
+        normalized_status = status.strip().lower() if status is not None and status.strip() else ""
+        fetch_limit = min(500, max(limit * 4, 200)) if normalized_status else limit
+        params: dict[str, Any] = {"limit": fetch_limit}
         if kind is not None and kind.strip():
             params["kind"] = kind.strip()
-        normalized_status = status.strip().lower() if status is not None and status.strip() else ""
         if normalized_status:
             params["status"] = normalized_status
         path = f"/v1/spaces/{_encode_segment(target_space)}/connectors"
@@ -713,7 +732,8 @@ def create_mcp_server(
                 or "status" not in conn
                 or str(conn.get("status") or "").lower() == normalized_status
             ]
-            return {**data, "connectors": filtered, "total": len(filtered)}
+            sliced = filtered[:limit] if limit > 0 else filtered
+            return {**data, "connectors": sliced, "total": len(filtered)}
         return data
 
     return server

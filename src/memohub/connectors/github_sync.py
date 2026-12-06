@@ -165,6 +165,12 @@ def _validate_base_url_syntax(raw_url: str, *, label: str) -> str:
         raise InvalidInputError(f"{label} api_base_url is missing a hostname.")
     if "%" in hostname:
         raise InvalidInputError(f"{label} api_base_url hostname must not contain zone IDs.")
+    try:
+        port = parts.port
+    except ValueError:
+        raise InvalidInputError(f"{label} api_base_url contains an invalid port.") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise InvalidInputError(f"{label} api_base_url port must be between 1 and 65535.")
     return cleaned.rstrip("/")
 
 
@@ -308,7 +314,7 @@ async def _bounded_upstream_request(
                 f"{label} transport error ({type(exc).__name__}) calling {method} {safe_path}",
                 secrets,
             )
-        ) from exc
+        ) from None
 
 
 def _parse_json_bytes(
@@ -321,14 +327,14 @@ def _parse_json_bytes(
 ) -> Any:
     try:
         return json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError):
         raise ConnectorHttpError(
             _redact_secrets(
                 f"{label} returned invalid JSON ({status_code}) for {context}",
                 secrets,
             ),
             status_code=status_code,
-        ) from exc
+        ) from None
 
 
 def _encode_rel_path(rel_path: str) -> str:

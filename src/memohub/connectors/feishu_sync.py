@@ -32,6 +32,9 @@ from memohub.models import ConnectorKind, Visibility
 _FEISHU_PAGE_SIZE: int = 50
 _MAX_PAGES: int = 50
 _SUPPORTED_DOC_TYPES: frozenset[str] = frozenset({"docx", "doc"})
+_FEISHU_INVALID_TOKEN_CODES: frozenset[int] = frozenset(
+    {99991661, 99991663, 99991664, 99991668, 99991671}
+)
 _FEISHU_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,256}\Z")
 _USER_AGENT = "MemoHub-Connector/1.2"
 
@@ -167,6 +170,14 @@ class FeishuSyncReport:
             "tombstoned": self.tombstoned,
             "errors": list(self.errors),
         }
+
+
+@dataclass(slots=True)
+class _FeishuAuthSession:
+    app_id: str
+    app_secret: str
+    token: str
+    secrets: list[str]
 
 
 @dataclass(slots=True)
@@ -330,59 +341,88 @@ class FeishuSyncConnector:
             self._cred_fingerprint = ""
         return token
 
+    def _invalidate_tenant_token(self) -> None:
+        self._tenant_access_token = None
+        self._tenant_token_expires_at = 0.0
+        self._cred_fingerprint = ""
+
     async def _feishu_get_data(
         self,
         path: str,
         *,
-        tenant_token: str,
-        secrets: tuple[str, ...],
+        auth: _FeishuAuthSession,
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         url = f"{self.config.api_base_url}{path}"
-        status, _headers, raw = await _bounded_upstream_request(
-            self._upstream,
-            "GET",
-            url,
-            headers={
-                "Authorization": f"Bearer {tenant_token}",
-                "User-Agent": _USER_AGENT,
-            },
-            params=params,
-            secrets=secrets,
-            label="Feishu",
-            max_bytes=self._max_response_bytes,
-        )
-        payload = _parse_json_bytes(
-            raw,
-            status_code=status,
-            label="Feishu",
-            context=path,
-            secrets=secrets,
-        )
-        if not isinstance(payload, dict):
-            raise ConnectorHttpError(
-                f"Feishu returned unexpected non-object JSON for {path}",
+        for attempt in range(2):
+            cur_token = auth.token
+            cur_secrets = tuple(auth.secrets)
+            try:
+                status, _headers, raw = await _bounded_upstream_request(
+                    self._upstream,
+                    "GET",
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {cur_token}",
+                        "User-Agent": _USER_AGENT,
+                    },
+                    params=params,
+                    secrets=cur_secrets,
+                    label="Feishu",
+                    max_bytes=self._max_response_bytes,
+                )
+            except ConnectorHttpError as exc:
+                if exc.status_code == 401 and attempt == 0:
+                    self._invalidate_tenant_token()
+                    refreshed = await self._obtain_tenant_access_token(
+                        auth.app_id, auth.app_secret
+                    )
+                    auth.token = refreshed
+                    if refreshed and refreshed not in auth.secrets:
+                        auth.secrets.append(refreshed)
+                    continue
+                raise
+
+            payload = _parse_json_bytes(
+                raw,
                 status_code=status,
+                label="Feishu",
+                context=path,
+                secrets=cur_secrets,
             )
-        code = payload.get("code")
-        if code != 0:
-            msg = str(payload.get("msg") or "unknown error")
-            raise ConnectorHttpError(
-                _redact_secrets(
-                    f"Feishu API error (code={code}) calling {path}: {msg}",
-                    secrets,
-                ),
-                status_code=status,
-            )
-        data = payload.get("data")
-        return data if isinstance(data, dict) else {}
+            if not isinstance(payload, dict):
+                raise ConnectorHttpError(
+                    f"Feishu returned unexpected non-object JSON for {path}",
+                    status_code=status,
+                )
+            code = payload.get("code")
+            if code != 0:
+                if isinstance(code, int) and code in _FEISHU_INVALID_TOKEN_CODES and attempt == 0:
+                    self._invalidate_tenant_token()
+                    refreshed = await self._obtain_tenant_access_token(
+                        auth.app_id, auth.app_secret
+                    )
+                    auth.token = refreshed
+                    if refreshed and refreshed not in auth.secrets:
+                        auth.secrets.append(refreshed)
+                    continue
+                msg = str(payload.get("msg") or "unknown error")
+                raise ConnectorHttpError(
+                    _redact_secrets(
+                        f"Feishu API error (code={code}) calling {path}: {msg}",
+                        cur_secrets,
+                    ),
+                    status_code=status,
+                )
+            data = payload.get("data")
+            return data if isinstance(data, dict) else {}
+        raise ConnectorHttpError(f"Feishu request failed after token refresh for {path}")
 
     async def _list_drive_docs(
         self,
         folder_token: str,
         *,
-        tenant_token: str,
-        secrets: tuple[str, ...],
+        auth: _FeishuAuthSession,
         remaining_budget: int,
     ) -> tuple[list[_FeishuDocCandidate], bool]:
         """List Drive folder docx/doc items; returns (candidates, listing_complete)."""
@@ -400,8 +440,7 @@ class FeishuSyncConnector:
                 params["page_token"] = page_token
             data = await self._feishu_get_data(
                 "/open-apis/drive/v1/files",
-                tenant_token=tenant_token,
-                secrets=secrets,
+                auth=auth,
                 params=params,
             )
             files = data.get("files")
@@ -437,7 +476,10 @@ class FeishuSyncConnector:
                 )
 
             pages += 1
-            if not has_more or not next_token:
+            if not has_more:
+                break
+            if not next_token or next_token == page_token:
+                complete = False
                 break
             page_token = next_token
             if pages >= _MAX_PAGES:
@@ -449,8 +491,7 @@ class FeishuSyncConnector:
         self,
         wiki_space_id: str,
         *,
-        tenant_token: str,
-        secrets: tuple[str, ...],
+        auth: _FeishuAuthSession,
         remaining_budget: int,
     ) -> tuple[list[_FeishuDocCandidate], bool]:
         """List Wiki space docx/doc nodes (BFS over child nodes); returns (items, complete)."""
@@ -479,8 +520,7 @@ class FeishuSyncConnector:
                     params["page_token"] = page_token
                 data = await self._feishu_get_data(
                     path,
-                    tenant_token=tenant_token,
-                    secrets=secrets,
+                    auth=auth,
                     params=params,
                 )
                 pages_total += 1
@@ -498,7 +538,13 @@ class FeishuSyncConnector:
                     node_id = str(entry.get("node_token") or "").strip()
                     obj_id = str(entry.get("obj_token") or "").strip()
                     obj_type = str(entry.get("obj_type") or "").strip().lower()
-                    if node_id and bool(entry.get("has_child")) and node_id not in visited_parents:
+                    if (
+                        node_id
+                        and _FEISHU_ID_RE.fullmatch(node_id)
+                        and ".." not in node_id
+                        and bool(entry.get("has_child"))
+                        and node_id not in visited_parents
+                    ):
                         visited_parents.add(node_id)
                         parent_queue.append(node_id)
                     if obj_type not in _SUPPORTED_DOC_TYPES:
@@ -532,7 +578,10 @@ class FeishuSyncConnector:
                         )
                     )
 
-                if not has_more or not next_token:
+                if not has_more:
+                    break
+                if not next_token or next_token == page_token:
+                    complete = False
                     break
                 page_token = next_token
 
@@ -543,16 +592,14 @@ class FeishuSyncConnector:
         connector_id: str,
         candidate: _FeishuDocCandidate,
         *,
-        tenant_token: str,
-        secrets: tuple[str, ...],
+        auth: _FeishuAuthSession,
         active_by_ext: dict[str, dict[str, Any]],
         report: FeishuSyncReport,
     ) -> None:
         doc_seg = quote(candidate.doc_id, safe="")
         data = await self._feishu_get_data(
             f"/open-apis/docx/v1/documents/{doc_seg}/raw_content",
-            tenant_token=tenant_token,
-            secrets=secrets,
+            auth=auth,
         )
         raw_text = str(data.get("content") or "")
         rev = str(
@@ -638,7 +685,12 @@ class FeishuSyncConnector:
             self.config.app_secret_ref, field_name="app_secret_ref"
         )
         tenant_token = await self._obtain_tenant_access_token(app_id, app_secret)
-        secrets = (app_id, app_secret, tenant_token)
+        auth = _FeishuAuthSession(
+            app_id=app_id,
+            app_secret=app_secret,
+            token=tenant_token,
+            secrets=[app_id, app_secret, tenant_token],
+        )
 
         connector_id = await self._ensure_connector()
         report = FeishuSyncReport(connector_id=connector_id)
@@ -661,8 +713,7 @@ class FeishuSyncConnector:
             try:
                 drive_docs, drive_complete = await self._list_drive_docs(
                     self.config.folder_token,
-                    tenant_token=tenant_token,
-                    secrets=secrets,
+                    auth=auth,
                     remaining_budget=remaining_budget,
                 )
                 remaining_budget = max(0, remaining_budget - len(drive_docs))
@@ -672,26 +723,26 @@ class FeishuSyncConnector:
                         await self._sync_doc_candidate(
                             connector_id,
                             candidate,
-                            tenant_token=tenant_token,
-                            secrets=secrets,
+                            auth=auth,
                             active_by_ext=active_by_ext,
                             report=report,
                         )
                     except ConnectorHttpError as exc:
                         report.errors.append(
-                            _redact_secrets(f"{candidate.external_id}: {exc}", secrets)
+                            _redact_secrets(
+                                f"{candidate.external_id}: {exc}", tuple(auth.secrets)
+                            )
                         )
             except ConnectorHttpError as exc:
                 drive_complete = False
-                report.errors.append(_redact_secrets(f"drive: {exc}", secrets))
+                report.errors.append(_redact_secrets(f"drive: {exc}", tuple(auth.secrets)))
 
         # 2. Wiki space documents
         if self.config.wiki_space_id and remaining_budget > 0:
             try:
                 wiki_docs, wiki_complete = await self._list_wiki_docs(
                     self.config.wiki_space_id,
-                    tenant_token=tenant_token,
-                    secrets=secrets,
+                    auth=auth,
                     remaining_budget=remaining_budget,
                 )
                 remaining_budget = max(0, remaining_budget - len(wiki_docs))
@@ -701,18 +752,19 @@ class FeishuSyncConnector:
                         await self._sync_doc_candidate(
                             connector_id,
                             candidate,
-                            tenant_token=tenant_token,
-                            secrets=secrets,
+                            auth=auth,
                             active_by_ext=active_by_ext,
                             report=report,
                         )
                     except ConnectorHttpError as exc:
                         report.errors.append(
-                            _redact_secrets(f"{candidate.external_id}: {exc}", secrets)
+                            _redact_secrets(
+                                f"{candidate.external_id}: {exc}", tuple(auth.secrets)
+                            )
                         )
             except ConnectorHttpError as exc:
                 wiki_complete = False
-                report.errors.append(_redact_secrets(f"wiki: {exc}", secrets))
+                report.errors.append(_redact_secrets(f"wiki: {exc}", tuple(auth.secrets)))
 
         # 3. Deletion Tombstones (only for enabled, complete, non-truncated listings)
         deleted_ids: list[str] = []
@@ -741,6 +793,8 @@ class FeishuSyncConnector:
                     tomb_resp.get("tombstoned_cursors", len(deleted_ids))
                 )
             except ConnectorHttpError as exc:
-                report.errors.append(_redact_secrets(f"tombstone: {exc}", secrets))
+                report.errors.append(
+                    _redact_secrets(f"tombstone: {exc}", tuple(auth.secrets))
+                )
 
         return report

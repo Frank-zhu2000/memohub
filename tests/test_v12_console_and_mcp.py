@@ -278,7 +278,7 @@ async def test_mcp_registers_all_15_tools_and_mock_forwarding_edge_cases() -> No
             )
         )
         assert captured[-1][1] == "/v1/spaces/team:eng/connectors"
-        assert captured[-1][2] == {"limit": "25", "kind": "github", "status": "paused"}
+        assert captured[-1][2] == {"limit": "200", "kind": "github", "status": "paused"}
         assert paused_only["total"] == 1
         assert [c["id"] for c in paused_only["connectors"]] == ["c2"]
 
@@ -1047,3 +1047,84 @@ async def test_console_v12_multimodal_and_connector_live_asgi_e2e(tmp_path: Path
             memohub_app.dependency_overrides[get_request_context] = prev_ctx
         await engine.aclose()
         await repo.close()
+
+
+@pytest.mark.asyncio
+async def test_mcp_path_id_injection_rejected_and_console_raster_and_race_guards() -> None:
+    """MCP rejects slash/dotdot IDs before HTTP; console handles PNG base64 containing 'svg'."""
+    import shutil
+    import subprocess
+
+    called = False
+
+    def fail_transport(request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return httpx.Response(500)
+
+    cfg = McpServerConfig(base_url="http://testserver", default_space="personal:owner")
+    mcp_srv = create_mcp_server(
+        cfg,
+        client_factory=lambda t: httpx.AsyncClient(
+            transport=httpx.MockTransport(fail_transport), timeout=t
+        ),
+    )
+
+    async with _open_mcp_client(mcp_srv) as session:
+        for bad_att_id in ("att_1/content", "..", ".", "att_1\\x", "att_1?x=1", "att_1#frag"):
+            res = await session.call_tool(
+                "memory_read_attachment", {"attachment_id": bad_att_id}
+            )
+            assert res.is_error is True
+        for bad_conn_id in ("conn_1/cursors", "..", ".", "conn_1\\x", "conn_1?a=1"):
+            res = await session.call_tool(
+                "memory_connector_status",
+                {"connector_id": bad_conn_id, "include_cursors": False},
+            )
+            assert res.is_error is True
+    assert called is False
+
+    # Console static & JS runtime verification for P1 #1 (base64 containing 'svg') & P1 #2 (races)
+    js_text = (STATIC_DIR / "console.js").read_text(encoding="utf-8")
+    assert "attachmentPreviewSeq" in js_text
+    assert "connectorCursorSeq" in js_text
+    assert "const respMime = normalizeMime(contentType);" in js_text
+    assert "normalizeMime(contentType) || mime" not in js_text
+    assert "prefix !== `data:${expectedMime};base64,`" in js_text
+    assert 'lower.includes("svg")' not in js_text
+
+    if shutil.which("node"):
+        node_script = (
+            'const fs = require("fs");\n'
+            'const code = fs.readFileSync("src/memohub/console/static/console.js", "utf-8");\n'
+            "const m = code.match(/function readBlobAsSafeRasterDataUrl[\\s\\S]*?\\n\\}/);\n"
+            'if (!m) throw new Error("readBlobAsSafeRasterDataUrl not found");\n'
+            'const SAFE_RASTER_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);\n'
+            "class FileReader {\n"
+            "  readAsDataURL(blob) {\n"
+            "    setImmediate(() => { this.result = blob._dataUrl; this.onload(); });\n"
+            "  }\n"
+            "}\n"
+            'const fn = new Function("SAFE_RASTER_IMAGE_MIMES", "FileReader",\n'
+            '  m[0] + "; return readBlobAsSafeRasterDataUrl;"\n'
+            ")(SAFE_RASTER_IMAGE_MIMES, FileReader);\n"
+            "(async () => {\n"
+            '  const pngWithSvg = "data:image/png;base64,iVBORw0KGgoAAAsvgSVGsvgAAAA=";\n'
+            '  const ok = await fn({ _dataUrl: pngWithSvg }, "image/png");\n'
+            '  if (ok !== pngWithSvg) throw new Error("PNG with svg in Base64 body failed");\n'
+            '  const badSvg = "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=";\n'
+            "  let rejectedSvg = false;\n"
+            '  try { await fn({ _dataUrl: badSvg }, "image/png"); }\n'
+            "  catch { rejectedSvg = true; }\n"
+            '  if (!rejectedSvg) throw new Error("SVG data URL must be rejected");\n'
+            "})().catch((err) => { console.error(err); process.exit(1); });\n"
+        )
+        proc = subprocess.run(
+            ["node", "-e", node_script],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr or proc.stdout

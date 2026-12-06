@@ -1659,7 +1659,12 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     extra_secrets: list[str] = [*_env_fallback_secrets(), conn_cfg.api_key]
 
     try:
+        if int(args.max_items) <= 0:
+            raise ValueError("--max-items must be a positive integer.")
         if provider == "github":
+            raw_tok_arg = (args.token_env or "").strip()
+            if raw_tok_arg and not raw_tok_arg.startswith("env:"):
+                extra_secrets.append(raw_tok_arg)
             extra_secrets.append(_resolve_ref_env_value(args.token_env))
             owner = (args.owner or "").strip()
             repo_name = (args.repo_name or "").strip()
@@ -1678,14 +1683,14 @@ def _cmd_sync(args: argparse.Namespace) -> int:
                 space_id=args.space.strip(),
                 connector_name=args.connector_name.strip(),
                 visibility=Visibility(args.visibility),
-                credential_ref=args.token_env.strip(),
+                credential_ref=raw_tok_arg,
                 api_base_url=(args.api_base_url or "https://api.github.com").strip(),
                 include_issues=bool(args.include_issues),
                 include_prs=bool(args.include_prs),
                 include_docs=bool(args.include_docs),
                 doc_paths=doc_paths,
                 branch=args.branch.strip() or "main",
-                max_items=max(1, int(args.max_items)),
+                max_items=int(args.max_items),
                 tags=tags,
                 allow_private_base_url=bool(args.allow_private_base_url),
                 uri_prefix=args.uri_prefix.strip(),
@@ -1697,18 +1702,24 @@ def _cmd_sync(args: argparse.Namespace) -> int:
                         report = await connector.sync_once()
                         return report.to_dict()
         else:
+            raw_app_id_arg = (args.app_id_env or "").strip()
+            raw_app_sec_arg = (args.app_secret_env or "").strip()
+            if raw_app_id_arg and not raw_app_id_arg.startswith("env:"):
+                extra_secrets.append(raw_app_id_arg)
+            if raw_app_sec_arg and not raw_app_sec_arg.startswith("env:"):
+                extra_secrets.append(raw_app_sec_arg)
             extra_secrets.append(_resolve_ref_env_value(args.app_id_env))
             extra_secrets.append(_resolve_ref_env_value(args.app_secret_env))
             fs_cfg = FeishuSyncConfig(
                 space_id=args.space.strip(),
                 connector_name=args.connector_name.strip(),
                 visibility=Visibility(args.visibility),
-                app_id_ref=args.app_id_env.strip(),
-                app_secret_ref=args.app_secret_env.strip(),
+                app_id_ref=raw_app_id_arg,
+                app_secret_ref=raw_app_sec_arg,
                 api_base_url=(args.api_base_url or "https://open.feishu.cn").strip(),
                 folder_token=(args.folder_token or "").strip() or None,
                 wiki_space_id=(args.wiki_space_id or "").strip() or None,
-                max_items=max(1, int(args.max_items)),
+                max_items=int(args.max_items),
                 tags=tags,
                 allow_private_base_url=bool(args.allow_private_base_url),
                 uri_prefix=args.uri_prefix.strip(),

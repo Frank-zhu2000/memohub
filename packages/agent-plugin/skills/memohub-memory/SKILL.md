@@ -1,6 +1,6 @@
 ---
 name: memohub-memory
-description: Use MemoHub MCP tools for persistent personal and team memory: fast-path user profiles, hybrid bi-temporal recall, progressive mem:// L0/L1/L2 browsing, structured slots/reviews, bounded drill-down reflection, explicit retain/forget with dry-run preview, and HMAC-SHA256 deletion certificate verification.
+description: Use MemoHub MCP tools for persistent personal and team memory: fast-path user profiles, hybrid bi-temporal recall, progressive mem:// L0/L1/L2 browsing, structured slots/reviews, bounded drill-down reflection, multimodal attachment reading, external sync connector status, explicit retain/forget with dry-run preview, and HMAC-SHA256 deletion certificate verification.
 ---
 
 # MemoHub Memory Skill（便携通用壳）

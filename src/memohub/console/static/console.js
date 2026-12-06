@@ -169,11 +169,9 @@ function readBlobAsSafeRasterDataUrl(blob, expectedMime) {
     const reader = new FileReader();
     reader.onload = () => {
       const result = typeof reader.result === "string" ? reader.result : "";
-      const lower = result.toLowerCase();
-      const allowed = Array.from(SAFE_RASTER_IMAGE_MIMES).some((mime) =>
-        lower.startsWith(`data:${mime};base64,`)
-      );
-      if (!allowed || lower.includes("svg")) {
+      const commaIdx = result.indexOf(",");
+      const prefix = commaIdx > 0 ? result.slice(0, commaIdx + 1).toLowerCase() : "";
+      if (prefix !== `data:${expectedMime};base64,`) {
         reject(new Error("Rejected non-raster image preview payload"));
         return;
       }
@@ -425,6 +423,15 @@ function initThemeAndSession() {
         } catch {
           // Ignore restricted storage contexts.
         }
+      }
+      if (
+        fieldId === "ctx-space" ||
+        fieldId === "ctx-tenant" ||
+        fieldId === "ctx-user" ||
+        fieldId === "ctx-token"
+      ) {
+        clearAttachmentPreview();
+        clearSelectedConnector();
       }
       syncContextSummary();
     });
@@ -1605,8 +1612,10 @@ async function handleCreateScopedKey() {
  * ========================================================================== */
 
 let selectedAttachmentId = null;
+let attachmentPreviewSeq = 0;
 
 function clearAttachmentPreview() {
+  attachmentPreviewSeq += 1;
   selectedAttachmentId = null;
   byId("btn-att-reparse").disabled = true;
   byId("btn-att-delete").disabled = true;
@@ -1688,6 +1697,9 @@ async function handleLoadAttachments() {
   });
   const items = data.attachments || [];
   byId("att-count").textContent = String(items.length);
+  if (selectedAttachmentId && !items.some((item) => item.id === selectedAttachmentId)) {
+    clearAttachmentPreview();
+  }
 
   const tbody = byId("att-table-body");
   tbody.replaceChildren();
@@ -1736,14 +1748,19 @@ async function handleLoadAttachments() {
 }
 
 async function handlePreviewAttachment(attachmentId) {
-  selectedAttachmentId = attachmentId;
+  const seq = ++attachmentPreviewSeq;
+  selectedAttachmentId = null;
+  byId("btn-att-reparse").disabled = true;
+  byId("btn-att-delete").disabled = true;
+
   const att = await apiRequest("GET", "attachmentGet", {
     pathParams: { attachment_id: attachmentId },
   });
-  if (selectedAttachmentId !== attachmentId) {
+  if (seq !== attachmentPreviewSeq) {
     return;
   }
 
+  selectedAttachmentId = attachmentId;
   byId("btn-att-reparse").disabled = false;
   byId("btn-att-delete").disabled = false;
 
@@ -1788,10 +1805,10 @@ async function handlePreviewAttachment(attachmentId) {
     pathParams: { attachment_id: attachmentId },
     acceptBlob: true,
   });
-  if (selectedAttachmentId !== attachmentId) {
+  if (seq !== attachmentPreviewSeq) {
     return;
   }
-  const respMime = normalizeMime(contentType) || mime;
+  const respMime = normalizeMime(contentType);
   if (!SAFE_RASTER_IMAGE_MIMES.has(respMime)) {
     return;
   }
@@ -1799,7 +1816,7 @@ async function handlePreviewAttachment(attachmentId) {
     ? blob
     : new Blob([blob], { type: respMime });
   const dataUrl = await readBlobAsSafeRasterDataUrl(safeBlob, respMime);
-  if (selectedAttachmentId !== attachmentId) {
+  if (seq !== attachmentPreviewSeq) {
     return;
   }
   imgEl.src = dataUrl;
@@ -1838,8 +1855,10 @@ async function handleDeleteAttachment(attachmentId) {
  * ========================================================================== */
 
 let selectedConnectorId = null;
+let connectorCursorSeq = 0;
 
 function clearSelectedConnector() {
+  connectorCursorSeq += 1;
   selectedConnectorId = null;
   byId("btn-conn-delete-selected").disabled = true;
   byId("btn-cursors-load").disabled = true;
@@ -1860,6 +1879,9 @@ async function handleLoadConnectors() {
   });
   const connectors = data.connectors || [];
   byId("conn-count").textContent = String(connectors.length);
+  if (selectedConnectorId && !connectors.some((conn) => conn.id === selectedConnectorId)) {
+    clearSelectedConnector();
+  }
 
   const tbody = byId("conn-table-body");
   tbody.replaceChildren();
@@ -1911,20 +1933,23 @@ async function handleLoadConnectors() {
 }
 
 async function handleSelectConnector(connectorId) {
-  selectedConnectorId = connectorId;
   byId("tombstone-result-meta").replaceChildren();
-  byId("btn-conn-delete-selected").disabled = false;
-  byId("btn-cursors-load").disabled = false;
-  byId("btn-tombstone-run").disabled = false;
-  await handleLoadConnectorCursors();
+  await handleLoadConnectorCursors(connectorId);
 }
 
-async function handleLoadConnectorCursors() {
-  if (!selectedConnectorId) {
+async function handleLoadConnectorCursors(targetConnectorId = null) {
+  const connectorId = targetConnectorId || selectedConnectorId;
+  if (!connectorId) {
     setStatus("请先选择连接器。", "warn");
     return;
   }
-  const connectorId = selectedConnectorId;
+  const seq = ++connectorCursorSeq;
+  if (targetConnectorId && targetConnectorId !== selectedConnectorId) {
+    selectedConnectorId = null;
+    byId("btn-conn-delete-selected").disabled = true;
+    byId("btn-cursors-load").disabled = true;
+    byId("btn-tombstone-run").disabled = true;
+  }
   const [conn, data] = await Promise.all([
     apiRequest("GET", "connectorGet", { pathParams: { connector_id: connectorId } }),
     apiRequest("GET", "connectorCursors", {
@@ -1935,9 +1960,13 @@ async function handleLoadConnectorCursors() {
       },
     }),
   ]);
-  if (selectedConnectorId !== connectorId) {
+  if (seq !== connectorCursorSeq) {
     return;
   }
+  selectedConnectorId = connectorId;
+  byId("btn-conn-delete-selected").disabled = false;
+  byId("btn-cursors-load").disabled = false;
+  byId("btn-tombstone-run").disabled = false;
 
   const meta = byId("conn-selected-meta");
   meta.replaceChildren(
@@ -2026,14 +2055,18 @@ async function handleTombstoneExternalIds(connectorId, externalIds) {
     body: { external_ids: cleanIds, reason },
   });
 
-  byId("tombstone-result-meta").replaceChildren(
-    badge(`cursors=${res.tombstoned_cursors ?? 0}`, "ok"),
-    badge(`resources=${res.deleted_resources ?? 0}`, "muted"),
-    badge(`attachments=${res.deleted_attachments ?? 0}`, "muted"),
-    badge(`memories=${res.invalidated_memories ?? 0}`, "muted"),
-    badge(`retracted=${res.retracted_observations ?? 0}`, "warn")
-  );
-  await Promise.all([handleLoadConnectors(), handleLoadConnectorCursors()]);
+  if (selectedConnectorId === connectorId) {
+    byId("tombstone-result-meta").replaceChildren(
+      badge(`cursors=${res.tombstoned_cursors ?? 0}`, "ok"),
+      badge(`resources=${res.deleted_resources ?? 0}`, "muted"),
+      badge(`attachments=${res.deleted_attachments ?? 0}`, "muted"),
+      badge(`memories=${res.invalidated_memories ?? 0}`, "muted"),
+      badge(`retracted=${res.retracted_observations ?? 0}`, "warn")
+    );
+    await Promise.all([handleLoadConnectors(), handleLoadConnectorCursors(connectorId)]);
+  } else {
+    await handleLoadConnectors();
+  }
 }
 
 async function handleDeleteConnector(connectorId) {

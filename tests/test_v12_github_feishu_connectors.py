@@ -1261,3 +1261,138 @@ def test_cli_sync_subcommand_validation_and_secret_safety(
     assert rc_fs == 2
     assert "folder_token" in capsys.readouterr().err
 
+    # --max-items <= 0 returns exit 2
+    rc_max = main(
+        [
+            "sync",
+            "--provider",
+            "github",
+            "--owner",
+            "acme",
+            "--repo",
+            "memohub",
+            "--max-items",
+            "0",
+        ]
+    )
+    assert rc_max == 2
+    assert "max-items" in capsys.readouterr().err
+
+    # Invalid port in api_base_url rejected
+    with pytest.raises(InvalidInputError, match="port"):
+        GitHubSyncConfig(
+            owner="acme",
+            repo_name="memohub",
+            space_id="personal:owner",
+            api_base_url="https://api.github.com:99999",
+        )
+
+
+@pytest.mark.asyncio
+async def test_feishu_incomplete_pagination_never_tombstones_and_refreshes_expired_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Feishu has_more=True without next_token must NOT tombstone; 401/99991663 refreshes token."""
+    monkeypatch.setenv("AUDIT_FS_ID", "cli_audit_id")
+    monkeypatch.setenv("AUDIT_FS_SECRET", "sec_audit_secret")
+
+    auth_calls = 0
+    drive_calls = 0
+    tombstones: list[list[str]] = []
+
+    def fs_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal auth_calls, drive_calls
+        path = request.url.path
+        if path == "/open-apis/auth/v3/tenant_access_token/internal":
+            auth_calls += 1
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "tenant_access_token": f"t-token-{auth_calls}",
+                    "expire": 7200,
+                },
+            )
+        auth_hdr = request.headers.get("Authorization", "")
+        if path == "/open-apis/drive/v1/files":
+            drive_calls += 1
+            # First call returns Feishu token-expired code 99991663
+            if drive_calls == 1:
+                return httpx.Response(200, json={"code": 99991663, "msg": "token expired"})
+            # Second call (with refreshed t-token-2) returns HTTP 401 -> next sync tests 401 path
+            if auth_hdr == "Bearer t-token-2":
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "files": [{"token": "doxcnLive1", "name": "Live 1", "type": "docx"}],
+                            "has_more": True,
+                            "next_page_token": "",
+                        },
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "files": [{"token": "doxcnLive1", "name": "Live 1", "type": "docx"}],
+                        "has_more": False,
+                    },
+                },
+            )
+        if path == "/open-apis/docx/v1/documents/doxcnLive1/raw_content":
+            if auth_hdr == "Bearer t-token-2":
+                # Trigger HTTP 401 refresh path mid-sync!
+                return httpx.Response(401, json={"code": 99991661, "msg": "unauthorized"})
+            assert auth_hdr == "Bearer t-token-3"
+            return httpx.Response(200, json={"code": 0, "data": {"content": "Refreshed body"}})
+        return httpx.Response(404)
+
+    def mh_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "POST" and path.endswith("/connectors"):
+            return httpx.Response(200, json={"id": "conn_fs_audit"})
+        if request.method == "GET" and path.endswith("/cursors"):
+            return httpx.Response(
+                200,
+                json={
+                    "cursors": [
+                        {
+                            "external_id": "feishu:doc:doxcnPage2",
+                            "status": "active",
+                            "content_sha256": "a" * 64,
+                        }
+                    ]
+                },
+            )
+        if request.method == "POST" and path.endswith("/retain"):
+            return httpx.Response(200, json={"resource_id": "res_1", "source_id": "res_1"})
+        if request.method == "PUT" and path.endswith("/cursors"):
+            return httpx.Response(200, json={"id": "cur_1"})
+        if request.method == "POST" and path.endswith(":tombstone"):
+            tombstones.append(json.loads(request.content)["external_ids"])
+            return httpx.Response(200, json={"tombstoned_cursors": 1})
+        return httpx.Response(404)
+
+    async with MemoHubConnectorClient(
+        ConnectorConnectionConfig(), transport=httpx.MockTransport(mh_handler)
+    ) as mh_client:
+        fs_cfg = FeishuSyncConfig(
+            space_id="personal:owner",
+            folder_token="fldcnAudit",
+            app_id_ref="env:AUDIT_FS_ID",
+            app_secret_ref="env:AUDIT_FS_SECRET",
+        )
+        async with FeishuSyncConnector(
+            mh_client, fs_cfg, upstream_transport=httpx.MockTransport(fs_handler)
+        ) as fs_conn:
+            report = await fs_conn.sync_once()
+            assert auth_calls == 3  # initial + 99991663 refresh + 401 refresh
+            assert report.ingested == 1
+            assert report.tombstoned == 0
+            assert report.errors == []
+            assert tombstones == []  # has_more=True + empty next_page_token must NOT tombstone!
+
+

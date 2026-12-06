@@ -858,17 +858,32 @@ async def test_sqlite_connector_four_tier_acl_team_anti_laundering_and_cross_ten
             await repo.tombstone_sync_cursors(bob_ro, c_team.id, ["t1"])
         with pytest.raises(PermissionError):
             await repo.delete_sync_connector(bob_ro, c_team.id)
-        # Write-authorized Carol can upsert cursors on TEAM connector
-        c_carol_cur = await repo.upsert_sync_cursor(
-            carol_rw,
+        # Anti-laundering: regular WRITE-ACL Carol is DENIED mutating/tombstoning/deleting c_team
+        with pytest.raises(PermissionError):
+            await repo.upsert_sync_cursor(
+                carol_rw,
+                _make_cursor(
+                    cur_id="cur_team_carol",
+                    connector_id=c_team.id,
+                    subject_id="carol",
+                    external_id="t2",
+                ),
+            )
+        with pytest.raises(PermissionError):
+            await repo.tombstone_sync_cursors(carol_rw, c_team.id, ["t1"])
+        with pytest.raises(PermissionError):
+            await repo.delete_sync_connector(carol_rw, c_team.id)
+        # Space owner CAN upsert cursors on TEAM connector
+        c_owner_cur = await repo.upsert_sync_cursor(
+            owner,
             _make_cursor(
-                cur_id="cur_team_carol",
+                cur_id="cur_team_owner",
                 connector_id=c_team.id,
-                subject_id="carol",
+                subject_id="lead",
                 external_id="t2",
             ),
         )
-        assert c_carol_cur.status == SyncCursorStatus.ACTIVE
+        assert c_owner_cur.status == SyncCursorStatus.ACTIVE
 
         # 4. RESTRICTED: literal prefix match (inc_1 != incX1)
         assert await repo.get_sync_connector(bob_ro, c_rest_ok.id) is not None
@@ -1423,7 +1438,7 @@ async def test_postgres_connector_cursor_and_source_memory_methods_rls_and_place
     pool.executed.clear()
     pool.fetchone_queue.extend(
         [
-            {"id": "conn_pg_1", "space_id": "team:eng"},
+            {"id": "conn_pg_1", "space_id": "team:eng", "visibility": "team"},
             {"kind": "team", "owner_id": "lead"},
             {"?column?": 1},
         ]
@@ -1448,7 +1463,14 @@ async def test_postgres_connector_cursor_and_source_memory_methods_rls_and_place
     pool.executed.clear()
     pool.fetchone_queue.extend(
         [
-            {"id": "conn_pg_1", "space_id": "team:eng", "subject_id": "lead"},
+            {
+                "id": "conn_pg_1",
+                "space_id": "team:eng",
+                "subject_id": "lead",
+                "agent_id": "ag_lead",
+                "visibility": "team",
+                "uri_path": "mem://team/eng/git/",
+            },
             {"kind": "team", "owner_id": "lead"},
             {"?column?": 1},
             None,
@@ -1468,7 +1490,14 @@ async def test_postgres_connector_cursor_and_source_memory_methods_rls_and_place
     pool.executed.clear()
     pool.fetchone_queue.extend(
         [
-            {"id": "conn_pg_1", "space_id": "team:eng", "subject_id": "lead"},
+            {
+                "id": "conn_pg_1",
+                "space_id": "team:eng",
+                "subject_id": "lead",
+                "agent_id": "ag_lead",
+                "visibility": "team",
+                "uri_path": "mem://team/eng/git/",
+            },
             {"kind": "team", "owner_id": "lead"},
             {"?column?": 1},
             {"id": "cur_pg_1"},
@@ -1506,7 +1535,7 @@ async def test_postgres_connector_cursor_and_source_memory_methods_rls_and_place
     )
     pool.fetchone_queue.extend(
         [
-            {"id": "conn_pg_1", "space_id": "team:eng"},
+            {"id": "conn_pg_1", "space_id": "team:eng", "visibility": "team"},
             {"kind": "team", "owner_id": "lead"},
             {"?column?": 1},
         ]

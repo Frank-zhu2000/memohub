@@ -1685,6 +1685,23 @@ class MemoHubEngine:
             )
             validate_slot_value(candidate.value, eff_t, effective_schema)
 
+        ce_target_uri: str | None = None
+        if req.adapter == BusinessEventKind.CLOUDEVENTS:
+            clean_sub = normalized.uri_subpath.strip().strip("/") or "events/cloudevents"
+            if space_id == "personal" or space_id.startswith("personal:"):
+                ce_dir = f"mem://personal/{normalized.subject_id}/memories/{clean_sub}/"
+            else:
+                slug = space_id.split(":", 1)[1] if ":" in space_id else space_id
+                ce_dir = f"mem://team/{slug.strip('/') or 'default'}/{clean_sub}/"
+            ce_target_uri = self.projector.normalize_uri(f"{ce_dir}ce_probe.md")
+            if effective_vis == Visibility.RESTRICTED:
+                await self.repo.assert_restricted_observation_writable(
+                    ctx,
+                    space_id,
+                    obs_uri=ce_target_uri,
+                    bucket_scope=f"uri:{normalize_restricted_uri_bucket(ce_target_uri)}",
+                )
+
         async with self.worker.subject_sync_guard(
             ctx.tenant_id, space_id, normalized.subject_id
         ):
@@ -1740,9 +1757,10 @@ class MemoHubEngine:
                 reason=f"event:{req.adapter.value}:{ext_ref}",
                 schema_validator=_validate_event_slot,
             )
+            ce_payload = guarded_payload if isinstance(guarded_payload, dict) else {}
             ce_id_val = (
-                str(req.payload.get("ce_id")).strip()
-                if req.adapter == BusinessEventKind.CLOUDEVENTS and req.payload.get("ce_id")
+                str(ce_payload.get("ce_id")).strip()
+                if req.adapter == BusinessEventKind.CLOUDEVENTS and ce_payload.get("ce_id")
                 else None
             )
             if not created:
@@ -1771,36 +1789,38 @@ class MemoHubEngine:
                     normalized.subject_id, space_id, active_slots
                 )
 
-        causal_links_created = 0
-        event_memory_id: str | None = None
-        if (
-            req.adapter == BusinessEventKind.CLOUDEVENTS
-            and trust_level != "untrusted"
-            and ce_id_val
-        ):
-            event_memory_id, causal_links_created = await self._anchor_cloudevent_causal_node(
-                ctx=ctx,
-                space_id=space_id,
-                subject_id=normalized.subject_id,
-                visibility=effective_vis,
-                uri_subpath=normalized.uri_subpath,
-                summary_text=str(guarded_summary),
-                occurred_at=occurred_at,
-                source_id=saved_source.id,
-                ce_id=ce_id_val,
-                ce_source=str(req.payload.get("ce_source") or ""),
-                ce_type=str(req.payload.get("ce_type") or ""),
-                causationid=(
-                    str(req.payload.get("ce_causationid")).strip()
-                    if req.payload.get("ce_causationid")
-                    else None
-                ),
-                correlationid=(
-                    str(req.payload.get("ce_correlationid")).strip()
-                    if req.payload.get("ce_correlationid")
-                    else None
-                ),
-            )
+            causal_links_created = 0
+            event_memory_id: str | None = None
+            if (
+                req.adapter == BusinessEventKind.CLOUDEVENTS
+                and trust_level != "untrusted"
+                and ce_id_val
+            ):
+                event_memory_id, causal_links_created = (
+                    await self._anchor_cloudevent_causal_node(
+                        ctx=ctx,
+                        space_id=space_id,
+                        subject_id=normalized.subject_id,
+                        visibility=effective_vis,
+                        uri_subpath=normalized.uri_subpath,
+                        summary_text=str(guarded_summary),
+                        occurred_at=occurred_at,
+                        source_id=saved_source.id,
+                        ce_id=ce_id_val,
+                        ce_source=str(ce_payload.get("ce_source") or ""),
+                        ce_type=str(ce_payload.get("ce_type") or ""),
+                        causationid=(
+                            str(ce_payload.get("ce_causationid")).strip()
+                            if ce_payload.get("ce_causationid")
+                            else None
+                        ),
+                        correlationid=(
+                            str(ce_payload.get("ce_correlationid")).strip()
+                            if ce_payload.get("ce_correlationid")
+                            else None
+                        ),
+                    )
+                )
 
         narrative_enqueued = False
         if req.enqueue_narrative:
@@ -6621,8 +6641,24 @@ class MemoHubEngine:
             raise PermissionError(
                 "PRIVATE connector visibility requires subject_id == caller user_id"
             )
+        if req.visibility == Visibility.TEAM:
+            if existing_space is not None:
+                if "admin" not in ctx.roles and existing_space.owner_id != ctx.user_id:
+                    raise PermissionError(
+                        "Only space owner or tenant admin may configure a team-visible connector"
+                    )
+            elif "admin" not in ctx.roles and "owner" not in ctx.roles:
+                raise PermissionError(
+                    "Only space owner or tenant admin may create a team-visible connector"
+                )
 
         norm_uri = self.projector.normalize_uri(req.uri_path or "mem://connectors/")
+        if req.visibility == Visibility.RESTRICTED and existing_space is None:
+            if "admin" not in ctx.roles and "owner" not in ctx.roles:
+                raise PermissionError(
+                    "Only space owner or tenant admin may initialize "
+                    "a space for restricted connectors"
+                )
         await self.repo.ensure_space(
             ctx,
             SpaceRecord(
@@ -6703,29 +6739,63 @@ class MemoHubEngine:
         deleted = await self.repo.delete_sync_connector(ctx, connector_id)
         return ConnectorDeleteResponse(connector_id=connector_id, deleted=deleted)
 
+    @staticmethod
+    def _matches_connector_bucket(
+        conn: SyncConnectorRecord,
+        *,
+        space_id: str,
+        visibility: Visibility,
+        subject_id: str,
+        agent_id: str,
+        uri_path: str,
+    ) -> bool:
+        if space_id != conn.space_id or visibility != conn.visibility:
+            return False
+        if conn.visibility == Visibility.PRIVATE and subject_id != conn.subject_id:
+            return False
+        if conn.visibility == Visibility.AGENT and agent_id != conn.agent_id:
+            return False
+        if conn.visibility == Visibility.RESTRICTED:
+            p_norm = conn.uri_path.rstrip("/")
+            if p_norm and p_norm != "mem://":
+                r_norm = uri_path.rstrip("/")
+                if r_norm != p_norm and not r_norm.startswith(f"{p_norm}/"):
+                    return False
+        return True
+
     async def upsert_cursor(
         self,
         ctx: RequestContext,
         connector_id: str,
         req: SyncCursorUpsertRequest,
-    ) -> SyncCursorRecord:
-        """Upsert an incremental sync cursor row for a connector under write ACL."""
+    ) -> SyncCursorRecord | None:
+        """Upsert an incremental sync cursor row, validating refs & cleaning superseded items."""
         await self.enforce_quota(ctx.tenant_id, check_qps=True)
         conn = await self.get_connector(ctx, connector_id)
         if conn is None:
-            raise InvalidInputError(f"Connector {connector_id!r} not found or inaccessible.")
+            return None
         norm_uri = (
             self.projector.normalize_uri(req.uri_path)
             if req.uri_path.strip()
             else conn.uri_path
         )
+        ext_id = req.external_id.strip()
+        prev_cursor: SyncCursorRecord | None = None
+        existing_curs, _ = await self.repo.list_sync_cursors(
+            ctx, connector_id, status=SyncCursorStatus.ACTIVE, limit=1000
+        )
+        for c in existing_curs:
+            if c.external_id == ext_id:
+                prev_cursor = c
+                break
+
         cursor = SyncCursorRecord(
             id=f"cur_{uuid.uuid4().hex[:12]}",
             tenant_id=ctx.tenant_id,
             connector_id=conn.id,
             space_id=conn.space_id,
             subject_id=conn.subject_id,
-            external_id=req.external_id.strip(),
+            external_id=ext_id,
             external_etag=req.external_etag.strip(),
             content_sha256=req.content_sha256.strip(),
             resource_id=req.resource_id,
@@ -6736,7 +6806,48 @@ class MemoHubEngine:
             last_synced_at=utc_now(),
             metadata=dict(req.metadata),
         )
-        return await self.repo.upsert_sync_cursor(ctx, cursor)
+        saved = await self.repo.upsert_sync_cursor(ctx, cursor, validate_refs=True)
+
+        # Clean up superseded resource/attachment left behind by an edited file (P1 #6).
+        if prev_cursor is not None:
+            deleted_res_id: str | None = None
+            if prev_cursor.attachment_id and prev_cursor.attachment_id != saved.attachment_id:
+                old_att = await self.get_attachment(ctx, prev_cursor.attachment_id)
+                if old_att is not None and self._matches_connector_bucket(
+                    conn,
+                    space_id=old_att.space_id,
+                    visibility=old_att.visibility,
+                    subject_id=old_att.subject_id,
+                    agent_id=old_att.agent_id,
+                    uri_path=old_att.uri_path,
+                ):
+                    try:
+                        att_del = await self.delete_attachment(ctx, old_att.id)
+                        if att_del.resource_deleted:
+                            deleted_res_id = old_att.resource_id
+                    except PermissionError:
+                        pass
+            if (
+                prev_cursor.resource_id
+                and prev_cursor.resource_id != saved.resource_id
+                and prev_cursor.resource_id != deleted_res_id
+            ):
+                old_res = await self.repo.get_resource(
+                    ctx, conn.space_id, prev_cursor.resource_id
+                )
+                if old_res is not None and self._matches_connector_bucket(
+                    conn,
+                    space_id=old_res.space_id,
+                    visibility=old_res.visibility,
+                    subject_id=old_res.subject_id,
+                    agent_id=old_res.agent_id,
+                    uri_path=old_res.uri_path,
+                ):
+                    try:
+                        await self.delete_resource(ctx, conn.space_id, old_res.id)
+                    except PermissionError:
+                        pass
+        return saved
 
     async def list_cursors(
         self,
@@ -6788,25 +6899,64 @@ class MemoHubEngine:
         reason_text = f"connector_tombstone:{connector_id}:{req.reason.strip() or 'deleted'}"
 
         for cursor in tombstoned:
+            deleted_res_id: str | None = None
             if cursor.attachment_id:
-                att_del = await self.delete_attachment(ctx, cursor.attachment_id)
-                if att_del.deleted:
-                    deleted_attachments += 1
-                if att_del.resource_deleted:
-                    deleted_resources += 1
-            elif cursor.resource_id:
-                res_del = await self.delete_resource(ctx, conn.space_id, cursor.resource_id)
-                if res_del is not None and res_del.deleted:
-                    deleted_resources += 1
+                att = await self.get_attachment(ctx, cursor.attachment_id)
+                if att is not None and self._matches_connector_bucket(
+                    conn,
+                    space_id=att.space_id,
+                    visibility=att.visibility,
+                    subject_id=att.subject_id,
+                    agent_id=att.agent_id,
+                    uri_path=att.uri_path,
+                ):
+                    try:
+                        att_del = await self.delete_attachment(ctx, att.id)
+                        if att_del.deleted:
+                            deleted_attachments += 1
+                        if att_del.resource_deleted:
+                            deleted_resources += 1
+                            deleted_res_id = att.resource_id
+                    except PermissionError:
+                        pass
+
+            if cursor.resource_id and cursor.resource_id != deleted_res_id:
+                res = await self.repo.get_resource(ctx, conn.space_id, cursor.resource_id)
+                if res is not None and self._matches_connector_bucket(
+                    conn,
+                    space_id=res.space_id,
+                    visibility=res.visibility,
+                    subject_id=res.subject_id,
+                    agent_id=res.agent_id,
+                    uri_path=res.uri_path,
+                ):
+                    try:
+                        res_del = await self.delete_resource(ctx, conn.space_id, res.id)
+                        if res_del is not None and res_del.deleted:
+                            deleted_resources += 1
+                    except PermissionError:
+                        pass
 
             if cursor.source_id:
                 linked_mems = await self.repo.list_active_memories_by_source(
                     ctx, conn.space_id, cursor.source_id
                 )
                 for mem in linked_mems:
-                    did_inv = await self.repo.invalidate_memory(
-                        ctx, mem.id, valid_to=now, reason=reason_text
-                    )
+                    if not self._matches_connector_bucket(
+                        conn,
+                        space_id=mem.space_id,
+                        visibility=mem.visibility,
+                        subject_id=mem.user_id,
+                        agent_id=mem.agent_id,
+                        uri_path=mem.uri_path,
+                    ):
+                        continue
+                    try:
+                        did_inv = await self.repo.invalidate_memory(
+                            ctx, mem.id, valid_to=now, reason=reason_text
+                        )
+                    except PermissionError:
+                        continue
                     if did_inv:
                         invalidated_memories += 1
                         retracted, recalculated = (

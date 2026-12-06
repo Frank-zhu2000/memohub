@@ -1483,7 +1483,11 @@ class StorageRepository(ABC):
 
     @abstractmethod
     async def upsert_sync_cursor(
-        self, ctx: RequestContext, cursor: SyncCursorRecord
+        self,
+        ctx: RequestContext,
+        cursor: SyncCursorRecord,
+        *,
+        validate_refs: bool = False,
     ) -> SyncCursorRecord:
         """Verify parent connector write ACL, upsert cursor active state, and bump last_sync_at."""
 

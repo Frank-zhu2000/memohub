@@ -134,12 +134,15 @@ class GitIngestConnector:
         self.config = config
         self._connector_id: str | None = None
 
-    async def _run_git(self, *args: str) -> tuple[int, str, str]:
+    async def _run_git(
+        self, *args: str, cwd: Path | None = None
+    ) -> tuple[int, str, str]:
+        repo_path = str(cwd if cwd is not None else self.config.repo_dir)
         try:
             proc = await asyncio.create_subprocess_exec(
                 "git",
                 "-C",
-                str(self.config.repo_dir),
+                repo_path,
                 "-c",
                 "core.quotepath=false",
                 "-c",
@@ -209,7 +212,9 @@ class GitIngestConnector:
         connector_id = await self._ensure_connector(target_resolved)
         connector_name = self._effective_connector_name(target_resolved)
 
-        head_rc, head_out, _head_err = await self._run_git("rev-parse", "HEAD")
+        head_rc, head_out, _head_err = await self._run_git(
+            "rev-parse", "HEAD", cwd=target_resolved
+        )
         head_sha = head_out.strip() if head_rc == 0 else ""
         report = GitIngestReport(connector_id=connector_id, head_sha=head_sha)
 
@@ -229,6 +234,9 @@ class GitIngestConnector:
                 "--reverse",
                 f"--format={_COMMIT_LOG_FORMAT}",
                 "--stat",
+                "HEAD",
+                "--",
+                cwd=target_resolved,
             )
             if log_rc != 0:
                 report.errors.append(f"git log failed: {log_err.strip()}")
@@ -281,7 +289,9 @@ class GitIngestConnector:
 
         # 2. Optional incremental tracked file sync + deletion tombstones
         if self.config.include_files:
-            ls_rc, ls_out, ls_err = await self._run_git("ls-files", "-z")
+            ls_rc, ls_out, ls_err = await self._run_git(
+                "ls-files", "-z", "--", cwd=target_resolved
+            )
             if ls_rc != 0:
                 report.errors.append(f"git ls-files failed: {ls_err.strip()}")
                 return report

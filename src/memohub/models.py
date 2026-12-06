@@ -1711,6 +1711,33 @@ _FORBIDDEN_CONFIG_SECRET_KEYS = frozenset(
 )
 
 
+_FORBIDDEN_CONFIG_SECRET_STEMS = (
+    "password",
+    "passwd",
+    "secret",
+    "private_key",
+    "api_key",
+    "apikey",
+    "access_key",
+    "token",
+    "authorization",
+    "cookie",
+    "bearer",
+)
+_BENIGN_TOKEN_CONFIG_KEYS = frozenset(
+    {
+        "max_tokens",
+        "token_limit",
+        "token_budget",
+        "budget_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "tokens_per_chunk",
+    }
+)
+
+
 def validate_credential_ref(ref: str | None) -> str | None:
     """Enforce zero-plaintext credential_ref: only None or 'env:<UPPER_SNAKE_VAR>'."""
     if ref is None:
@@ -1726,25 +1753,33 @@ def validate_credential_ref(ref: str | None) -> str | None:
 
 
 def validate_connector_config_no_secrets(config: dict[str, Any]) -> dict[str, Any]:
-    """Recursively reject secret-like keys inside persisted sync_connectors.config."""
+    """Recursively reject plaintext secrets or invalid *_ref values in connector config."""
 
     def _walk(obj: Any, path: str = "") -> None:
         if isinstance(obj, dict):
             for k, v in obj.items():
                 key_l = str(k).strip().lower()
-                if key_l in _FORBIDDEN_CONFIG_SECRET_KEYS or (
-                    any(
-                        tok in key_l
-                        for tok in ("password", "secret", "private_key", "api_key", "access_token")
-                    )
-                    and not key_l.endswith("_ref")
-                ):
-                    loc = f"{path}.{k}" if path else str(k)
+                loc = f"{path}.{k}" if path else str(k)
+                if key_l in _BENIGN_TOKEN_CONFIG_KEYS:
+                    _walk(v, loc)
+                    continue
+                is_secret_key = key_l in _FORBIDDEN_CONFIG_SECRET_KEYS or any(
+                    stem in key_l for stem in _FORBIDDEN_CONFIG_SECRET_STEMS
+                )
+                if is_secret_key:
+                    if key_l.endswith("_ref"):
+                        if v is not None:
+                            if not isinstance(v, str):
+                                raise ValueError(
+                                    f"Connector config key {loc!r} must be an 'env:<VAR>' string."
+                                )
+                            validate_credential_ref(v)
+                        continue
                     raise ValueError(
                         f"Connector config key {loc!r} looks like a plaintext secret; "
                         "use credential_ref='env:<VAR_NAME>' instead."
                     )
-                _walk(v, f"{path}.{k}" if path else str(k))
+                _walk(v, loc)
         elif isinstance(obj, list):
             for idx, item in enumerate(obj):
                 _walk(item, f"{path}[{idx}]")

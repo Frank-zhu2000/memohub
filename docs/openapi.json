@@ -10601,6 +10601,16 @@
             },
             "description": "Access denied by four-tier ACL, subject ownership, or mode restriction."
           },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target memory item not found or invisible under caller ACL."
+          },
           "422": {
             "content": {
               "application/json": {

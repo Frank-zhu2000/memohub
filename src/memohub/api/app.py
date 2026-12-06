@@ -1223,11 +1223,13 @@ async def ingest_event(
         if isinstance(peek, dict) and peek.get("specversion") == "1.0":
             is_cloudevent = True
 
+    ce_envelope: CloudEventEnvelope | None = None
+    req: BusinessEventRequest | None = None
     try:
         if is_cloudevent:
             ce_envelope = CloudEventEnvelope.model_validate_json(raw_text)
-            return await engine.ingest_cloudevent(ctx, space_id, ce_envelope)
-        req = BusinessEventRequest.model_validate_json(raw_text)
+        else:
+            req = BusinessEventRequest.model_validate_json(raw_text)
     except ValidationError as exc:
         raise RequestValidationError(_sanitize_validation_errors(exc)) from exc
     except ValueError as exc:
@@ -1241,6 +1243,9 @@ async def ingest_event(
                 }
             ]
         ) from exc
+    if ce_envelope is not None:
+        return await engine.ingest_cloudevent(ctx, space_id, ce_envelope)
+    assert req is not None
     return await engine.ingest_event(ctx, space_id, req)
 
 
@@ -2725,7 +2730,7 @@ async def delete_connector_endpoint(
         "Record or update an external item's SHA-256 / ETag cursor and linked resource, "
         "attachment, or L0 source identifier under connector write ACL."
     ),
-    responses={401: _ERR_401, 403: _ERR_403, 422: _ERR_422, 429: _ERR_429},
+    responses={401: _ERR_401, 403: _ERR_403, 404: _ERR_404, 422: _ERR_422, 429: _ERR_429},
 )
 async def upsert_cursor_endpoint(
     connector_id: str,
@@ -2733,7 +2738,10 @@ async def upsert_cursor_endpoint(
     engine: EngineDep,
     ctx: ContextDep,
 ) -> SyncCursorRecord:
-    return await engine.upsert_cursor(ctx, connector_id, req)
+    rec = await engine.upsert_cursor(ctx, connector_id, req)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Connector not found")
+    return rec
 
 
 @app.get(

@@ -577,3 +577,257 @@ def test_cli_parser_supports_watch_and_ingest_git_subcommands() -> None:
     assert g_args.repo_path == "."
     assert g_args.max_commits == 25
     assert g_args.include_files is False
+
+
+async def test_audit_regressions_idor_team_guard_secrets_edit_cleanup_and_ce_acl(
+    tmp_path: Path,
+) -> None:
+    """Regressions for M2 P0/P1/P2 audit findings: IDOR, TEAM guard, secrets, edits, CE ACL."""
+    engine, repo, _ = await _make_engine(tmp_path / "db")
+    app.dependency_overrides[get_engine] = lambda: engine
+    try:
+        alice_hdr = {"X-Tenant-Id": "t1", "X-User-Id": "alice", "X-Roles": "owner,admin"}
+        bob_hdr = {"X-Tenant-Id": "t1", "X-User-Id": "bob", "X-Roles": "member"}
+        alice_ctx = RequestContext(tenant_id="t1", user_id="alice", roles=["owner", "admin"])
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            # P1 #5: *_ref plaintext and *_token keys rejected; valid env ref + max_tokens ok
+            for bad_cfg in (
+                {"api_key_ref": "sk-plaintext-raw-secret"},
+                {"github_token": "ghp_rawtoken12345"},
+                {"aws_access_key": "AKIA1234567890"},
+            ):
+                r_bad = await client.post(
+                    "/v1/spaces/team:eng/connectors",
+                    headers=alice_hdr,
+                    json={"kind": "github", "name": "bad", "config": bad_cfg},
+                )
+                assert r_bad.status_code == 422
+
+            r_good = await client.post(
+                "/v1/spaces/team:eng/connectors",
+                headers=alice_hdr,
+                json={
+                    "kind": "github",
+                    "name": "good-team",
+                    "visibility": "team",
+                    "config": {"api_key_ref": "env:GH_TOKEN", "max_tokens": 2048},
+                },
+            )
+            assert r_good.status_code == 200, r_good.text
+            team_conn_id = r_good.json()["id"]
+
+            # P2 #7: Member cannot auto-create a new team:* space via TEAM connector (403, no space)
+            r_no_space = await client.post(
+                "/v1/spaces/team:brandnew/connectors",
+                headers=bob_hdr,
+                json={"kind": "watch", "name": "steal", "visibility": "team"},
+            )
+            assert r_no_space.status_code == 403
+            assert await repo.get_space(alice_ctx, "team:brandnew") is None
+
+            # P0 #2: Bob with space WRITE ACL cannot upsert cursor, tombstone, or delete TEAM conn
+            await engine.grant_acl(
+                alice_ctx,
+                "team:eng",
+                AclGrantRequest(
+                    principal_id="bob",
+                    permission=AclPermission.WRITE,
+                    resource_uri_prefix="mem://",
+                ),
+            )
+            r_bob_cur = await client.put(
+                f"/v1/connectors/{team_conn_id}/cursors",
+                headers=bob_hdr,
+                json={"external_id": "poison", "content_sha256": "a" * 64},
+            )
+            assert r_bob_cur.status_code == 403
+            r_bob_tomb = await client.post(
+                f"/v1/connectors/{team_conn_id}:tombstone",
+                headers=bob_hdr,
+                json={"external_ids": ["poison"]},
+            )
+            assert r_bob_tomb.status_code == 403
+            r_bob_del = await client.delete(
+                f"/v1/connectors/{team_conn_id}", headers=bob_hdr
+            )
+            assert r_bob_del.status_code == 403
+
+            # P0 #1: Poisoning TEAM connector cursor with Alice's PRIVATE resource is rejected (403)
+            priv_res = await engine.retain(
+                alice_ctx,
+                "personal:alice",
+                RetainRequest(
+                    content="# Alice Personal Diary\nSecret personal notes.",
+                    visibility=Visibility.PRIVATE,
+                    task_type="rag_only",
+                ),
+            )
+            r_cross_space = await client.put(
+                f"/v1/connectors/{team_conn_id}/cursors",
+                headers=alice_hdr,
+                json={
+                    "external_id": "cross-space",
+                    "resource_id": priv_res.resource_id,
+                    "content_sha256": "b" * 64,
+                },
+            )
+            assert r_cross_space.status_code == 403
+
+            # Same space but PRIVATE resource into TEAM connector -> also rejected (403)
+            team_priv_res = await engine.retain(
+                alice_ctx,
+                "team:eng",
+                RetainRequest(
+                    content="# Alice Private In Team Space\nDo not delete via team connector.",
+                    visibility=Visibility.PRIVATE,
+                    task_type="rag_only",
+                ),
+            )
+            r_cross_vis = await client.put(
+                f"/v1/connectors/{team_conn_id}/cursors",
+                headers=alice_hdr,
+                json={
+                    "external_id": "cross-vis",
+                    "resource_id": team_priv_res.resource_id,
+                    "content_sha256": "c" * 64,
+                },
+            )
+            assert r_cross_vis.status_code == 403
+
+            # P2 #9: PUT /cursors on missing connector returns 404 (not 422)
+            r_404 = await client.put(
+                "/v1/connectors/conn_does_not_exist/cursors",
+                headers=alice_hdr,
+                json={"external_id": "x"},
+            )
+            assert r_404.status_code == 404
+
+            # P1 #6: File edit cleans up superseded RAG resource (zero old version residue)
+            watch_dir = tmp_path / "edit_dir"
+            watch_dir.mkdir()
+            doc = watch_dir / "note.md"
+            doc.write_text("# Note\n\nOLD_TOKEN_ALPHA_111\n", encoding="utf-8")
+            conn_client = MemoHubConnectorClient(
+                ConnectorConnectionConfig(
+                    base_url="http://testserver",
+                    tenant_id="t1",
+                    user_id="alice",
+                    roles=("owner", "admin"),
+                ),
+                transport=ASGITransport(app=app),
+            )
+            watcher = DirectoryWatchConnector(
+                conn_client,
+                WatchConfig(
+                    root_dir=watch_dir,
+                    space_id="personal:alice",
+                    connector_name="edit-watch",
+                    visibility=Visibility.PRIVATE,
+                ),
+            )
+            try:
+                await watcher.sync_once()
+                doc.write_text("# Note\n\nNEW_TOKEN_BETA_222\n", encoding="utf-8")
+                await watcher.sync_once()
+                rec_old = await engine.recall(
+                    alice_ctx,
+                    "personal:alice",
+                    RecallRequest(query="OLD_TOKEN_ALPHA_111", search_mode="hybrid"),
+                )
+                assert not any("OLD_TOKEN_ALPHA_111" in c.text for c in rec_old.resource_chunks)
+                rec_new = await engine.recall(
+                    alice_ctx,
+                    "personal:alice",
+                    RecallRequest(query="NEW_TOKEN_BETA_222", search_mode="hybrid"),
+                )
+                assert any("NEW_TOKEN_BETA_222" in c.text for c in rec_new.resource_chunks)
+            finally:
+                await conn_client.aclose()
+
+            # P1 #3: CloudEvents InvalidInputError does NOT echo raw unredacted body in 422
+            raw_secret = "sk-rawsecret1234567890abcdef1234567890"
+            r_ce_err = await client.post(
+                "/v1/spaces/team:eng/events",
+                headers={**alice_hdr, "Content-Type": "application/cloudevents+json"},
+                json={
+                    "specversion": "1.0",
+                    "id": "   ",
+                    "source": "urn:test",
+                    "type": "com.acme.bad",
+                    "data": {"leak": raw_secret},
+                },
+            )
+            assert r_ce_err.status_code == 422
+            assert raw_secret not in r_ce_err.text
+
+            # P1 #4: Restricted CloudEvent enforces URI write ACL & redacts attrs PII
+            carol_hdr = {"X-Tenant-Id": "t1", "X-User-Id": "carol", "X-Roles": "member"}
+            await engine.grant_acl(
+                alice_ctx,
+                "team:eng",
+                AclGrantRequest(
+                    principal_id="carol",
+                    permission=AclPermission.WRITE,
+                    resource_uri_prefix="mem://team/eng/slots/",
+                ),
+            )
+            await engine.grant_acl(
+                alice_ctx,
+                "team:eng",
+                AclGrantRequest(
+                    principal_id="carol",
+                    permission=AclPermission.WRITE,
+                    resource_uri_prefix="mem://team/eng/events/allowed/",
+                ),
+            )
+            r_ce_rest = await client.post(
+                "/v1/spaces/team:eng/events",
+                headers={**carol_hdr, "Content-Type": "application/cloudevents+json"},
+                json={
+                    "specversion": "1.0",
+                    "id": "ce-unauth",
+                    "source": "urn:carol",
+                    "type": "com.acme.restricted",
+                    "visibility": "restricted",
+                    "data": {"uri_subpath": "secret/hr", "summary": "Should be denied"},
+                },
+            )
+            assert r_ce_rest.status_code == 403
+            r_ce_allowed = await client.post(
+                "/v1/spaces/team:eng/events",
+                headers={**carol_hdr, "Content-Type": "application/cloudevents+json"},
+                json={
+                    "specversion": "1.0",
+                    "id": "ce-auth-ok",
+                    "source": "urn:carol",
+                    "type": "com.acme.restricted",
+                    "visibility": "restricted",
+                    "data": {"uri_subpath": "events/allowed", "summary": "Allowed prefix"},
+                },
+            )
+            assert r_ce_allowed.status_code == 200, r_ce_allowed.text
+
+            r_ce_pii = await client.post(
+                "/v1/spaces/team:eng/events",
+                headers={**alice_hdr, "Content-Type": "application/cloudevents+json"},
+                json={
+                    "specversion": "1.0",
+                    "id": "ce-pii-1",
+                    "source": f"urn:key:{raw_secret}",
+                    "type": "com.acme.pii",
+                    "visibility": "team",
+                    "data": {"summary": "Check attrs redaction"},
+                },
+            )
+            assert r_ce_pii.status_code == 200, r_ce_pii.text
+            ev_mem = await repo.get_memory(alice_ctx, r_ce_pii.json()["event_memory_id"])
+            assert ev_mem is not None
+            assert raw_secret not in json.dumps(ev_mem.attrs, ensure_ascii=False)
+    finally:
+        app.dependency_overrides.clear()
+        await engine.stop()
+        await engine.aclose()
+        await repo.close()

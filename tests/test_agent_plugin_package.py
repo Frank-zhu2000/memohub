@@ -172,6 +172,8 @@ async def test_skill_md_matches_registered_mcp_tools_without_drift() -> None:
         "memory_erasure_certificate",
         "memory_grep",
         "memory_compact_context",
+        "memory_read_attachment",
+        "memory_connector_status",
     }
 
     tool_sections = _extract_tool_sections(content)
@@ -276,8 +278,10 @@ def test_agent_plugin_readme_covers_multi_harness_install() -> None:
     assert "/mcp" in content
     assert "PYTHONUTF8=1" in content or "python -X utf8" in content
     assert "Windows" in content or "windows" in lowered
-    assert "13 个 MCP 工具" in content
+    assert "15 个 MCP 工具" in content
     assert "memory_compact_context" in content
+    assert "memory_read_attachment" in content
+    assert "memory_connector_status" in content
     assert "memory_reflect" in content
     assert "memory_erasure_certificate" in content
     assert "memory_grep" in content

@@ -183,7 +183,7 @@ async def test_mcp_memory_streams_all_five_tools_roundtrip(
 
     try:
         async with _open_mcp_client(mcp_srv) as session:
-            # 1. Exact 12 registered MCP tools
+            # 1. Exact 15 registered MCP tools
             listed = await session.list_tools()
             tool_names = {tool.name for tool in listed.tools}
             assert tool_names == {
@@ -200,6 +200,8 @@ async def test_mcp_memory_streams_all_five_tools_roundtrip(
                 "memory_erasure_certificate",
                 "memory_grep",
                 "memory_compact_context",
+                "memory_read_attachment",
+                "memory_connector_status",
             }
 
             # 2. memory_retain with Chinese PII redaction + occurred_at
@@ -504,6 +506,8 @@ async def test_mcp_streamable_http_transport_roundtrip(
                     "memory_erasure_certificate",
                     "memory_grep",
                     "memory_compact_context",
+                    "memory_read_attachment",
+                    "memory_connector_status",
                 }
 
                 # 3. JSON-RPC tools/call memory_retain -> flush -> memory_profile
@@ -683,6 +687,8 @@ async def test_mcp_streamable_http_team_bearer_auth_enforcement(
                         "memory_erasure_certificate",
                         "memory_grep",
                         "memory_compact_context",
+                        "memory_read_attachment",
+                        "memory_connector_status",
                     }
 
                     retain_resp = await http_client.post(
@@ -1345,7 +1351,7 @@ async def test_mcp_memory_forget_erasure_and_certificate_http_forwarding() -> No
     async with _open_mcp_client(mcp_srv) as session:
         # 1. Exact 13 tools and JSON Schema parameter parity
         listed = await session.list_tools()
-        assert len(listed.tools) == 13
+        assert len(listed.tools) == 15
         forget_tool = next(t for t in listed.tools if t.name == "memory_forget")
         assert set(forget_tool.input_schema.get("properties", {}).keys()) == {
             "memory_id",

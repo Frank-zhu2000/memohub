@@ -579,6 +579,8 @@ def test_week3_e2e_claude_code_cross_session_and_multi_harness_sharing(
                             "memory_reflect",
                             "memory_erasure_certificate",
                             "memory_compact_context",
+                            "memory_read_attachment",
+                            "memory_connector_status",
                         }
 
                         retain_resp = await mcp_http.post(

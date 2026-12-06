@@ -86,6 +86,24 @@ def _encode_segment(val: str) -> str:
     return quote(val, safe="")
 
 
+def _validate_path_id(val: str, *, field_name: str) -> str:
+    """Reject path traversal, slashes, query/fragment delimiters, or control chars in IDs."""
+    cleaned = val.strip()
+    if (
+        not cleaned
+        or len(cleaned) > 256
+        or cleaned in {".", ".."}
+        or any(
+            ch in {"/", "\\", "?", "#"} or ch.isspace() or ord(ch) < 32 or ord(ch) == 127
+            for ch in cleaned
+        )
+    ):
+        raise MemoHubToolError(
+            f"Invalid {field_name}: must be a single path-safe identifier without slashes or '..'."
+        )
+    return cleaned
+
+
 def _build_headers(config: McpServerConfig) -> dict[str, str]:
     headers = {
         "X-Tenant-Id": config.tenant_id,
@@ -203,7 +221,7 @@ def create_mcp_server(
     *,
     client_factory: Callable[[float], httpx.AsyncClient] | None = None,
 ) -> MCPServer:
-    """Create thin MCPServer registering MemoHub's 13 memory, grep & governance tools."""
+    """Create thin MCPServer registering MemoHub's 15 memory, multimodal & governance tools."""
     cfg = config or McpServerConfig.from_env()
     server = MCPServer("memohub")
 
@@ -600,6 +618,123 @@ def create_mcp_server(
             payload["visibility"] = visibility
         path = f"/v1/spaces/{_encode_segment(target_space)}/compact-context"
         return await _request_json(client_factory, cfg, "POST", path, json_body=payload)
+
+    @server.tool()
+    async def memory_read_attachment(
+        attachment_id: str | None = None,
+        space_id: str | None = None,
+        tier: str = "L1",
+        include_uri_view: bool = False,
+        modality: str | None = None,
+        parse_status: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Read one multimodal attachment (with optional L0/L1/L2 URI view) or list attachments."""
+        normalized_tier = (tier or "").strip().upper()
+        if normalized_tier not in {"L0", "L1", "L2"}:
+            raise MemoHubToolError(
+                "memory_read_attachment 'tier' must be one of: L0, L1, L2."
+            )
+
+        if attachment_id is not None and attachment_id.strip():
+            clean_id = _validate_path_id(attachment_id, field_name="attachment_id")
+            record = await _request_json(
+                client_factory,
+                cfg,
+                "GET",
+                f"/v1/attachments/{_encode_segment(clean_id)}",
+            )
+            if include_uri_view:
+                uri_path = record.get("uri_path")
+                if isinstance(uri_path, str) and uri_path.strip():
+                    resolved_space = record.get("space_id") or _resolve_space(space_id, cfg)
+                    uri_view = await _request_json(
+                        client_factory,
+                        cfg,
+                        "GET",
+                        "/v1/uri/read",
+                        params={
+                            "space_id": resolved_space,
+                            "uri": uri_path,
+                            "tier": normalized_tier,
+                        },
+                    )
+                    return {**record, "uri_view": uri_view}
+            return record
+
+        target_space = _resolve_space(space_id, cfg)
+        params: dict[str, Any] = {"limit": limit}
+        if modality is not None and modality.strip():
+            params["modality"] = modality.strip()
+        if parse_status is not None and parse_status.strip():
+            params["parse_status"] = parse_status.strip()
+        path = f"/v1/spaces/{_encode_segment(target_space)}/attachments"
+        return await _request_json(client_factory, cfg, "GET", path, params=params)
+
+    @server.tool()
+    async def memory_connector_status(
+        connector_id: str | None = None,
+        space_id: str | None = None,
+        kind: str | None = None,
+        status: str | None = None,
+        include_cursors: bool = True,
+        cursor_status: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Inspect one sync connector (with optional cursors) or list space sync connectors."""
+        if connector_id is not None and connector_id.strip():
+            clean_id = _validate_path_id(connector_id, field_name="connector_id")
+            conn_data = await _request_json(
+                client_factory,
+                cfg,
+                "GET",
+                f"/v1/connectors/{_encode_segment(clean_id)}",
+            )
+            if not include_cursors:
+                return {"connector": conn_data}
+
+            cursor_params: dict[str, Any] = {"limit": limit}
+            if cursor_status is not None and cursor_status.strip():
+                cursor_params["status"] = cursor_status.strip()
+            cursors_data = await _request_json(
+                client_factory,
+                cfg,
+                "GET",
+                f"/v1/connectors/{_encode_segment(clean_id)}/cursors",
+                params=cursor_params,
+            )
+            raw_cursors = cursors_data.get("cursors")
+            if not isinstance(raw_cursors, list):
+                raw_cursors = cursors_data.get("items")
+            cursor_list = raw_cursors if isinstance(raw_cursors, list) else []
+            return {
+                "connector": conn_data,
+                "cursors": cursor_list,
+                "cursor_count": len(cursor_list),
+                "total_cursors": cursors_data.get("total", len(cursor_list)),
+            }
+
+        target_space = _resolve_space(space_id, cfg)
+        normalized_status = status.strip().lower() if status is not None and status.strip() else ""
+        fetch_limit = min(500, max(limit * 4, 200)) if normalized_status else limit
+        params: dict[str, Any] = {"limit": fetch_limit}
+        if kind is not None and kind.strip():
+            params["kind"] = kind.strip()
+        if normalized_status:
+            params["status"] = normalized_status
+        path = f"/v1/spaces/{_encode_segment(target_space)}/connectors"
+        data = await _request_json(client_factory, cfg, "GET", path, params=params)
+        if normalized_status and isinstance(data.get("connectors"), list):
+            filtered = [
+                conn
+                for conn in data["connectors"]
+                if not isinstance(conn, dict)
+                or "status" not in conn
+                or str(conn.get("status") or "").lower() == normalized_status
+            ]
+            sliced = filtered[:limit] if limit > 0 else filtered
+            return {**data, "connectors": sliced, "total": len(filtered)}
+        return data
 
     return server
 

@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
+from memohub.connectors.feishu_sync import (
+    FeishuSyncConfig,
+    FeishuSyncConnector,
+    FeishuSyncReport,
+)
 from memohub.connectors.git_ingest import (
     GitIngestConfig,
     GitIngestConnector,
     GitIngestReport,
+)
+from memohub.connectors.github_sync import (
+    GITHUB_DOC_MEDIA_TYPES,
+    MAX_UPSTREAM_RESPONSE_BYTES,
+    GitHubSyncConfig,
+    GitHubSyncConnector,
+    GitHubSyncReport,
 )
 from memohub.connectors.http_client import (
     ConnectorConnectionConfig,
@@ -29,9 +41,17 @@ __all__: list[str] = [
     "DEFAULT_EXCLUDED_DIRS",
     "DEFAULT_EXCLUDED_FILE_PATTERNS",
     "DirectoryWatchConnector",
+    "FeishuSyncConfig",
+    "FeishuSyncConnector",
+    "FeishuSyncReport",
+    "GITHUB_DOC_MEDIA_TYPES",
+    "GitHubSyncConfig",
+    "GitHubSyncConnector",
+    "GitHubSyncReport",
     "GitIngestConfig",
     "GitIngestConnector",
     "GitIngestReport",
+    "MAX_UPSTREAM_RESPONSE_BYTES",
     "MEDIA_TYPES",
     "MemoHubConnectorClient",
     "TEXT_MEDIA_TYPES",
